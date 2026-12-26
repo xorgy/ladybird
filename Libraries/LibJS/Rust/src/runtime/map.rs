@@ -153,6 +153,9 @@ pub(crate) struct Storage<V: StoredValue> {
     /// The position of every live entry by its key. None while there are few enough entries to search through.
     indices: Option<Box<Indices>>,
     removed_entry_count: usize,
+    /// How many entries at the front are known to be removed. A collection used as a queue, whose first key is looked up
+    /// and removed again and again, would walk over all of those each time.
+    removed_at_front: usize,
     next_insertion_id: u64,
     generation: u64,
 }
@@ -184,6 +187,7 @@ impl<V: StoredValue> Storage<V> {
             entries: Vec::new(),
             indices: None,
             removed_entry_count: 0,
+            removed_at_front: 0,
             next_insertion_id: 0,
             generation: 0,
         }
@@ -195,6 +199,7 @@ impl<V: StoredValue> Storage<V> {
             entries: Vec::new(),
             indices: None,
             removed_entry_count: 0,
+            removed_at_front: 0,
             next_insertion_id: 0,
             generation: 0,
         }));
@@ -249,6 +254,7 @@ impl<V: StoredValue> Storage<V> {
         self.entries = Vec::new();
         self.indices = None;
         self.removed_entry_count = 0;
+        self.removed_at_front = 0;
         self.generation += 1;
     }
 
@@ -265,6 +271,14 @@ impl<V: StoredValue> Storage<V> {
         entry.key = Value::EMPTY;
         entry.value = V::REMOVED;
         self.removed_entry_count += 1;
+        // NB: This only moves on until the next compaction, so all removals together walk over each entry once.
+        while self
+            .entries
+            .get(self.removed_at_front)
+            .is_some_and(StoredEntry::is_removed)
+        {
+            self.removed_at_front += 1;
+        }
 
         // Compact once removed entries outnumber the live ones, so removal stays amortized O(1).
         const MINIMUM_REMOVED_ENTRY_COUNT_FOR_COMPACTION: usize = 8;
@@ -402,6 +416,7 @@ impl<V: StoredValue> Storage<V> {
         }
 
         self.removed_entry_count = 0;
+        self.removed_at_front = 0;
         self.generation += 1;
     }
 }
@@ -471,7 +486,7 @@ impl Position {
                 .set(storage.index_of_first_entry_not_inserted_before(self.next_insertion_id.get()));
             self.generation.set(storage.generation);
         }
-        let mut index = self.index.get();
+        let mut index = self.index.get().max(storage.removed_at_front);
         while index < entries.len() && entries[index].is_removed() {
             index += 1;
         }
