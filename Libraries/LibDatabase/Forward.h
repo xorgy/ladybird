@@ -12,6 +12,8 @@
 namespace Database {
 
 class Database;
+class Worker;
+class WorkerPool;
 
 using StatementID = size_t;
 

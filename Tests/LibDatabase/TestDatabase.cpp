@@ -108,18 +108,13 @@ TEST_CASE(interrupted_statement_can_be_reused)
     EXPECT_EQ(row_count, 3u);
 }
 
-TEST_CASE(busy_timeout_can_be_configured)
+// NB: How long it waits is in TestLocks.cpp.
+TEST_CASE(busy_timeout_must_not_be_negative)
 {
     auto database = TRY_OR_FAIL(Database::Database::create_memory_backed());
+    TRY_OR_FAIL(database->set_busy_timeout(0));
     TRY_OR_FAIL(database->set_busy_timeout(250));
-
-    auto statement = TRY_OR_FAIL(database->prepare_statement("PRAGMA busy_timeout;"sv));
-    i32 busy_timeout = 0;
-    database->execute_statement(statement, [&](auto statement_id) -> ErrorOr<void> {
-        busy_timeout = database->result_column<i32>(statement_id, 0);
-        return {};
-    });
-    EXPECT_EQ(busy_timeout, 250);
+    EXPECT(database->set_busy_timeout(-1).is_error());
 }
 
 static i32 read_foreign_keys_pragma(DB& database)

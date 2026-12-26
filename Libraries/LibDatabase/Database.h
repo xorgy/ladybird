@@ -21,6 +21,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/Span.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibDatabase/Forward.h>
 
@@ -96,6 +97,8 @@ public:
         JournalMode journal_mode { JournalMode::WriteAheadLog };
         Synchronous synchronous { Synchronous::Normal };
         ForeignKeys foreign_keys { ForeignKeys::No };
+        // How long opening the database, and whatever uses it later, waits for another connection that holds a lock.
+        i32 busy_timeout_in_milliseconds { 250 };
     };
 
     static ErrorOr<NonnullRefPtr<Database>> create_memory_backed(Options);
@@ -241,6 +244,9 @@ public:
 
     ErrorOr<void> transaction(Function<ErrorOr<void>()> callback);
 
+    // SQLite ends a transaction itself on some failures, such as those of a full disk.
+    bool is_in_transaction() const;
+
     // Runs the callback in a transaction whose commit returns only once the changes have reached the disk, whatever the
     // database's synchronous pragma.
     ErrorOr<void> durable_transaction(Function<ErrorOr<void>()> callback);
@@ -276,6 +282,11 @@ public:
         return try_execute_statement_internal(statement_id, move(on_result));
     }
 
+    // Moves the rows of the tables out of the other database, which is a file, into this one, which has the same tables. If
+    // this one has rows in any of them already, the other's are only deleted: They are what a browser from before the move
+    // left after this database was in use. A crash at any point leaves the rows in one of the two.
+    ErrorOr<void> take_rows_from(Database& other, ReadonlySpan<StringView> tables);
+
     // Brings the named store's schema to the latest version by replaying, in order, every
     // migration newer than the version recorded for it in the SchemaVersions table. Shipped
     // migration text is immutable; schema changes append a new version. Baseline (first)
@@ -283,12 +294,20 @@ public:
     // no-op; later migrations must not.
     ErrorOr<MigrationOutcome> migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode = MigrationMode::Apply);
 
+    // A commit that finds the write-ahead log long copies it into the database, and waits for the disk to have both. This has
+    // the function called instead, on the committing thread, which another connection is then to do that for. Reads and
+    // commits go on meanwhile. The function is called for every commit until the log starts over.
+    void leave_checkpoints_to(Function<void()> on_long_log);
+    // Copies what it can without waiting for a reader or a writer.
+    ErrorOr<void> checkpoint();
+
     ErrorOr<bool> table_exists(StringView table);
 
     // The version recorded for the store in SchemaVersions, or empty if it has none yet.
     ErrorOr<Optional<u32>> schema_version(StringView store);
 
-    // https://www.sqlite.org/c3ref/busy_timeout.html
+    // As https://www.sqlite.org/c3ref/busy_timeout.html, but by the clock rather than by how long the thread asked to sleep,
+    // and with a line in the journal when it is over.
     ErrorOr<void> set_busy_timeout(i32 milliseconds);
 
 private:
@@ -299,6 +318,7 @@ private:
     ErrorOr<void> set_synchronous_pragma(Synchronous);
     ErrorOr<void> set_foreign_keys_pragma(ForeignKeys);
 
+    static int wait_for_lock(void* database, int count);
     void execute_statement_internal(StatementID, OnResult);
     StatementExecutionOutcome execute_interruptible_statement_internal(StatementID, OnResult);
     ErrorOr<void> try_execute_statement_internal(StatementID, OnResult);
@@ -363,6 +383,9 @@ private:
     sqlite3* m_database { nullptr };
     Vector<PreparedStatement> m_prepared_statements;
     Optional<StatementID> m_table_exists_statement;
+    Function<void()> m_on_long_log;
+    AK::Duration m_busy_timeout {};
+    MonotonicTime m_busy_since { MonotonicTime::now_coarse() };
     Optional<StatementID> m_schema_version_statement;
 };
 

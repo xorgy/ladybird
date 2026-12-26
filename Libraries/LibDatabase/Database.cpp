@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
+#include <AK/Atomic.h>
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/String.h>
@@ -11,6 +13,7 @@
 #include <AK/Utf16String.h>
 #include <LibCore/Directory.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/LoopWork.h>
 #include <LibDatabase/ResultRow.h>
 
 #include <sqlite3.h>
@@ -82,6 +85,9 @@ ErrorOr<NonnullRefPtr<Database>> Database::create(sqlite3* sql_database, Options
 {
     auto database = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) Database(sql_database, move(database_path))));
 
+    // NB: This comes first: even what follows needs a lock, which another connection has while it restores what a process that
+    //     was killed left behind.
+    TRY(database->set_busy_timeout(options.busy_timeout_in_milliseconds));
     options.journal_mode = TRY(database->set_journal_mode_pragma(options.journal_mode));
     TRY(database->set_synchronous_pragma(options.synchronous));
     TRY(database->set_foreign_keys_pragma(options.foreign_keys));
@@ -140,6 +146,7 @@ void Database::execute_statement_internal(StatementID statement_id, OnResult on_
 
 Database::StatementExecutionOutcome Database::execute_interruptible_statement_internal(StatementID statement_id, OnResult on_result)
 {
+    LoopWork work { "Database::step"sv };
     auto* statement = prepared_statement(statement_id).statement;
 
     while (true) {
@@ -176,6 +183,7 @@ void Database::interrupt()
 
 ErrorOr<void> Database::try_execute_statement_internal(StatementID statement_id, OnResult on_result)
 {
+    LoopWork work { "Database::step"sv };
     auto* statement = prepared_statement(statement_id).statement;
 
     Optional<Error> row_error;
@@ -430,6 +438,7 @@ void Database::clear_bound_parameters(StatementID statement_id)
 
 ErrorOr<void> Database::execute_raw(ByteString const& sql)
 {
+    LoopWork work { "Database::execute_raw"sv };
     SQL_TRY(sqlite3_exec(m_database, sql.characters(), nullptr, nullptr, nullptr));
     return {};
 }
@@ -444,7 +453,7 @@ ErrorOr<void> Database::Transaction::begin()
 
 Database::Transaction::~Transaction()
 {
-    if (!m_active)
+    if (!m_active || !m_database.is_in_transaction())
         return;
     if (auto result = m_database.execute_raw("ROLLBACK;"); result.is_error())
         warnln("\033[31;1mDatabase error\033[0m: Unable to roll back transaction: {}", result.error());
@@ -452,14 +461,21 @@ Database::Transaction::~Transaction()
 
 ErrorOr<void> Database::Transaction::commit()
 {
+    LoopWork work { "Database::commit"sv };
     VERIFY(m_active);
     TRY(m_database.execute_raw("COMMIT;"));
     m_active = false;
     return {};
 }
 
+bool Database::is_in_transaction() const
+{
+    return !sqlite3_get_autocommit(m_database);
+}
+
 ErrorOr<void> Database::transaction(Function<ErrorOr<void>()> callback)
 {
+    LoopWork work { "Database::transaction"sv };
     Transaction transaction { *this };
     TRY(transaction.begin());
     TRY(callback());
@@ -469,6 +485,7 @@ ErrorOr<void> Database::transaction(Function<ErrorOr<void>()> callback)
 
 ErrorOr<void> Database::read_transaction(Function<ErrorOr<void>()> callback)
 {
+    LoopWork work { "Database::read_transaction"sv };
     Transaction transaction { *this, Transaction::Kind::Read };
     TRY(transaction.begin());
     TRY(callback());
@@ -491,6 +508,51 @@ ErrorOr<void> Database::durable_transaction(Function<ErrorOr<void>()> callback)
     if (restored_synchronous.is_error())
         warnln("Unable to restore the synchronous setting of a database: {}", restored_synchronous.error());
     return result;
+}
+
+ErrorOr<void> Database::take_rows_from(Database& other, ReadonlySpan<StringView> tables)
+{
+    LoopWork work { "Database::take_rows_from"sv };
+    auto has_rows = [&](Database& database) -> ErrorOr<bool> {
+        for (auto table : tables) {
+            if (!TRY(database.table_exists(table)))
+                continue;
+            auto statement = TRY(database.prepare_statement(ByteString::formatted("SELECT EXISTS (SELECT 1 FROM {});", table)));
+            bool exists = false;
+            TRY(database.try_execute_statement(statement, [&](auto statement_id) -> ErrorOr<void> {
+                exists = database.result_column<bool>(statement_id, 0);
+                return {};
+            }));
+            if (exists)
+                return true;
+        }
+        return false;
+    };
+    if (!TRY(has_rows(other)))
+        return {};
+
+    if (!TRY(has_rows(*this))) {
+        VERIFY(other.database_path().has_value());
+        TRY(execute_raw(ByteString::formatted("ATTACH DATABASE '{}' AS other;", other.database_path()->string().replace("'"sv, "''"sv, ReplaceMode::All))));
+        // NB: The disk has the copy before the other's rows go. Nothing else orders what is written to two files, so a power
+        //     cut could keep only that they are gone.
+        auto result = durable_transaction([&]() -> ErrorOr<void> {
+            for (auto table : tables) {
+                if (TRY(other.table_exists(table)))
+                    TRY(execute_raw(ByteString::formatted("INSERT INTO main.{0} SELECT * FROM other.{0};", table)));
+            }
+            return {};
+        });
+        TRY(execute_raw("DETACH DATABASE other;"));
+        TRY(result);
+    }
+    return other.transaction([&]() -> ErrorOr<void> {
+        for (auto table : tables) {
+            if (TRY(other.table_exists(table)))
+                TRY(other.execute_raw(ByteString::formatted("DELETE FROM {};", table)));
+        }
+        return {};
+    });
 }
 
 ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode mode)
@@ -552,6 +614,30 @@ ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<
 
     TRY(transaction.commit());
     return MigrationOutcome::Success;
+}
+
+void Database::leave_checkpoints_to(Function<void()> on_long_log)
+{
+    // NB: This is as many pages as SQLite itself lets the log have.
+    static constexpr int long_log_pages = 1000;
+    m_on_long_log = move(on_long_log);
+    sqlite3_wal_hook(
+        m_database,
+        [](void* context, sqlite3*, char const*, int pages) {
+            if (pages >= long_log_pages)
+                static_cast<Database*>(context)->m_on_long_log();
+            return SQLITE_OK;
+        },
+        this);
+}
+
+ErrorOr<void> Database::checkpoint()
+{
+    auto result = sqlite3_wal_checkpoint_v2(m_database, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+    // NB: Another connection does the same just now.
+    if (result != SQLITE_BUSY)
+        SQL_TRY(result);
+    return {};
 }
 
 ErrorOr<bool> Database::table_exists(StringView table)
@@ -658,11 +744,33 @@ ErrorOr<void> Database::set_synchronous_pragma(Synchronous synchronous)
     return {};
 }
 
+int Database::wait_for_lock(void* context, int count)
+{
+    LoopWork work { "Database::wait_for_lock"sv };
+    auto& database = *static_cast<Database*>(context);
+    auto now = MonotonicTime::now();
+    if (count == 0)
+        database.m_busy_since = now;
+    auto waited = now - database.m_busy_since;
+    if (waited >= database.m_busy_timeout) {
+        static Atomic<u64> times { 0 };
+        if (auto n = times.fetch_add(1) + 1; is_power_of_two(n))
+            warnln("LBDB LOCKED database={} ms={} n={}", database.m_database_path.has_value() ? database.m_database_path->title() : "memory"sv, waited.to_milliseconds(), n);
+        return 0;
+    }
+    // NB: These are SQLite's own steps.
+    static constexpr Array<int, 12> delays { 1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100 };
+    auto delay = delays[min(static_cast<size_t>(count), delays.size() - 1)];
+    sqlite3_sleep(static_cast<int>(min<i64>(delay, max<i64>((database.m_busy_timeout - waited).to_milliseconds(), 1))));
+    return 1;
+}
+
 ErrorOr<void> Database::set_busy_timeout(i32 milliseconds)
 {
     if (milliseconds < 0)
         return Error::from_string_literal("Database busy timeout must not be negative");
-    SQL_TRY(sqlite3_busy_timeout(m_database, milliseconds));
+    m_busy_timeout = AK::Duration::from_milliseconds(milliseconds);
+    SQL_TRY(sqlite3_busy_handler(m_database, milliseconds > 0 ? wait_for_lock : nullptr, this));
     return {};
 }
 
