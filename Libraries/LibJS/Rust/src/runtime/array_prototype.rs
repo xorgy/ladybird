@@ -1251,9 +1251,7 @@ impl ArrayPrototype {
                 }
 
                 let shift = delete_count - item_count_u32;
-                for i in start + item_count_u32..len - shift {
-                    array.indexed_put(i, element(i + shift), DEFAULT_ATTRIBUTES);
-                }
+                array.indexed_move_packed_elements_down(start + delete_count, start + item_count_u32);
                 assert!(array.set_indexed_array_like_size((len - shift) as usize));
             } else {
                 let growth = item_count_u32 - delete_count;

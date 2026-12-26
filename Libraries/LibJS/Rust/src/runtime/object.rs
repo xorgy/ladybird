@@ -5502,6 +5502,24 @@ impl Object {
         ValueAndAttributes::new(first, DEFAULT_ATTRIBUTES)
     }
 
+    /// Moves the elements from `from` on down to `to`, over those between, and leaves the size as it is. The storage is
+    /// packed.
+    pub(crate) fn indexed_move_packed_elements_down(&self, from: u32, to: u32) {
+        assert!(self.indexed_storage_kind() == IndexedStorageKind::Packed && to <= from);
+        let count = self.indexed_packed_element_count();
+        if from >= count || from == to {
+            return;
+        }
+        let moved = (count - from) as usize;
+        let elements = self.indexed_elements.get();
+        // SAFETY: Both ranges lie within the elements of the buffer.
+        unsafe {
+            let to = elements.add(to as usize);
+            core::ptr::copy(elements.add(from as usize), to, moved);
+            value_storage::remember_range(to, moved);
+        }
+    }
+
     pub fn indexed_take_last(&self) -> ValueAndAttributes {
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
             let dictionary = self.indexed_dictionary();
