@@ -171,7 +171,10 @@ pub struct ViewId(pub u64);
 
 type Clock = Rc<dyn Fn() -> UnixDateTime>;
 
+type WritePermissions = Box<dyn Fn(&Path, &str)>;
+
 struct State {
+    writer: Option<WritePermissions>,
     persistence_path: Option<PathBuf>,
     clock: Clock,
     entries: Vec<Entry>,
@@ -204,6 +207,10 @@ pub struct PermissionStore {
 }
 
 impl PermissionStore {
+    pub(crate) fn set_writer(&self, writer: WritePermissions) {
+        self.state.borrow_mut().writer = Some(writer);
+    }
+
     pub fn for_ordinary_session(persistence_path: PathBuf) -> Rc<Self> {
         Self::for_ordinary_session_with_clock(persistence_path, Rc::new(UnixDateTime::now))
     }
@@ -230,6 +237,7 @@ impl PermissionStore {
     ) -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::new(State {
+                writer: None,
                 persistence_path,
                 clock,
                 entries,
@@ -575,7 +583,11 @@ impl State {
         self.entries.retain(|entry| !entry.says_only(None));
         self.revision += 1;
         if let Some(path) = &self.persistence_path {
-            persist(path, &self.entries);
+            if let Some(writer) = &self.writer {
+                writer(path, &json_from_entries(&self.entries).to_string());
+            } else {
+                persist(path, &self.entries);
+            }
         }
         PermissionChange::Permissions
     }

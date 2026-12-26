@@ -13,6 +13,7 @@
 #include <AK/String.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
+#include <LibDatabase/Forward.h>
 #include <LibIPC/File.h>
 #include <LibURL/Forward.h>
 #include <LibWebCommon/Forward.h>
@@ -45,6 +46,10 @@ WEBVIEW_API ErrorOr<JsonObject> read_json_file(ByteString const& path);
 // private pages leave their site out.
 WEBVIEW_API ByteString sleep_inhibition_reason(StringView activity, URL::URL const&, IsPrivate);
 WEBVIEW_API ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value);
+// Writes the file on the worker, in order with everything else that is written there, or here without one. The failure
+// is only told in the log, as "Unable to persist" the description.
+void write_serialized_json_file_later(Database::Worker*, ByteString path, ByteString contents, StringView description);
+WEBVIEW_API void write_json_file_later(Database::Worker*, ByteString path, JsonValue const&, StringView description);
 
 // NB: A profile database that cannot be written, as a read-only or full one, loses the change rather than stop the
 //     process. Only the first failure of each database is told, so that every later change does not add to the log.

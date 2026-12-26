@@ -7,6 +7,7 @@
 #include <AK/AnyOf.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/HeaderList.h>
@@ -387,6 +388,7 @@ void FileDownloader::observe_request(u64 id, u64 request_id, NonnullRefPtr<Reque
             FFI::webview_downloads_did_receive_headers(m_rust, id, request_id, lent_headers.data(), lent_headers.size(), to_nullable(status), optional_ffi_bytes(reason), cache_state == Requests::CacheState::NotCached);
         },
         [this, id, request_id](Requests::ResponseData data) {
+            Core::LoopSite site { "FileDownloader::write"sv };
             FFI::webview_downloads_did_receive_data(m_rust, id, request_id, ffi_bytes(StringView { data.bytes() }));
         },
         [](Core::ImmutableBytes) {
@@ -441,6 +443,7 @@ bool FileDownloader::has_detached_downloads() const
 
 void FileDownloader::append_download_data(u64 id, ReadonlyBytes bytes)
 {
+    Core::LoopSite site { "FileDownloader::write"sv };
     FFI::webview_downloads_did_receive_data(m_rust, id, 0, ffi_bytes(StringView { bytes }));
 }
 

@@ -16,6 +16,7 @@
 #include <AK/QuickSort.h>
 #include <AK/Utf8View.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWebView/HistoryDebug.h>
@@ -24,6 +25,8 @@
 #include <LibWebView/Utilities.h>
 
 namespace WebView {
+
+static Atomic<bool> s_has_warned_of_write_failure { false };
 
 static constexpr auto DEFAULT_AUTOCOMPLETE_SUGGESTION_LIMIT = 8uz;
 static constexpr size_t MINIMUM_TITLE_AUTOCOMPLETE_QUERY_LENGTH = 3;
@@ -261,13 +264,13 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
     )#"sv));
     statements.update_title = TRY(database.prepare_statement(R"#(
         UPDATE History
-        SET title = ?
-        WHERE url = ?;
+        SET title = ?1
+        WHERE url = ?2 AND title IS NOT ?1;
     )#"sv));
     statements.update_favicon = TRY(database.prepare_statement(R"#(
         UPDATE History
-        SET favicon_hash = ?, favicon_root_site = ?
-        WHERE url = ?;
+        SET favicon_hash = ?1, favicon_root_site = ?2
+        WHERE url = ?3 AND (favicon_hash IS NOT ?1 OR favicon_root_site IS NOT ?2);
     )#"sv));
     statements.get_entry = TRY(database.prepare_statement(R"#(
         SELECT
@@ -538,6 +541,59 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
     return adopt_own(*new HistoryStore { adopt_own<StorageImpl>(*new PersistedStorage { database, move(statements) }) });
 }
 
+ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& reader, Database::Database& writer, Database::Worker& worker)
+{
+    auto store = TRY(create(reader));
+    store->m_writer = move(TRY(create(writer))->m_storage);
+    store->m_worker = &worker;
+    return store;
+}
+
+template<typename Work, typename OnComplete>
+void HistoryStore::write(Work work, OnComplete on_complete, IsRemoval is_removal)
+{
+    if (!m_worker) {
+        on_complete(work(*m_storage));
+        return;
+    }
+    using Answer = decltype(work(*m_storage));
+    // NB: This goes to the other thread and back as a whole, so no two threads share it.
+    struct Shared {
+        AK_ALLOC_WITH_KMALLOC;
+
+        Work work;
+        OnComplete on_complete;
+        Optional<Answer> answer {};
+    };
+    auto shared = make<Shared>(move(work), move(on_complete));
+    auto* on_worker = shared.ptr();
+    auto& database = *static_cast<PersistedStorage&>(*m_writer).database();
+    auto run = [on_worker, writer = m_writer.ptr()]() -> ErrorOr<void> {
+        on_worker->answer = on_worker->work(*writer);
+        return {};
+    };
+    if (is_removal == IsRemoval::Yes) {
+        m_worker->run(
+            0, [&database, run = move(run)]() mutable { return database.transaction(move(run)); },
+            [shared = move(shared)](ErrorOr<void> result) mutable {
+                warn_of_store_delete_failure("history"sv, result);
+                if (!result.is_error())
+                    shared->on_complete(shared->answer.release_value());
+            },
+            Database::Worker::Importance::Required);
+        return;
+    }
+    // NB: A worker that is full turns this away and says so. The page is then missing from the history, as after any write
+    //     that fails.
+    m_worker->write(
+        database, 0, move(run),
+        [shared = move(shared)](ErrorOr<void> result) mutable {
+            warn_of_store_write_failure("history"sv, s_has_warned_of_write_failure, result);
+            if (!result.is_error())
+                shared->on_complete(shared->answer.release_value());
+        });
+}
+
 NonnullOwnPtr<HistoryStore> HistoryStore::create(Optional<FaviconStore&> favicon_store)
 {
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Opening transient history store");
@@ -556,7 +612,11 @@ HistoryStore::HistoryStore(NonnullOwnPtr<StorageImpl>&& storage, bool is_disable
 {
 }
 
-HistoryStore::~HistoryStore() = default;
+HistoryStore::~HistoryStore()
+{
+    if (m_worker)
+        m_worker->finish();
+}
 
 static bool transition_updates_general_score(HistoryVisitTransition transition)
 {
@@ -612,7 +672,7 @@ static HistoryEntry entry_after_visit(Optional<HistoryEntry> existing_entry, Str
     return entry;
 }
 
-void HistoryStore::record_visit(URL::URL const& url, Optional<String> title, UnixDateTime visited_at, HistoryVisitTransition transition)
+void HistoryStore::record_visit(URL::URL const& url, Optional<String> title, UnixDateTime visited_at, HistoryVisitTransition transition, OnRecorded on_recorded)
 {
     if (m_is_disabled)
         return;
@@ -627,7 +687,15 @@ void HistoryStore::record_visit(URL::URL const& url, Optional<String> title, Uni
         title.has_value() ? title->bytes_as_string_view() : "<none>"sv,
         visited_at.seconds_since_epoch());
 
-    m_storage->record_visit(*normalized_url, title, visited_at, transition);
+    write(
+        [url = normalized_url.release_value(), title = move(title), visited_at, transition, wants_entry = static_cast<bool>(on_recorded)](StorageImpl& storage) {
+            storage.record_visit(url, title, visited_at, transition);
+            return wants_entry ? storage.entry_for_url(url) : Optional<HistoryEntry> {};
+        },
+        [on_recorded = move(on_recorded)](Optional<HistoryEntry> entry) {
+            if (entry.has_value())
+                on_recorded(entry.release_value());
+        });
 }
 
 void HistoryStore::update_title(URL::URL const& url, String const& title)
@@ -649,7 +717,12 @@ void HistoryStore::update_title(URL::URL const& url, String const& title)
         *normalized_url,
         title);
 
-    m_storage->update_title(*normalized_url, title);
+    write(
+        [url = normalized_url.release_value(), title](StorageImpl& storage) {
+            storage.update_title(url, title);
+            return Empty {};
+        },
+        [](Empty) { });
 }
 
 void HistoryStore::update_favicon(URL::URL const& url, String const& favicon_hash, bool is_root_favicon)
@@ -668,7 +741,12 @@ void HistoryStore::update_favicon(URL::URL const& url, String const& favicon_has
         *normalized_url,
         favicon_hash);
 
-    m_storage->update_favicon(*normalized_url, favicon_hash, is_root_favicon ? favicon_site_key(url) : OptionalNone {});
+    write(
+        [normalized_url = normalized_url.release_value(), favicon_hash, root_site = is_root_favicon ? favicon_site_key(url) : OptionalNone {}](StorageImpl& storage) {
+            storage.update_favicon(normalized_url, favicon_hash, root_site);
+            return Empty {};
+        },
+        [](Empty) { });
 }
 
 Optional<HistoryEntry> HistoryStore::entry_for_url(URL::URL const& url)
@@ -743,7 +821,38 @@ Vector<HistoryEntry> HistoryStore::list_entries(StringView query, size_t offset,
 {
     if (m_is_disabled || limit == 0)
         return {};
+    return list_entries(*m_storage, query, offset, limit, range);
+}
 
+void HistoryStore::list_entries_later(String query, size_t offset, size_t limit, HistoryListRange const& range, OnListed on_listed)
+{
+    if (!m_worker || m_is_disabled || limit == 0) {
+        on_listed(list_entries(query, offset, limit, range));
+        return;
+    }
+    // NB: As with write(), no two threads share this.
+    struct Shared {
+        AK_ALLOC_WITH_KMALLOC;
+
+        String query;
+        OnListed on_listed;
+        Vector<HistoryEntry> entries {};
+    };
+    auto shared = make<Shared>(move(query), move(on_listed));
+    auto* on_worker = shared.ptr();
+    // NB: The page waits for an answer, so this is not turned away.
+    m_worker->run(
+        0,
+        [on_worker, writer = m_writer.ptr(), offset, limit, range]() -> ErrorOr<void> {
+            on_worker->entries = list_entries(*writer, on_worker->query, offset, limit, range);
+            return {};
+        },
+        [shared = move(shared)](ErrorOr<void>) mutable { shared->on_listed(move(shared->entries)); },
+        Database::Worker::Importance::Required);
+}
+
+Vector<HistoryEntry> HistoryStore::list_entries(StorageImpl& storage, StringView query, size_t offset, size_t limit, HistoryListRange const& range)
+{
     auto title_query = query.trim_whitespace();
     auto url_query = autocomplete_url_query(title_query);
     Vector<String> words;
@@ -756,10 +865,10 @@ Vector<HistoryEntry> HistoryStore::list_entries(StringView query, size_t offset,
         url_query = {};
     }
 
-    auto entries = m_storage->list_entries(title_query, url_query, offset, limit, range, words);
+    auto entries = storage.list_entries(title_query, url_query, offset, limit, range, words);
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] {} history page entries for '{}' (title_query='{}', url_query='{}', offset={}, limit={}): {}",
-        m_storage->name(),
+        storage.name(),
         title_query,
         title_query,
         url_query,
@@ -792,7 +901,7 @@ Vector<StoredOmniboxEngagement> HistoryStore::omnibox_engagements(StringView inp
         limit);
 }
 
-void HistoryStore::remove_entry_for_url(URL::URL const& url, RemoveHistoryEntryEngagements remove_engagements)
+void HistoryStore::remove_entry_for_url(URL::URL const& url, RemoveHistoryEntryEngagements remove_engagements, OnRemoved on_removed)
 {
     if (m_is_disabled)
         return;
@@ -802,7 +911,19 @@ void HistoryStore::remove_entry_for_url(URL::URL const& url, RemoveHistoryEntryE
         return;
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Removing history entry for '{}'", *normalized_url);
-    m_storage->remove_entry_for_url(*normalized_url, remove_engagements);
+    write(
+        [url = normalized_url.release_value(), remove_engagements](StorageImpl& storage) {
+            Vector<String> removed_urls;
+            if (storage.entry_for_url(url).has_value())
+                removed_urls.append(url);
+            storage.remove_entry_for_url(url, remove_engagements);
+            return removed_urls;
+        },
+        [on_removed = move(on_removed)](Vector<String> removed_urls) {
+            if (on_removed)
+                on_removed(move(removed_urls));
+        },
+        IsRemoval::Yes);
 }
 
 static Optional<String> site_key_for_history_entry(URL::URL const& url)
@@ -835,22 +956,27 @@ static bool history_entry_matches_site_key(StringView entry_url, StringView site
         && serialized_host_view[serialized_host_view.length() - site_key.length() - 1] == '.';
 }
 
-Vector<String> HistoryStore::remove_entries_for_same_site(URL::URL const& url)
+void HistoryStore::remove_entries_for_same_site(URL::URL const& url, OnRemoved on_removed)
 {
     if (m_is_disabled)
-        return {};
+        return;
 
     auto site_key = site_key_for_history_entry(url);
     if (!site_key.has_value()) {
-        auto normalized_url = normalize_url_for_history(url);
-        if (!normalized_url.has_value() || !m_storage->entry_for_url(*normalized_url).has_value())
-            return {};
-        remove_entry_for_url(url, RemoveHistoryEntryEngagements::Yes);
-        return { normalized_url.release_value() };
+        remove_entry_for_url(url, RemoveHistoryEntryEngagements::Yes, move(on_removed));
+        return;
     }
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Removing history entries for site '{}'", *site_key);
-    return m_storage->remove_entries_for_same_site(*site_key);
+    write(
+        [site_key = site_key.release_value()](StorageImpl& storage) {
+            return storage.remove_entries_for_same_site(site_key);
+        },
+        [on_removed = move(on_removed)](Vector<String> removed_urls) {
+            if (on_removed)
+                on_removed(move(removed_urls));
+        },
+        IsRemoval::Yes);
 }
 
 void HistoryStore::remove_entries_accessed_since(UnixDateTime since)
@@ -861,7 +987,13 @@ void HistoryStore::remove_entries_accessed_since(UnixDateTime since)
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Removing {} history entries accessed since {}",
         m_storage->name(),
         since.seconds_since_epoch());
-    m_storage->remove_entries_accessed_since(since);
+    write(
+        [since](StorageImpl& storage) {
+            storage.remove_entries_accessed_since(since);
+            return Empty {};
+        },
+        [](Empty) { },
+        IsRemoval::Yes);
 }
 
 void HistoryStore::TransientStorage::record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
@@ -1135,8 +1267,6 @@ void HistoryStore::TransientStorage::remove_entries_accessed_since(UnixDateTime 
 }
 
 // NB: The stores of the UI thread and of the autocomplete thread share it.
-static Atomic<bool> s_has_warned_of_write_failure { false };
-
 HistoryStore::PersistedStorage::PersistedStorage(Database::Database& database, Statements&& statements)
     : m_database(database)
     , m_statements(move(statements))

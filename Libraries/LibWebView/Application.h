@@ -818,6 +818,15 @@ private:
     ExitingHelpers m_exiting_helpers;
 #endif
 
+    // NB: The stores of a session hold on to it as well, as an event that nothing handles any more may keep the session.
+    // Waits for everything that is to be kept for the ordinary session, on whichever thread.
+    void finish_storage_work();
+
+    // For downloads, and files that are small and rarely written, and what copies the log of the other one's database.
+    RefPtr<Database::Worker> m_file_worker;
+    // For cookies, HSTS policies and localStorage alone, which pages wait for.
+    RefPtr<Database::Worker> m_storage_worker;
+
     Optional<Profile> m_profile;
     // Another browser may start on the profile as soon as this is destroyed, so everything that writes to the profile is
     // declared after it.

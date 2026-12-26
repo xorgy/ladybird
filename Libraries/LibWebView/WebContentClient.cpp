@@ -1322,28 +1322,45 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentClient::did_reque
     return cookie;
 }
 
-Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentClient::did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id)
+void WebContentClient::did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, IPC::Reply<ByteString> reply)
 {
     if (auto* page = this->page(page_id))
-        return page->did_request_media_device_salt(move(environment_id));
-    return ByteString {};
+        page->did_request_media_device_salt(environment_id, move(reply));
+    else
+        reply(ByteString {});
 }
 
-Messages::WebContentClient::DidRequestStorageUsageResponse WebContentClient::did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id)
+void WebContentClient::did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, IPC::Reply<u64> reply)
 {
     if (auto* page = this->page(page_id))
-        return page->did_request_storage_usage(move(environment_id));
-
-    return 0u;
+        page->did_request_storage_usage(environment_id, move(reply));
+    else
+        reply(0);
 }
 
-Messages::WebContentClient::ConnectToStorageAreaResponse WebContentClient::connect_to_storage_area(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id)
+void WebContentClient::connect_to_storage_area(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id, IPC::Reply<Optional<Web::StorageAPI::StorageAreaId>, Vector<Utf16String>, Vector<Utf16String>, u64> reply)
 {
-    if (auto* page = this->page(page_id))
-        return page->connect_to_storage_area(storage_endpoint, move(environment_id));
+    auto on_connect = [reply = move(reply)](Optional<StorageAreaRegistry::Connection> connection) {
+        if (!connection.has_value()) {
+            reply({}, {}, {}, 0);
+            return;
+        }
+        Vector<Utf16String> keys;
+        Vector<Utf16String> values;
+        keys.ensure_capacity(connection->items.size());
+        values.ensure_capacity(connection->items.size());
+        for (auto& item : connection->items) {
+            keys.unchecked_append(move(item.key));
+            values.unchecked_append(move(item.value));
+        }
+        reply(connection->id, keys, values, connection->usage);
+    };
 
     // A closed page has no storage to connect to; the mirror stays detached.
-    return { {}, {}, {}, 0 };
+    if (auto* page = this->page(page_id))
+        page->connect_to_storage_area(storage_endpoint, environment_id, move(on_connect));
+    else
+        on_connect({});
 }
 
 void WebContentClient::disconnect_from_storage_area(Web::StorageAPI::StorageAreaId area_id)
@@ -1375,8 +1392,13 @@ Messages::WebContentClient::ConnectToIndexedDbResponse WebContentClient::connect
 
 void WebContentClient::indexed_db_request(u64 client_id, ByteBuffer request)
 {
-    if (!IndexedDBRegistry::the().handle_request(*this, client_id, request.bytes()))
-        did_misbehave("indexed_db_request"sv, "the request is for another process's client, or doesn't decode"sv);
+    if (!IndexedDBRegistry::the().handle_request(*this, client_id, move(request)))
+        indexed_db_request_was_malformed();
+}
+
+void WebContentClient::indexed_db_request_was_malformed()
+{
+    did_misbehave("indexed_db_request"sv, "the request is for another process's client, or doesn't decode"sv);
 }
 
 void WebContentClient::disconnect_from_indexed_db(u64 client_id)
@@ -1384,14 +1406,17 @@ void WebContentClient::disconnect_from_indexed_db(u64 client_id)
     IndexedDBRegistry::the().disconnect(*this, client_id);
 }
 
-Messages::WebContentClient::IndexedDbInspectResponse WebContentClient::indexed_db_inspect(u64 client_id, ByteBuffer inspection)
+void WebContentClient::indexed_db_inspect(u64 client_id, ByteBuffer inspection, IPC::Reply<ByteBuffer> reply)
 {
-    auto result = IndexedDBRegistry::the().inspect(*this, client_id, inspection.bytes());
-    if (!result.has_value()) {
-        did_misbehave("indexed_db_inspect"sv, "the question is for another process's client, or doesn't decode"sv);
-        return ByteBuffer {};
-    }
-    return result.release_value();
+    IndexedDBRegistry::the().inspect(*this, client_id, move(inspection), [weak_this = make_weak_ptr<WebContentClient>(), reply = move(reply)](Optional<ByteBuffer> result) mutable {
+        if (result.has_value()) {
+            reply(result.release_value());
+            return;
+        }
+        if (auto client = weak_this.strong_ref())
+            client->did_misbehave("indexed_db_inspect"sv, "the question is for another process's client, or doesn't decode"sv);
+        reply(ByteBuffer {});
+    });
 }
 
 void WebContentClient::indexed_db_events(u64 client_id, ByteBuffer events)

@@ -5,7 +5,11 @@
  */
 
 #include <AK/NumericLimits.h>
+#include <AK/OwnPtr.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/System.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/DownloadStore.h>
 #include <LibWebView/FileDownloader.h>
@@ -302,4 +306,34 @@ TEST_CASE(estimated_time_remaining)
     download.total_size = 1000;
     download.bytes_per_second = 0;
     EXPECT(!download.estimated_time_remaining().has_value());
+}
+
+TEST_CASE(a_worker_writes_downloads_while_the_event_loop_goes_on)
+{
+    Core::EventLoop loop;
+    auto worker = MUST(Database::Worker::create());
+    auto database = create_database();
+    EXPECT_EQ(MUST(WebView::DownloadStore::migrate_schema(database)), Database::MigrationOutcome::Success);
+    OwnPtr<WebView::DownloadStore> store = MUST(WebView::DownloadStore::create(database, worker.ptr()));
+
+    Atomic<bool> disk_answers { false };
+    worker->run(0, [&]() -> ErrorOr<void> {
+        while (!disk_answers)
+            MUST(Core::System::sleep_ms(1));
+        return {};
+    });
+    store->save_download(example_download(1));
+    store->save_download(example_download(2));
+    store->remove_download(1);
+    // Nothing above waited, or this would not be reached.
+    disk_answers = true;
+
+    // What reads sees every change before it.
+    EXPECT_EQ(resumable_ids(*store), (Vector<i64> { 2 }));
+    EXPECT_EQ(store->maximum_download_id(), 2);
+
+    // A store that goes away has written everything.
+    store->save_download(example_download(3));
+    store = nullptr;
+    EXPECT_EQ(MUST(WebView::DownloadStore::create(database))->maximum_download_id(), 3);
 }

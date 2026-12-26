@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
+#include <AK/AtomicRefCounted.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
@@ -44,8 +46,24 @@ struct ServiceWorkerPartition {
 // page and worker of a partition uses the same ones.
 class WEBVIEW_API ServiceWorkerCacheStorage {
 public:
-    // Takes up the name to cache maps that the store has, and writes every change to the store from here on.
+    // The numbers of the caches and items, which are the same for all storages over the rows of one database. Any thread
+    // may take the next one.
+    struct Numbers : public AtomicRefCounted<Numbers> {
+        Atomic<Web::ServiceWorker::CacheId> last_cache { 0 };
+        Atomic<u64> last_item { 0 };
+    };
+
+    ServiceWorkerCacheStorage() = default;
+    explicit ServiceWorkerCacheStorage(NonnullRefPtr<Numbers> numbers)
+        : m_numbers(move(numbers))
+    {
+    }
+
+    // Takes up the name to cache maps that the store has, and writes every change to the store from here on. The first
+    // storage over a database removes what a browser before left without a name.
     void load_stored_caches(ServiceWorkerCacheStore&);
+    // As load_stored_caches(), but takes up the maps of these partitions alone.
+    void load_stored_caches_of(ServiceWorkerCacheStore&, Function<bool(ServiceWorkerPartition const&)> const& is_wanted);
 
     // Lets go of the caches of the partitions that match without removing them from the store, and takes up what the
     // store has for those partitions.
@@ -134,8 +152,7 @@ private:
 
     Vector<NonnullOwnPtr<PartitionCaches>> m_name_to_cache_maps;
     HashMap<Web::ServiceWorker::CacheId, NonnullOwnPtr<Cache>> m_caches;
-    Web::ServiceWorker::CacheId m_next_cache_id { 0 };
-    u64 m_next_item_id { 0 };
+    NonnullRefPtr<Numbers> m_numbers { adopt_ref(*new Numbers) };
 
     static constexpr u64 QUOTA = 1 * GiB;
     u64 m_quota { QUOTA };

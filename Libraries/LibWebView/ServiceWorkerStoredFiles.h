@@ -34,6 +34,8 @@ public:
     static ErrorOr<NonnullOwnPtr<ServiceWorkerStoredFiles>> create(ByteString directory);
     static NonnullOwnPtr<ServiceWorkerStoredFiles> create_in_memory();
 
+    Optional<ByteString> const& directory() const { return m_directory; }
+
     ErrorOr<void> write(FileId, ReadonlyBytes);
     ErrorOr<ByteBuffer> read(FileId) const;
     void remove(FileId);

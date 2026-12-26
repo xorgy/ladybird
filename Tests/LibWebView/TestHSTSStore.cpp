@@ -6,8 +6,12 @@
 
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Time.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/HSTSStore.h>
 
@@ -170,4 +174,46 @@ TEST_CASE(newer_hsts_schema_reports_database_too_new)
 
     EXPECT_EQ(TRY_OR_FAIL(WebView::HSTSStore::migrate_schema(*database)), Database::MigrationOutcome::DatabaseTooNew);
     EXPECT_EQ(TRY_OR_FAIL(WebView::HSTSStore::migrate_schema(*database, Database::MigrationMode::CheckOnly)), Database::MigrationOutcome::DatabaseTooNew);
+}
+
+TEST_CASE(a_store_with_a_worker_saves_what_changed_and_what_expired)
+{
+    Core::EventLoop loop;
+    Test::TemporaryDirectory directory { "hsts"sv };
+    auto open = [&] { return MUST(Database::Database::create(directory.path().string(), "Ladybird"sv)); };
+    auto other = open();
+    auto writer = open();
+    EXPECT_EQ(TRY_OR_FAIL(WebView::HSTSStore::migrate_schema(*other)), Database::MigrationOutcome::Success);
+    auto worker = TRY_OR_FAIL(Database::Worker::create());
+    OwnPtr<WebView::HSTSStore> store = TRY_OR_FAIL(WebView::HSTSStore::create(*writer, worker.ptr(), AK::Duration::from_milliseconds(5)));
+    auto count = [&] {
+        i64 count = -1;
+        auto statement = MUST(other->prepare_statement("SELECT COUNT(*) FROM HSTSPolicies;"sv));
+        other->execute_statement(statement, [&](auto statement_id) -> ErrorOr<void> {
+            count = other->result_column<i64>(statement_id, 0);
+            return {};
+        });
+        return count;
+    };
+    auto pass = [&](int milliseconds) {
+        bool is_over = false;
+        auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(milliseconds), [&] { is_over = true; });
+        timer->start();
+        loop.spin_until([&] { return is_over; });
+    };
+    store->store_policy("a.test"_string, HTTP::HSTS::ParsedHSTSPolicy { AK::Duration::from_seconds(3600), false });
+    store->store_policy("b.test"_string, HTTP::HSTS::ParsedHSTSPolicy { AK::Duration::from_milliseconds(300), false });
+    pass(100);
+    EXPECT_EQ(count(), 2);
+    pass(400);
+    EXPECT_EQ(count(), 1);
+    // A slow disk is waited for only as the browser quits.
+    TRY_OR_FAIL(writer->set_busy_timeout(10'000));
+    TRY_OR_FAIL(other->execute_raw("BEGIN IMMEDIATE;"));
+    store->store_policy("c.test"_string, HTTP::HSTS::ParsedHSTSPolicy { AK::Duration::from_seconds(3600), false });
+    pass(50);
+    EXPECT(store->is_known_hsts_host("c.test"sv));
+    TRY_OR_FAIL(other->execute_raw("COMMIT;"));
+    store = nullptr;
+    EXPECT_EQ(count(), 2);
 }

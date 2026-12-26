@@ -6,13 +6,15 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/Time.h>
-#include <LibCore/Timer.h>
 #include <LibDatabase/Forward.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/StoreSaver.h>
 
 namespace WebView {
 
@@ -22,7 +24,8 @@ public:
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
 
-    static ErrorOr<NonnullOwnPtr<HSTSStore>> create(Database::Database&);
+    // With a worker, the store writes there, and the connection belongs to it from here on.
+    static ErrorOr<NonnullOwnPtr<HSTSStore>> create(Database::Database&, Database::Worker* = nullptr, AK::Duration save_delay = default_store_save_delay);
     static NonnullOwnPtr<HSTSStore> create();
 
     ~HSTSStore();
@@ -60,24 +63,31 @@ private:
         UnixDateTime purge_expired_policies();
         void remove_policies_observed_since(UnixDateTime since);
 
-        auto take_dirty_policies() { return move(m_dirty_policies); }
+        StoreSaver<Policies>::Changes take_changes();
+        bool has_changes() const { return m_has_expired_policies || !m_dirty_policies.is_empty(); }
+        Optional<UnixDateTime> next_expiry() const;
+        // Called when there is something to save.
+        Function<void()> on_dirty;
         void restore_dirty_policy(String const& domain, StoredPolicy const& policy);
 
     private:
         Policies m_policies;
         Policies m_dirty_policies;
+        // Whether policies expired that the database may still have.
+        bool m_has_expired_policies { false };
     };
 
     struct WEBVIEW_API PersistedStorage {
         ErrorOr<void> insert_policy(String const& domain, StoredPolicy const& policy);
+        ErrorOr<void> save(StoreSaver<TransientStorage::Policies>::Changes const&);
         TransientStorage::Policies select_all_policies();
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
-        RefPtr<Core::Timer> synchronization_timer {};
+        OwnPtr<StoreSaver<TransientStorage::Policies>> saver {};
     };
 
-    explicit HSTSStore(Optional<PersistedStorage>);
+    HSTSStore(Optional<PersistedStorage>, Database::Worker*, AK::Duration save_delay);
 
     AK_MAKE_NONCOPYABLE(HSTSStore);
     AK_MAKE_NONMOVABLE(HSTSStore);

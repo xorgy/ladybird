@@ -7,6 +7,7 @@
 #include <LibCore/DirIterator.h>
 #include <LibCore/Directory.h>
 #include <LibCore/File.h>
+#include <LibCore/LoopStep.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibWebView/ServiceWorkerStoredFiles.h>
 
@@ -63,6 +64,7 @@ ErrorOr<ByteBuffer> ServiceWorkerStoredFiles::read(FileId id) const
         return ByteBuffer::copy(bytes->bytes());
     }
 
+    Core::LoopSite site { "ServiceWorkerStoredFiles::read"sv };
     auto file = TRY(Core::File::open(path_of(id), Core::File::OpenMode::Read));
     return file->read_until_eof();
 }

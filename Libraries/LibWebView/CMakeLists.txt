@@ -104,6 +104,7 @@ set(SOURCES
     SearchEngine.cpp
     ServiceWorkerCacheStorage.cpp
     ServiceWorkerCacheStore.cpp
+    ServiceWorkerCaches.cpp
     ServiceWorkerNavigationBody.cpp
     ServiceWorkerNavigationPreload.cpp
     ServiceWorkerRegistry.cpp

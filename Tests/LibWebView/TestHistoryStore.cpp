@@ -7,9 +7,12 @@
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Directory.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/StandardPaths.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
 #include <LibFileSystem/FileSystem.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/FaviconStore.h>
@@ -1184,4 +1187,115 @@ TEST_CASE(history_ranking_signal_migration_preserves_existing_entries)
     EXPECT_EQ(entry->last_qualifying_visit_time, UnixDateTime::from_seconds_since_epoch(123));
     EXPECT_EQ(entry->score_updated_at, UnixDateTime::from_seconds_since_epoch(123));
     EXPECT_APPROXIMATE(entry->decayed_visit_score, 8.0);
+}
+
+TEST_CASE(a_store_with_a_worker_does_not_wait_for_the_disk)
+{
+    Core::EventLoop loop;
+    Test::TemporaryDirectory directory { "history"sv };
+    auto open = [&] { return MUST(Database::Database::create(directory.path().string(), "History"sv)); };
+    auto other = open();
+    auto reader = open();
+    auto writer = open();
+    VERIFY(MUST(WebView::FaviconStore::migrate_schema(*other)) == Database::MigrationOutcome::Success);
+    VERIFY(MUST(WebView::HistoryStore::migrate_schema(*other)) == Database::MigrationOutcome::Success);
+    auto worker = TRY_OR_FAIL(Database::Worker::create());
+    auto favicons = TRY_OR_FAIL(WebView::FaviconStore::create(*reader, *writer, *worker));
+    auto history = TRY_OR_FAIL(WebView::HistoryStore::create(*reader, *writer, *worker));
+    TRY_OR_FAIL(writer->set_busy_timeout(10'000));
+
+    auto url = parse_url("https://example.com/"sv);
+    TRY_OR_FAIL(other->execute_raw("BEGIN IMMEDIATE;"));
+    auto start = MonotonicTime::now();
+    Vector<WebView::HistoryEntry> recorded;
+    for (int i = 0; i < 3; ++i)
+        history->record_visit(url, "Title"_string, UnixDateTime::from_seconds_since_epoch(i), WebView::HistoryVisitTransition::Link, [&](auto entry) { recorded.append(move(entry)); });
+    auto hash = add_test_favicon(*favicons);
+    history->update_favicon(url, hash);
+    history->update_title(url, "Newer title"_string);
+    // Reads do not wait either. What was added is there, and what is not written yet is not.
+    EXPECT(favicons->favicon_png(hash).has_value());
+    EXPECT(!history->entry_for_url(url).has_value());
+    Optional<Vector<WebView::HistoryEntry>> listed;
+    history->list_entries_later({}, 0, 10, {}, [&](auto entries) { listed = move(entries); });
+    EXPECT(MonotonicTime::now() - start < AK::Duration::from_milliseconds(200));
+    EXPECT(recorded.is_empty());
+
+    TRY_OR_FAIL(other->execute_raw("COMMIT;"));
+    loop.spin_until([&] { return listed.has_value(); });
+    EXPECT_EQ(recorded.size(), 3u);
+    for (size_t i = 0; i < recorded.size(); ++i) {
+        EXPECT_EQ(recorded[i].visit_count, static_cast<i64>(i + 1));
+        EXPECT_EQ(recorded[i].title, "Title"_string);
+    }
+    EXPECT_EQ(listed->size(), 1u);
+    EXPECT_EQ(listed->first().title, "Newer title"_string);
+    EXPECT(listed->first().favicon_png.has_value());
+    EXPECT_EQ(history->entry_for_url(url)->title, "Newer title"_string);
+
+    // What does not change is not written: No row counts as changed, and the log does not grow.
+    auto changes = [&] {
+        i64 changes = 0;
+        worker->finish();
+        auto statement = MUST(writer->prepare_statement("SELECT total_changes();"sv));
+        writer->execute_statement(statement, [&](auto statement_id) -> ErrorOr<void> {
+            changes = writer->result_column<i64>(statement_id, 0);
+            return {};
+        });
+        return changes;
+    };
+    auto before = changes();
+    history->update_favicon(url, add_test_favicon(*favicons));
+    history->update_title(url, "Newer title"_string);
+    EXPECT_EQ(changes(), before);
+    history->update_favicon(url, hash, true);
+    EXPECT_EQ(changes(), before + 1);
+
+    Vector<String> removed;
+    history->remove_entries_for_same_site(url, [&](auto urls) { removed = move(urls); });
+    loop.spin_until([&] { return !removed.is_empty(); });
+    EXPECT_EQ(removed, Vector<String> { "https://example.com/"_string });
+    EXPECT(!history->entry_for_url(url).has_value());
+
+    // A favicon that was removed is stored again once a page has it again.
+    favicons->remove_unreferenced_favicons({});
+    EXPECT_EQ(add_test_favicon(*favicons), hash);
+    worker->finish();
+    EXPECT_EQ(MUST(WebView::FaviconStore::create(*other))->favicon_png(hash).has_value(), true);
+}
+
+TEST_CASE(clearing_the_history_is_neither_turned_away_nor_undone_by_a_later_write)
+{
+    Core::EventLoop loop;
+    Test::TemporaryDirectory directory { "history"sv };
+    auto open = [&] { return MUST(Database::Database::create(directory.path().string(), "History"sv)); };
+    auto other = open();
+    auto reader = open();
+    auto writer = open();
+    VERIFY(MUST(WebView::FaviconStore::migrate_schema(*other)) == Database::MigrationOutcome::Success);
+    VERIFY(MUST(WebView::HistoryStore::migrate_schema(*other)) == Database::MigrationOutcome::Success);
+    auto worker = TRY_OR_FAIL(Database::Worker::create(1000));
+    auto history = TRY_OR_FAIL(WebView::HistoryStore::create(*reader, *writer, *worker));
+    TRY_OR_FAIL(writer->set_busy_timeout(10'000));
+
+    auto url = parse_url("https://example.com/"sv);
+    history->record_visit(url, {}, UnixDateTime::from_seconds_since_epoch(1));
+    worker->finish();
+    EXPECT(history->entry_for_url(url).has_value());
+
+    // More waits than the worker takes, behind another connection that writes.
+    TRY_OR_FAIL(other->execute_raw("BEGIN IMMEDIATE;"));
+    worker->write(*writer, 10'000, [] { return ErrorOr<void> {}; });
+    history->remove_entries_accessed_since(UnixDateTime::earliest());
+    // As a full disk does, this ends its transaction, and with it all that shares that.
+    worker->write(
+        *writer, 0,
+        [&]() -> ErrorOr<void> {
+            TRY(writer->execute_raw("ROLLBACK;"));
+            return Error::from_string_literal("Failed");
+        },
+        {}, Database::Worker::Importance::Required);
+    TRY_OR_FAIL(other->execute_raw("COMMIT;"));
+    worker->finish();
+    EXPECT(!history->entry_for_url(url).has_value());
 }

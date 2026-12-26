@@ -10,7 +10,8 @@
 
 namespace Ladybird {
 
-class HistoryPage final : public WebUIPage {
+class HistoryPage final : public WebUIPage
+    , public Weakable<HistoryPage> {
 public:
     HistoryPage(u64 web_ui_id, WebView::IsPrivate);
 
@@ -18,6 +19,7 @@ public:
 
 private:
     void load_history_entries(JsonValue const&);
+    void did_load_history_entries(i64 request_id, String const& query, size_t offset, size_t limit, Vector<WebView::HistoryEntry>);
     void remove_history_entry(JsonValue const&);
     void forget_history_site(JsonValue const&);
 

@@ -7,6 +7,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/StringFFI.h>
+#include <LibWebView/Utilities.h>
 
 namespace WebView {
 
@@ -35,6 +36,15 @@ PermissionManager::PermissionManager(FFI::PermissionStore const* store, WeakPtr<
     : m_store(store)
     , m_ordinary_session(move(ordinary_session))
 {
+}
+
+void PermissionManager::set_storage_worker(RefPtr<Database::Worker> worker)
+{
+    m_storage_worker = move(worker);
+    FFI::webview_permissions_set_writer(m_store, this, [](void* context, FFI::FfiBytes path, FFI::FfiBytes contents) {
+        auto& manager = *static_cast<PermissionManager*>(context);
+        write_serialized_json_file_later(manager.m_storage_worker, ByteString { string_view(path) }, ByteString { string_view(contents) }, "site permissions"sv);
+    });
 }
 
 PermissionManager::~PermissionManager()

@@ -25,8 +25,6 @@ namespace WebView {
 // For updates to the "Cookies: HTTP State Management Mechanism" RFC, see:
 // https://datatracker.ietf.org/doc/draft-ietf-httpbis-rfc6265bis/history/
 
-static constexpr auto DATABASE_SYNCHRONIZATION_TIMER = AK::Duration::from_seconds(30);
-
 static constexpr u32 COOKIES_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 COOKIES_SCHEMA_PARTITION_KEY_VERSION = 2u;
 static constexpr u32 COOKIES_SCHEMA_HOST_ONLY_KEY_VERSION = 3u;
@@ -141,7 +139,7 @@ ErrorOr<Database::MigrationOutcome> CookieJar::migrate_schema(Database::Database
     return database.migrate("Cookies"sv, migrations, mode);
 }
 
-ErrorOr<NonnullOwnPtr<CookieJar>> CookieJar::create(Database::Database& database, PreviousSessionCookies previous_session_cookies)
+ErrorOr<NonnullOwnPtr<CookieJar>> CookieJar::create(Database::Database& database, PreviousSessionCookies previous_session_cookies, Database::Worker* worker, AK::Duration save_delay)
 {
     Statements statements {};
 
@@ -149,15 +147,15 @@ ErrorOr<NonnullOwnPtr<CookieJar>> CookieJar::create(Database::Database& database
     statements.expire_cookie = TRY(database.prepare_statement("DELETE FROM Cookies WHERE (expiry_time < ?);"sv));
     statements.select_cookies = TRY(database.prepare_statement("SELECT name, value, same_site, creation_time, last_access_time, expiry_time, domain, path, secure, http_only, host_only, persistent, partition_key FROM Cookies WHERE persistent OR ?;"sv));
 
-    return adopt_own(*new CookieJar { PersistedStorage { database, statements, previous_session_cookies }, IsPrivate::No });
+    return adopt_own(*new CookieJar { PersistedStorage { database, statements, previous_session_cookies }, IsPrivate::No, worker, save_delay });
 }
 
 NonnullOwnPtr<CookieJar> CookieJar::create(IsPrivate is_private)
 {
-    return adopt_own(*new CookieJar { OptionalNone {}, is_private });
+    return adopt_own(*new CookieJar { OptionalNone {}, is_private, nullptr, {} });
 }
 
-CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage, IsPrivate is_private)
+CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage, IsPrivate is_private, Database::Worker* worker, AK::Duration save_delay)
     : m_persisted_storage(move(persisted_storage))
     , m_transient_storage(is_private)
 {
@@ -165,35 +163,28 @@ CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage, IsPrivate is_
         return;
 
     // FIXME: Make cookie retrieval lazy so we don't need to retrieve all cookies up front.
-    m_persisted_storage->discard_previous_session_cookies_if_needed();
+    if (auto result = m_persisted_storage->discard_previous_session_cookies_if_needed(); result.is_error())
+        dbgln("Failed to delete session cookies: {}", result.error());
     auto cookies = m_persisted_storage->select_cookies();
     m_transient_storage.set_cookies(move(cookies));
 
-    m_persisted_storage->synchronization_timer = Core::Timer::create_repeating(
-        DATABASE_SYNCHRONIZATION_TIMER,
-        [this]() {
-            // A write that fails, e.g. while another process holds the database's lock, leaves its cookie and the ones
-            // not yet written dirty, and the expired cookies in the database, for the next synchronization to try
-            // again. Each write would wait out the busy timeout, so this one stops at the first failure.
-            bool write_failed = !m_persisted_storage->discard_previous_session_cookies_if_needed();
-            for (auto& [key, cookie] : m_transient_storage.take_dirty_cookies()) {
-                if (!write_failed) {
-                    auto result = m_persisted_storage->insert_cookie(cookie);
-                    if (!result.is_error())
-                        continue;
-                    dbgln("Failed to save cookies: {}", result.error());
-                    write_failed = true;
-                }
-                m_transient_storage.restore_dirty_cookie(move(key), move(cookie));
-            }
-
-            auto now = m_transient_storage.purge_expired_cookies();
-            if (write_failed)
-                return;
-            if (auto result = m_persisted_storage->database->try_execute_statement(m_persisted_storage->statements.expire_cookie, {}, now); result.is_error())
-                dbgln("Failed to delete expired cookies: {}", result.error());
-        });
-    m_persisted_storage->synchronization_timer->start();
+    // One transaction writes everything, with one commit rather than one for each cookie, and a failure writes none, rather
+    // than some.
+    m_persisted_storage->saver = make<StoreSaver<TransientStorage::Cookies>>(
+        "cookies"sv, m_persisted_storage->database, worker,
+        StoreSaver<TransientStorage::Cookies>::Store {
+            .take_changes = [this] { return m_transient_storage.take_changes(); },
+            .restore_changes = [this](auto cookies) {
+                for (auto& [key, cookie] : cookies)
+                    m_transient_storage.restore_dirty_cookie(key, move(cookie)); },
+            .next_expiry = [this] { return m_transient_storage.next_expiry(); },
+            .write = [storage = &*m_persisted_storage](auto const& changes) { return storage->save(changes); },
+        },
+        save_delay);
+    m_transient_storage.on_dirty = [saver = m_persisted_storage->saver.ptr()] { saver->did_change(); };
+    // NB: What expired since the last run, or what that could not discard of the session before it, is still in the database.
+    if (m_transient_storage.has_changes() || m_persisted_storage->previous_session_cookies == PreviousSessionCookies::Discard)
+        m_persisted_storage->saver->did_change();
 }
 
 CookieJar::~CookieJar()
@@ -204,8 +195,8 @@ CookieJar::~CookieJar()
     if (!m_persisted_storage.has_value())
         return;
 
-    m_persisted_storage->synchronization_timer->stop();
-    m_persisted_storage->synchronization_timer->on_timeout();
+    m_transient_storage.on_dirty = {};
+    m_persisted_storage->saver->finish();
 }
 
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.8.3
@@ -675,6 +666,8 @@ void CookieJar::delete_all_cookies(URL::URL const& url)
 void CookieJar::expire_cookies_accessed_since(UnixDateTime since)
 {
     m_transient_storage.expire_and_purge_cookies_accessed_since(since);
+    if (m_persisted_storage.has_value())
+        m_persisted_storage->saver->save_now();
 }
 
 Requests::CacheSizes CookieJar::estimate_storage_size_accessed_since(UnixDateTime since) const
@@ -790,6 +783,8 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
     auto cookie_for_notification = cookie;
     m_cookies.set(key, cookie);
     m_dirty_cookies.set(move(key), move(cookie));
+    if (on_dirty)
+        on_dirty();
 
     // We skip notifying about updating expired cookies, as they will be notified as being
     // expired immediately after instead.
@@ -810,6 +805,20 @@ void CookieJar::TransientStorage::restore_dirty_cookie(CookieStorageKey key, HTT
     m_dirty_cookies.ensure(move(key), [&] { return move(cookie); });
 }
 
+StoreSaver<CookieJar::TransientStorage::Cookies>::Changes CookieJar::TransientStorage::take_changes()
+{
+    auto now = purge_expired_cookies();
+    return { .items = move(m_dirty_cookies), .has_expired = exchange(m_has_expired_cookies, false), .now = now };
+}
+
+Optional<UnixDateTime> CookieJar::TransientStorage::next_expiry() const
+{
+    Optional<UnixDateTime> next_expiry;
+    for (auto const& [key, cookie] : m_cookies)
+        next_expiry = min(next_expiry.value_or(cookie.expiry_time), cookie.expiry_time);
+    return next_expiry;
+}
+
 Optional<HTTP::Cookie::Cookie const&> CookieJar::TransientStorage::get_cookie(CookieStorageKey const& key)
 {
     return m_cookies.get(key);
@@ -828,6 +837,9 @@ UnixDateTime CookieJar::TransientStorage::purge_expired_cookies(Optional<AK::Dur
     auto is_expired = [&](auto const&, auto const& cookie) { return cookie.expiry_time < now; };
 
     if (auto removed_entries = m_cookies.take_all_matching(is_expired); !removed_entries.is_empty()) {
+        m_has_expired_cookies = true;
+        if (on_dirty)
+            on_dirty();
         // NB: A cookie that expires at the earliest time was removed on purpose, which was told then.
         if (m_on_cookie_change) {
             for (auto const& entry : removed_entries) {
@@ -915,6 +927,19 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
     });
 }
 
+ErrorOr<void> CookieJar::PersistedStorage::save(StoreSaver<TransientStorage::Cookies>::Changes const& changes)
+{
+    TRY(discard_previous_session_cookies_if_needed());
+    bool has_expired = changes.has_expired;
+    for (auto const& [key, cookie] : changes.items) {
+        TRY(insert_cookie(cookie));
+        has_expired |= cookie.expiry_time < changes.now;
+    }
+    if (has_expired)
+        TRY(database->try_execute_statement(statements.expire_cookie, {}, changes.now));
+    return {};
+}
+
 ErrorOr<void> CookieJar::PersistedStorage::insert_cookie(HTTP::Cookie::Cookie const& cookie)
 {
     return database->try_execute_statement(
@@ -966,19 +991,16 @@ static HTTP::Cookie::Cookie parse_cookie(Database::Database& database, Database:
 }
 
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.7
-bool CookieJar::PersistedStorage::discard_previous_session_cookies_if_needed()
+ErrorOr<void> CookieJar::PersistedStorage::discard_previous_session_cookies_if_needed()
 {
     if (previous_session_cookies != PreviousSessionCookies::Discard)
-        return true;
+        return {};
 
     // When "the current session is over" (as defined by the user agent), the user agent MUST remove from the cookie
     // store all cookies with the persistent-flag set to false.
-    if (auto result = database->execute_raw("DELETE FROM Cookies WHERE NOT persistent;"); result.is_error()) {
-        dbgln("Failed to delete session cookies: {}", result.error());
-        return false;
-    }
+    TRY(database->execute_raw("DELETE FROM Cookies WHERE NOT persistent;"));
     previous_session_cookies = PreviousSessionCookies::Ignore;
-    return true;
+    return {};
 }
 
 CookieJar::TransientStorage::Cookies CookieJar::PersistedStorage::select_cookies()

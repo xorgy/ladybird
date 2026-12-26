@@ -8,9 +8,9 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/ByteString.h>
 #include <AK/GenericShorthands.h>
-#include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
@@ -173,7 +173,7 @@ public:
     void set_from_rust(FFI::RustUrl const&);
     static void set_from_rust_callback(void* url, FFI::RustUrl const*);
 
-    struct BlobURLEntryStorage : public RefCounted<BlobURLEntryStorage> {
+    struct BlobURLEntryStorage : public AtomicRefCounted<BlobURLEntryStorage> {
         explicit BlobURLEntryStorage(BlobURLEntry entry)
             : entry(move(entry))
         {

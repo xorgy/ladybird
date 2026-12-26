@@ -10,6 +10,7 @@
 #include <LibCrypto/Hash/Hash.h>
 #include <LibDatabase/Database.h>
 #include <LibDatabase/ResultRow.h>
+#include <LibDatabase/Worker.h>
 #include <LibWebView/FaviconStore.h>
 
 namespace WebView {
@@ -57,6 +58,13 @@ ErrorOr<NonnullOwnPtr<FaviconStore>> FaviconStore::create(Database::Database& da
     )#"sv));
 
     return adopt_own(*new FaviconStore { adopt_own<StorageImpl>(*new PersistedStorage { database, statements }) });
+}
+
+ErrorOr<NonnullOwnPtr<FaviconStore>> FaviconStore::create(Database::Database& reader, Database::Database& writer, Database::Worker& worker)
+{
+    auto reading_store = TRY(create(reader));
+    auto writing_store = TRY(create(writer));
+    return adopt_own(*new FaviconStore { adopt_own<StorageImpl>(*new BackgroundStorage { move(reading_store->m_storage), writer, move(writing_store->m_storage), worker }) });
 }
 
 NonnullOwnPtr<FaviconStore> FaviconStore::create()
@@ -180,6 +188,69 @@ void FaviconStore::PersistedStorage::remove_unreferenced_favicons(HashTable<Stri
     });
     if (result.is_error())
         warnln("Unable to remove unreferenced favicons: {}", result.error());
+}
+
+FaviconStore::BackgroundStorage::BackgroundStorage(NonnullOwnPtr<StorageImpl> reader, NonnullRefPtr<Database::Database> database, NonnullOwnPtr<StorageImpl> writer, Database::Worker& worker)
+    : m_reader(move(reader))
+    , m_database(move(database))
+    , m_writer(move(writer))
+    , m_worker(worker)
+{
+}
+
+FaviconStore::BackgroundStorage::~BackgroundStorage()
+{
+    m_worker.finish();
+}
+
+bool FaviconStore::BackgroundStorage::add_favicon(String const& hash, ByteBuffer favicon_png)
+{
+    // NB: A removal that is on its way may take what is stored, or what is about to be.
+    if (m_removals_on_their_way == 0 && (m_stored_favicons.contains(hash) || m_favicons_on_their_way.contains(hash)))
+        return true;
+
+    auto size = favicon_png.size();
+    m_worker.write(
+        *m_database, size,
+        [writer = m_writer.ptr(), hash, favicon_png = MUST(ByteBuffer::copy(favicon_png))]() mutable -> ErrorOr<void> {
+            if (!writer->add_favicon(hash, move(favicon_png)))
+                return Error::from_string_literal("Unable to store a favicon");
+            return {};
+        },
+        [weak_this = make_weak_ptr<BackgroundStorage>(), hash](ErrorOr<void> result) {
+            if (!weak_this)
+                return;
+            weak_this->m_favicons_on_their_way.remove(hash);
+            if (!result.is_error() && weak_this->m_removals_on_their_way == 0)
+                weak_this->m_stored_favicons.set(hash);
+        });
+    m_favicons_on_their_way.set(hash, move(favicon_png));
+    return true;
+}
+
+Optional<ByteBuffer> FaviconStore::BackgroundStorage::favicon_png(StringView hash)
+{
+    if (auto favicon = m_favicons_on_their_way.get(hash); favicon.has_value())
+        return MUST(ByteBuffer::copy(*favicon));
+    return m_reader->favicon_png(hash);
+}
+
+void FaviconStore::BackgroundStorage::remove_unreferenced_favicons(HashTable<String> const& referenced_hashes)
+{
+    m_stored_favicons.clear();
+    ++m_removals_on_their_way;
+    // NB: This comes once, and what it keeps is small.
+    m_worker.run(
+        referenced_hashes.size() * 64,
+        [writer = m_writer.ptr(), referenced_hashes]() -> ErrorOr<void> {
+            writer->remove_unreferenced_favicons(referenced_hashes);
+            return {};
+        },
+        [weak_this = make_weak_ptr<BackgroundStorage>()](ErrorOr<void>) {
+            if (weak_this)
+                --weak_this->m_removals_on_their_way;
+        },
+        Database::Worker::Importance::Required);
 }
 
 }

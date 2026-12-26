@@ -13,8 +13,6 @@
 
 namespace WebView {
 
-static constexpr auto DATABASE_SYNCHRONIZATION_TIMER = AK::Duration::from_seconds(30);
-
 static constexpr u32 HSTS_SCHEMA_BASELINE_VERSION = 1u;
 
 ErrorOr<Database::MigrationOutcome> HSTSStore::migrate_schema(Database::Database& database, Database::MigrationMode mode)
@@ -36,7 +34,7 @@ ErrorOr<Database::MigrationOutcome> HSTSStore::migrate_schema(Database::Database
     return database.migrate("HSTSPolicies"sv, migrations, mode);
 }
 
-ErrorOr<NonnullOwnPtr<HSTSStore>> HSTSStore::create(Database::Database& database)
+ErrorOr<NonnullOwnPtr<HSTSStore>> HSTSStore::create(Database::Database& database, Database::Worker* worker, AK::Duration save_delay)
 {
     Statements statements {};
 
@@ -44,15 +42,15 @@ ErrorOr<NonnullOwnPtr<HSTSStore>> HSTSStore::create(Database::Database& database
     statements.delete_expired = TRY(database.prepare_statement("DELETE FROM HSTSPolicies WHERE (expiry_time < ?);"sv));
     statements.select_all_policies = TRY(database.prepare_statement("SELECT domain, expiry_time, include_sub_domains, last_observed_time FROM HSTSPolicies;"sv));
 
-    return adopt_own(*new HSTSStore { PersistedStorage { database, statements } });
+    return adopt_own(*new HSTSStore { PersistedStorage { database, statements }, worker, save_delay });
 }
 
 NonnullOwnPtr<HSTSStore> HSTSStore::create()
 {
-    return adopt_own(*new HSTSStore { OptionalNone {} });
+    return adopt_own(*new HSTSStore { OptionalNone {}, nullptr, {} });
 }
 
-HSTSStore::HSTSStore(Optional<PersistedStorage> persisted_storage)
+HSTSStore::HSTSStore(Optional<PersistedStorage> persisted_storage, Database::Worker* worker, AK::Duration save_delay)
     : m_persisted_storage(move(persisted_storage))
 {
     if (!m_persisted_storage.has_value())
@@ -61,31 +59,22 @@ HSTSStore::HSTSStore(Optional<PersistedStorage> persisted_storage)
     auto policies = m_persisted_storage->select_all_policies();
     m_transient_storage.set_policies(move(policies));
 
-    m_persisted_storage->synchronization_timer = Core::Timer::create_repeating(
-        DATABASE_SYNCHRONIZATION_TIMER,
-        [this]() {
-            // A write that fails, e.g. while another process holds the database's lock, leaves its policy and the ones
-            // not yet written dirty, and the expired policies in the database, for the next synchronization to try
-            // again. Each write would wait out the busy timeout, so this one stops at the first failure.
-            bool write_failed = false;
-            for (auto& [domain, policy] : m_transient_storage.take_dirty_policies()) {
-                if (!write_failed) {
-                    auto result = m_persisted_storage->insert_policy(domain, policy);
-                    if (!result.is_error())
-                        continue;
-                    dbgln("Failed to save HSTS policies: {}", result.error());
-                    write_failed = true;
-                }
-                m_transient_storage.restore_dirty_policy(domain, policy);
-            }
-
-            auto now = m_transient_storage.purge_expired_policies();
-            if (write_failed)
-                return;
-            if (auto result = m_persisted_storage->database->try_execute_statement(m_persisted_storage->statements.delete_expired, {}, now.milliseconds_since_epoch()); result.is_error())
-                dbgln("Failed to delete expired HSTS policies: {}", result.error());
-        });
-    m_persisted_storage->synchronization_timer->start();
+    // One transaction writes everything, with one commit, and a failure writes none, rather than some.
+    m_persisted_storage->saver = make<StoreSaver<TransientStorage::Policies>>(
+        "HSTS policies"sv, m_persisted_storage->database, worker,
+        StoreSaver<TransientStorage::Policies>::Store {
+            .take_changes = [this] { return m_transient_storage.take_changes(); },
+            .restore_changes = [this](auto policies) {
+                for (auto const& [domain, policy] : policies)
+                    m_transient_storage.restore_dirty_policy(domain, policy); },
+            .next_expiry = [this] { return m_transient_storage.next_expiry(); },
+            .write = [storage = &*m_persisted_storage](auto const& changes) { return storage->save(changes); },
+        },
+        save_delay);
+    m_transient_storage.on_dirty = [saver = m_persisted_storage->saver.ptr()] { saver->did_change(); };
+    // NB: What expired since the last run is still in the database.
+    if (m_transient_storage.has_changes())
+        m_persisted_storage->saver->did_change();
 }
 
 HSTSStore::~HSTSStore()
@@ -93,8 +82,8 @@ HSTSStore::~HSTSStore()
     if (!m_persisted_storage.has_value())
         return;
 
-    m_persisted_storage->synchronization_timer->stop();
-    m_persisted_storage->synchronization_timer->on_timeout();
+    m_transient_storage.on_dirty = {};
+    m_persisted_storage->saver->finish();
 }
 
 // https://www.rfc-editor.org/rfc/rfc6797#section-8.1
@@ -167,6 +156,8 @@ bool HSTSStore::is_known_hsts_host(StringView domain)
 void HSTSStore::remove_policies_observed_since(UnixDateTime since)
 {
     m_transient_storage.remove_policies_observed_since(since);
+    if (m_persisted_storage.has_value())
+        m_persisted_storage->saver->save_now();
 }
 
 void HSTSStore::TransientStorage::set_policies(Policies policies)
@@ -206,6 +197,22 @@ void HSTSStore::TransientStorage::set_policy(String const& domain, StoredPolicy 
 
     m_policies.set(domain, policy);
     m_dirty_policies.set(domain, policy);
+    if (on_dirty)
+        on_dirty();
+}
+
+StoreSaver<HSTSStore::TransientStorage::Policies>::Changes HSTSStore::TransientStorage::take_changes()
+{
+    auto now = purge_expired_policies();
+    return { .items = move(m_dirty_policies), .has_expired = exchange(m_has_expired_policies, false), .now = now };
+}
+
+Optional<UnixDateTime> HSTSStore::TransientStorage::next_expiry() const
+{
+    Optional<UnixDateTime> next_expiry;
+    for (auto const& [domain, policy] : m_policies)
+        next_expiry = min(next_expiry.value_or(policy.expiry), policy.expiry);
+    return next_expiry;
 }
 
 Optional<HSTSStore::StoredPolicy const&> HSTSStore::TransientStorage::get_policy(StringView domain) const
@@ -224,6 +231,8 @@ void HSTSStore::TransientStorage::update_last_observed_time(StringView domain)
 
     it->value.last_observed_time = UnixDateTime::now();
     m_dirty_policies.set(it->key, it->value);
+    if (on_dirty)
+        on_dirty();
 }
 
 void HSTSStore::TransientStorage::remove_policies_observed_since(UnixDateTime since)
@@ -246,8 +255,24 @@ UnixDateTime HSTSStore::TransientStorage::purge_expired_policies()
     // cache.
     auto now = UnixDateTime::now();
     auto is_expired = [&](auto const&, auto const& policy) { return policy.expiry < now; };
-    m_policies.remove_all_matching(is_expired);
+    if (m_policies.remove_all_matching(is_expired)) {
+        m_has_expired_policies = true;
+        if (on_dirty)
+            on_dirty();
+    }
     return now;
+}
+
+ErrorOr<void> HSTSStore::PersistedStorage::save(StoreSaver<TransientStorage::Policies>::Changes const& changes)
+{
+    bool has_expired = changes.has_expired;
+    for (auto const& [domain, policy] : changes.items) {
+        TRY(insert_policy(domain, policy));
+        has_expired |= policy.expiry < changes.now;
+    }
+    if (has_expired)
+        TRY(database->try_execute_statement(statements.delete_expired, {}, changes.now.milliseconds_since_epoch()));
+    return {};
 }
 
 ErrorOr<void> HSTSStore::PersistedStorage::insert_policy(String const& domain, StoredPolicy const& policy)

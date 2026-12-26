@@ -1370,26 +1370,15 @@ Optional<u64> WebContentPage::connect_to_indexed_db(Web::HTML::EnvironmentId con
     return IndexedDBRegistry::the().connect(client().session(), *canonical_key, client());
 }
 
-Messages::WebContentClient::ConnectToStorageAreaResponse WebContentPage::connect_to_storage_area(Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id)
+void WebContentPage::connect_to_storage_area(Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId const& environment_id, Function<void(Optional<StorageAreaRegistry::Connection>)> on_connect)
 {
     auto canonical_key = canonical_storage_key(environment_id);
     auto* storage_jar = this->storage_jar(storage_endpoint);
-    if (!canonical_key.has_value() || !storage_jar)
-        return { {}, {}, {}, 0 };
-
-    auto connection = StorageAreaRegistry::the().connect(client(), *storage_jar, storage_endpoint, *canonical_key);
-    if (!connection.has_value())
-        return { {}, {}, {}, 0 };
-
-    Vector<Utf16String> keys;
-    Vector<Utf16String> values;
-    keys.ensure_capacity(connection->items.size());
-    values.ensure_capacity(connection->items.size());
-    for (auto& item : connection->items) {
-        keys.unchecked_append(move(item.key));
-        values.unchecked_append(move(item.value));
+    if (!canonical_key.has_value() || !storage_jar) {
+        on_connect({});
+        return;
     }
-    return { connection->id, move(keys), move(values), connection->usage };
+    StorageAreaRegistry::the().connect_later(client(), *storage_jar, storage_endpoint, canonical_key.release_value(), move(on_connect));
 }
 
 void WebContentPage::did_change_needs_beforeunload_check(bool needs_beforeunload_check)
@@ -4967,39 +4956,55 @@ void WebContentPage::register_dedicated_worker(Web::HTML::WorkerAgentStartReques
     WorkerAgentManager::the().register_dedicated_worker(client(), *outside_settings, move(request), move(end));
 }
 
-Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentPage::did_request_media_device_salt(Web::HTML::EnvironmentId environment_id)
+void WebContentPage::did_request_media_device_salt(Web::HTML::EnvironmentId const& environment_id, IPC::Reply<ByteString> reply)
 {
     auto key = canonical_storage_key(environment_id);
-    if (!key.has_value())
-        return ByteString {};
-    auto& jar = *client().session().storage_jar;
-    auto endpoint = Web::StorageAPI::StorageEndpointType::MediaDeviceIdSalt;
-    jar.mark_accessed(endpoint, *key);
-    if (auto salt = jar.get_item(endpoint, *key, {}); salt.has_value())
-        return salt->to_byte_string();
-    auto salt = Utf16String::from_utf8(generate_random_uuid());
-    if (jar.set_item(endpoint, *key, {}, salt).has<StorageOperationError>())
-        return ByteString {};
-    return salt.to_byte_string();
+    if (!key.has_value()) {
+        reply(ByteString {});
+        return;
+    }
+    client().session().storage_jar->get_or_set_item_later(
+        Web::StorageAPI::StorageEndpointType::MediaDeviceIdSalt, *key, {}, Utf16String::from_utf8(generate_random_uuid()),
+        [reply = move(reply)](Optional<Utf16String> salt) mutable { reply(salt.has_value() ? salt->to_byte_string() : ByteString {}); });
 }
 
-Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_request_storage_usage(Web::HTML::EnvironmentId environment_id)
+void WebContentPage::did_request_storage_usage(Web::HTML::EnvironmentId const& environment_id, IPC::Reply<u64> reply)
 {
     auto canonical_key = canonical_storage_key(environment_id);
-    if (!canonical_key.has_value())
-        return 0;
-    auto usage = client().session().storage_jar->usage(*canonical_key);
-    if (auto* store = client().session().file_system_store.ptr())
-        usage += store->usage(*canonical_key);
-    usage += IndexedDBRegistry::the().usage(client().session(), *canonical_key);
+    if (!canonical_key.has_value()) {
+        reply(0);
+        return;
+    }
+
+    // NB: Each store adds its part where it keeps it, which is on the thread of the databases for most, and the last one
+    //     answers.
+    struct Sum : public RefCounted<Sum> {
+        explicit Sum(IPC::Reply<u64> reply)
+            : reply(move(reply))
+        {
+        }
+        ~Sum() { reply(usage); }
+
+        u64 usage { 0 };
+        IPC::Reply<u64> reply;
+    };
+    auto sum = make_ref_counted<Sum>(move(reply));
+    auto add = [&] {
+        return [sum](u64 usage) { sum->usage += usage; };
+    };
+
+    auto& session = client().session();
+    if (auto* store = session.file_system_store.ptr())
+        add()(store->usage(*canonical_key));
+    session.storage_jar->usage_later(*canonical_key, add());
+    IndexedDBRegistry::the().usage(session, *canonical_key, add());
     if (auto settings = hosted_environment(environment_id); settings.has_value()) {
         ServiceWorkerClientEnvironment client_environment {
             .connection = ServiceWorkerClientConnection { client() },
             .settings = *settings,
         };
-        usage += client().session().service_worker_registry->storage_usage(client_environment);
+        session.service_worker_registry->storage_usage(client_environment, add());
     }
-    return usage;
 }
 
 void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)
@@ -5092,7 +5097,7 @@ void WebContentPage::did_request_cache_storage_operation(Web::HTML::EnvironmentI
         .connection = ServiceWorkerClientConnection { client() },
         .settings = *settings,
     };
-    client().session().service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
+    client().session().service_worker_registry->cache_storage_operation(client_environment, move(request), move(reply));
 }
 
 void WebContentPage::did_release_cache_objects(Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids)

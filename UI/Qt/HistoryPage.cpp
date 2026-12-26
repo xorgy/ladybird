@@ -88,12 +88,21 @@ void HistoryPage::load_history_entries(JsonValue const& data)
         limit = DEFAULT_HISTORY_PAGE_SIZE;
 
     // NB: A private window keeps no history, so its page shows none of the normal windows' history.
-    Vector<WebView::HistoryEntry> entries;
-    if (m_is_private == WebView::IsPrivate::No)
-        entries = Application::history_store().list_entries(query, offset, *limit + 1);
-    auto has_more = entries.size() > *limit;
+    if (m_is_private == WebView::IsPrivate::Yes) {
+        did_load_history_entries(request_id, query, offset, *limit, {});
+        return;
+    }
+    Application::history_store().list_entries_later(query, offset, *limit + 1, {}, [weak_this = make_weak_ptr<HistoryPage>(), request_id, query, offset, limit = *limit](auto entries) {
+        if (weak_this)
+            weak_this->did_load_history_entries(request_id, query, offset, limit, move(entries));
+    });
+}
+
+void HistoryPage::did_load_history_entries(i64 request_id, String const& query, size_t offset, size_t limit, Vector<WebView::HistoryEntry> entries)
+{
+    auto has_more = entries.size() > limit;
     if (has_more)
-        entries.resize(*limit);
+        entries.resize(limit);
 
     JsonArray serialized_entries;
     serialized_entries.ensure_capacity(entries.size());
@@ -108,6 +117,17 @@ void HistoryPage::load_history_entries(JsonValue const& data)
     result.set("entries"sv, move(serialized_entries));
 
     send_message("loadHistoryEntries"_string, move(result));
+}
+
+static void tell_hub_of_removed_pages(Vector<String> removed_urls)
+{
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub || removed_urls.is_empty())
+        return;
+    if (removed_urls.size() > WebView::ExtensionPlaces::max_removed_history_urls)
+        hub->async_history_pages_removed(true, {});
+    else
+        hub->async_history_pages_removed(false, removed_urls);
 }
 
 void HistoryPage::remove_history_entry(JsonValue const& data)
@@ -126,10 +146,7 @@ void HistoryPage::remove_history_entry(JsonValue const& data)
     // NB: What was typed to reach a bookmarked page stays, so the omnibox keeps offering it.
     auto remove_engagements = Application::bookmark_store().is_bookmarked(*parsed_url) ? WebView::RemoveHistoryEntryEngagements::No : WebView::RemoveHistoryEntryEngagements::Yes;
     auto& history = Application::history_store();
-    auto entry = history.entry_for_url(*parsed_url);
-    history.remove_entry_for_url(*parsed_url, remove_engagements);
-    if (entry.has_value())
-        HubConnection::the().async_history_pages_removed(false, Vector<String> { entry->url });
+    history.remove_entry_for_url(*parsed_url, remove_engagements, tell_hub_of_removed_pages);
 }
 
 void HistoryPage::forget_history_site(JsonValue const& data)
@@ -145,13 +162,7 @@ void HistoryPage::forget_history_site(JsonValue const& data)
     if (!parsed_url.has_value())
         return;
 
-    auto removed_urls = Application::history_store().remove_entries_for_same_site(*parsed_url);
-    if (removed_urls.is_empty())
-        return;
-    if (removed_urls.size() > WebView::ExtensionPlaces::max_removed_history_urls)
-        HubConnection::the().async_history_pages_removed(true, {});
-    else
-        HubConnection::the().async_history_pages_removed(false, removed_urls);
+    Application::history_store().remove_entries_for_same_site(*parsed_url, tell_hub_of_removed_pages);
 }
 
 }

@@ -10,6 +10,7 @@
 #include <LibCore/Directory.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
@@ -331,6 +332,7 @@ void FileSystemStore::collect_subtree(String const& storage_key, Entry const& en
 
 Response FileSystemStore::handle_request(String const& storage_key, Owner owner, Web::HTML::EnvironmentId const& environment, Request const& request)
 {
+    Core::LoopSite site { "FileSystemStore::handle_request"sv };
     switch (request.operation) {
     case Operation::GetChild:
         return get_child(storage_key, request);

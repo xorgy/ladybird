@@ -74,6 +74,15 @@ IndexedDBStore::IndexedDBStore(NonnullRefPtr<Database::Database> database, State
 {
 }
 
+ErrorOr<NonnullOwnPtr<IndexedDBStore>> IndexedDBStore::open_another() const
+{
+    auto const& path = m_database->database_path();
+    if (!path.has_value())
+        return Error::from_string_literal("The IndexedDB databases are not in a file");
+    auto database = TRY(Database::Database::create(path->dirname(), path->title(), { .busy_timeout_in_milliseconds = Database::Worker::busy_timeout_in_milliseconds }));
+    return create(database);
+}
+
 bool IndexedDBStore::load(StringView storage_key_view, size_t largest_value, OnDatabase const& on_database, OnRecord const& on_record)
 {
     auto storage_key = MUST(String::from_utf8(storage_key_view));

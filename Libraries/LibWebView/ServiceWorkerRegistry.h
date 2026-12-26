@@ -17,6 +17,7 @@
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibCore/Forward.h>
+#include <LibDatabase/Forward.h>
 #include <LibFetch/Fetch/Infrastructure/ClientContextSnapshot.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/ServiceWorker/FetchEventChannel.h>
@@ -34,7 +35,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/ServiceWorkerCacheStorage.h>
+#include <LibWebView/ServiceWorkerCaches.h>
 #include <LibWebView/ServiceWorkerNavigationPreload.h>
 #include <LibWebView/ServiceWorkerScriptFetch.h>
 
@@ -115,9 +116,9 @@ public:
     void service_worker_did_request_claim(Web::HTML::WorkerAgentId, IPC::Reply<bool> reply);
     void service_worker_did_request_client_navigation(Web::HTML::WorkerAgentId, String const& client_id, URL::URL const&, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerJobError>, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply);
     void connect_fetch_channel(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerId, IPC::Reply<bool, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>>> reply);
-    void cache_storage_operation(ServiceWorkerClientEnvironment const&, Web::ServiceWorker::CacheStorageRequest const&, IPC::Reply<Web::ServiceWorker::CacheStorageResult> reply);
+    void cache_storage_operation(ServiceWorkerClientEnvironment const&, Web::ServiceWorker::CacheStorageRequest, IPC::Reply<Web::ServiceWorker::CacheStorageResult> reply);
     void cache_objects_were_released(Web::HTML::EnvironmentId const& client, ReadonlySpan<Web::ServiceWorker::CacheId>);
-    u64 storage_usage(ServiceWorkerClientEnvironment const&);
+    void storage_usage(ServiceWorkerClientEnvironment const&, Function<void(u64)> on_usage);
     void client_did_fetch_subresource(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerId);
     void service_worker_did_request_clients(Web::HTML::WorkerAgentId, String const& client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply);
 
@@ -126,6 +127,11 @@ public:
     void service_worker_did_post_message_to_client(Web::HTML::WorkerAgentId, String const& client_id, Web::HTML::SerializedTransferRecord);
     void service_worker_process_did_exit(Web::HTML::WorkerAgentId);
 
+    // Has the worker do everything with the session's store of registrations from here on, so that nothing of it holds up
+    // the event loop. Without one, the event loop does it. The caches have workers of the session's pool.
+    void set_storage_worker(NonnullRefPtr<Database::Worker>);
+    // Waits until everything is stored, which leaves the session's stores to this thread until it asks for more.
+    void settle();
     void load_stored_registrations();
     void load_stored_caches();
 
@@ -187,6 +193,11 @@ private:
 
         Optional<Web::HTML::WorkerAgentId> agent_id;
         RefPtr<WebWorkerClient> process;
+        Optional<Web::HTML::EnvironmentId> environment_id_of_process {};
+        // Whether the process is there, but was not told to start the worker yet, as its scripts are still read. What it
+        // is to be sent after that waits here.
+        bool waits_for_scripts { false };
+        Vector<Function<void(WebWorkerClient&)>> messages_waiting_for_start {};
         AwaitedStep awaited_step { AwaitedStep::None };
         Optional<JobInProgress> job_in_progress;
         Optional<URL::Origin> top_level_origin;
@@ -369,9 +380,13 @@ private:
     void register_(RegistrationKey const& job_queue_key, Job&);
     void update(RegistrationKey const& job_queue_key, Job&);
     void continue_update(u64 job_id, ServiceWorkerScriptFetch::Result);
+    void continue_update_with_scripts(u64 job_id, ServiceWorkerScriptFetch::Result, Optional<Vector<Web::ServiceWorker::ServiceWorkerScriptResource>> stored_scripts_of_newest_worker);
     void fail_update(ServiceWorkerRecord&, Web::ServiceWorker::ServiceWorkerJobError);
     void record_script(ServiceWorkerRecord&, Web::ServiceWorker::ServiceWorkerScriptResource);
     bool run_service_worker(ServiceWorkerRecord&);
+    void start_service_worker_process(ServiceWorkerRecord&, Registration const&, Vector<Web::ServiceWorker::ServiceWorkerScriptResource>);
+    // Sends the worker's process something, but not before the message that starts the worker.
+    static void send_once_started(ServiceWorkerRecord&, Function<void(WebWorkerClient&)>);
     void install(ServiceWorkerRecord&);
     void finish_install(ServiceWorkerRecord&, bool install_failed);
     void activate(Registration&);
@@ -414,6 +429,7 @@ private:
     void store_registration(Registration&);
     void forget_stored_registration(Registration&, KeepWorkersRunnable);
     Optional<Vector<Web::ServiceWorker::ServiceWorkerScriptResource>> script_resource_map_of(ServiceWorkerRecord const&) const;
+    void load_stored_scripts(Web::ServiceWorker::ServiceWorkerId, Function<void(Optional<Vector<Web::ServiceWorker::ServiceWorkerScriptResource>>)> on_load) const;
     void clear_registrations_matching(Function<bool(Registration const&)> const&);
     void finish_clients_request_if_described(ClientsRequest&);
     void finish_clients_request(ClientsRequest&);
@@ -473,7 +489,9 @@ private:
     };
     Vector<ScheduledSoftUpdate> m_scheduled_soft_updates;
     Vector<WaitingClientsGet> m_clients_gets_waiting_for_execution_ready;
-    ServiceWorkerCacheStorage m_cache_storage;
+    ServiceWorkerCaches m_caches;
+    // Writes the registrations.
+    RefPtr<Database::Worker> m_storage_worker;
 
     HashMap<NavigationFetchEventId, NavigationFetchEvent> m_navigation_fetch_events;
 

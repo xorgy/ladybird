@@ -6,12 +6,16 @@
 
 #include <AK/NonnullOwnPtr.h>
 #include <AK/QuickSort.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/CookieJar.h>
+#include <sys/stat.h>
 
 static URL::URL parse_url(StringView url)
 {
@@ -435,4 +439,132 @@ TEST_CASE(expire_cookies_accessed_since_expires_every_cookie)
         auto jar = TRY_OR_FAIL(WebView::CookieJar::create(*database));
         EXPECT(jar->get_all_cookies().is_empty());
     }
+}
+
+TEST_CASE(a_jar_with_a_worker_writes_once_for_each_change_and_never_at_rest)
+{
+    Core::EventLoop loop;
+    Test::TemporaryDirectory directory { "cookies"sv };
+    auto open = [&] { return MUST(Database::Database::create(directory.path().string(), "Ladybird"sv)); };
+    auto other = open();
+    auto writer = open();
+    EXPECT_EQ(TRY_OR_FAIL(WebView::CookieJar::migrate_schema(*other)), Database::MigrationOutcome::Success);
+    TRY_OR_FAIL(writer->set_busy_timeout(10'000));
+    auto worker = TRY_OR_FAIL(Database::Worker::create());
+    OwnPtr<WebView::CookieJar> jar = TRY_OR_FAIL(WebView::CookieJar::create(*writer, WebView::CookieJar::PreviousSessionCookies::Discard, worker.ptr(), AK::Duration::from_milliseconds(5)));
+
+    auto log = ByteString::formatted("{}/Ladybird.db-wal", directory.path());
+    auto fingerprint = [&] {
+        struct stat stat;
+        VERIFY(::stat(log.characters(), &stat) == 0);
+        return ByteString::formatted("{} {} {}", stat.st_size, stat.st_mtim.tv_sec, stat.st_mtim.tv_nsec);
+    };
+    auto pass = [&](int milliseconds) {
+        bool is_over = false;
+        auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(milliseconds), [&] { is_over = true; });
+        timer->start();
+        loop.spin_until([&] { return is_over; });
+    };
+    auto url = parse_url("https://example.com/"sv);
+    auto set = [&](StringView cookie) {
+        jar->set_cookie(url, HTTP::Cookie::parse_cookie(url, cookie).release_value(), HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
+    };
+    auto count = [&] {
+        i64 count = -1;
+        auto statement = MUST(other->prepare_statement("SELECT COUNT(*) FROM Cookies;"sv));
+        other->execute_statement(statement, [&](auto statement_id) -> ErrorOr<void> {
+            count = other->result_column<i64>(statement_id, 0);
+            return {};
+        });
+        return count;
+    };
+
+    auto before = fingerprint();
+    pass(50);
+    EXPECT_EQ(fingerprint(), before);
+    set("a=1; Max-Age=3600"sv);
+    set("b=1; Max-Age=1"sv);
+    pass(50);
+    EXPECT_NE(fingerprint(), before);
+    EXPECT_EQ(count(), 2);
+    before = fingerprint();
+    pass(100);
+    EXPECT_EQ(fingerprint(), before);
+
+    // One that expires goes without anybody asking.
+    size_t expired = 0;
+    jar->set_on_cookie_change([&](auto const& cookie, auto change) {
+        EXPECT_EQ(cookie.name, "b"_string);
+        EXPECT(change.cause == WebView::CookieChange::Cause::Expired);
+        ++expired;
+    });
+    pass(1200);
+    EXPECT_EQ(expired, 1u);
+    EXPECT_EQ(count(), 1);
+    jar->set_on_cookie_change({});
+
+    // A write that fails is tried again, and a page goes on meanwhile.
+    TRY_OR_FAIL(other->execute_raw("CREATE TRIGGER Fail BEFORE INSERT ON Cookies BEGIN SELECT RAISE(ABORT, 'full'); END;"));
+    set("c=1; Max-Age=3600"sv);
+    pass(50);
+    EXPECT_EQ(count(), 1);
+    TRY_OR_FAIL(other->execute_raw("DROP TRIGGER Fail;"));
+    pass(50);
+    EXPECT_EQ(count(), 2);
+
+    // A browser that quits writes what is left, and what was on its way.
+    TRY_OR_FAIL(other->execute_raw("CREATE TRIGGER Fail BEFORE INSERT ON Cookies WHEN NEW.value = '2' BEGIN SELECT RAISE(ABORT, 'full'); END;"));
+    set("d=2; Max-Age=3600"sv);
+    pass(50);
+    TRY_OR_FAIL(other->execute_raw("DROP TRIGGER Fail;"));
+    set("e=1; Max-Age=3600"sv);
+    jar = nullptr;
+    EXPECT_EQ(count(), 4);
+}
+
+TEST_CASE(cookies_that_the_user_clears_leave_the_database_at_once)
+{
+    Core::EventLoop loop;
+    Test::TemporaryDirectory directory { "cookies"sv };
+    auto open = [&] { return MUST(Database::Database::create(directory.path().string(), "Ladybird"sv)); };
+    auto other = open();
+    auto writer = open();
+    EXPECT_EQ(TRY_OR_FAIL(WebView::CookieJar::migrate_schema(*other)), Database::MigrationOutcome::Success);
+    TRY_OR_FAIL(writer->set_busy_timeout(10'000));
+    auto worker = TRY_OR_FAIL(Database::Worker::create());
+    // No save comes on its own while this runs, but for the first.
+    auto delay = AK::Duration::from_milliseconds(300);
+    auto jar = TRY_OR_FAIL(WebView::CookieJar::create(*writer, WebView::CookieJar::PreviousSessionCookies::Ignore, worker.ptr(), delay));
+    auto count = [&] {
+        i64 count = -1;
+        auto statement = MUST(other->prepare_statement("SELECT COUNT(*) FROM Cookies;"sv));
+        other->execute_statement(statement, [&](auto statement_id) -> ErrorOr<void> {
+            count = other->result_column<i64>(statement_id, 0);
+            return {};
+        });
+        return count;
+    };
+    auto url = parse_url("https://example.com/"sv);
+    auto set = [&](StringView cookie) {
+        jar->set_cookie(url, HTTP::Cookie::parse_cookie(url, cookie).release_value(), HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
+    };
+
+    set("a=1; Max-Age=3600"sv);
+    loop.spin_until([&] { return count() == 1; });
+    worker->finish();
+    jar->expire_cookies_accessed_since(UnixDateTime::earliest());
+    worker->finish();
+    EXPECT_EQ(count(), 0);
+
+    // One that is being written as the user clears it goes right after.
+    set("b=1; Max-Age=3600"sv);
+    TRY_OR_FAIL(other->execute_raw("BEGIN IMMEDIATE;"));
+    bool is_over = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(600), [&] { is_over = true; });
+    timer->start();
+    loop.spin_until([&] { return is_over; });
+    jar->expire_cookies_accessed_since(UnixDateTime::earliest());
+    TRY_OR_FAIL(other->execute_raw("COMMIT;"));
+    worker->finish();
+    EXPECT_EQ(count(), 0);
 }

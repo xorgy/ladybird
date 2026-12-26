@@ -65,6 +65,10 @@ public:
 
     ~Backend();
 
+    // What the databases of a session may take in memory. A backend starts with all of it.
+    static u64 session_limit();
+    void set_session_limit(u64);
+
     void connect_client(u64 client_id, StringView storage_key);
     void disconnect_client(u64 client_id);
 

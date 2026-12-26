@@ -37,6 +37,29 @@ unsafe fn site_origin(origin: FfiBytes) -> Option<SiteOrigin> {
     SiteOrigin::from_serialized(&unsafe { origin.to_string_lossy() })
 }
 
+/// # Safety
+/// The caller keeps the context alive until the store is destroyed. The callback copies both
+/// slices before returning and must not reenter the store.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn webview_permissions_set_writer(
+    store: &PermissionStore,
+    context: *mut c_void,
+    write: unsafe extern "C" fn(context: *mut c_void, path: FfiBytes, contents: FfiBytes),
+) {
+    abort_on_panic(|| {
+        store.set_writer(Box::new(move |path, contents| {
+            // SAFETY: The caller owns the context and the slices live through the call.
+            unsafe {
+                write(
+                    context,
+                    FfiBytes::from_slice(path.as_os_str().as_encoded_bytes()),
+                    FfiBytes::from_slice(contents.as_bytes()),
+                )
+            };
+        }))
+    });
+}
+
 /// Loads the permissions of the ordinary session from the file, which they are kept in from then on.
 ///
 /// # Safety

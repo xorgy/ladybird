@@ -478,7 +478,7 @@ void WebWorkerClient::did_request_cache_storage_operation(Web::HTML::Environment
         .connection = ServiceWorkerClientConnection { *this },
         .settings = *settings,
     };
-    session->service_worker_registry->cache_storage_operation(client_environment, request, move(reply));
+    session->service_worker_registry->cache_storage_operation(client_environment, move(request), move(reply));
 }
 
 void WebWorkerClient::did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState>> reply)
@@ -617,8 +617,13 @@ Messages::WebWorkerClient::ConnectToIndexedDbResponse WebWorkerClient::connect_t
 
 void WebWorkerClient::indexed_db_request(u64 client_id, ByteBuffer request)
 {
-    if (!IndexedDBRegistry::the().handle_request(*this, client_id, request.bytes()))
-        did_misbehave("indexed_db_request"sv, "the request is for another process's client, or doesn't decode"sv);
+    if (!IndexedDBRegistry::the().handle_request(*this, client_id, move(request)))
+        indexed_db_request_was_malformed();
+}
+
+void WebWorkerClient::indexed_db_request_was_malformed()
+{
+    did_misbehave("indexed_db_request"sv, "the request is for another process's client, or doesn't decode"sv);
 }
 
 void WebWorkerClient::disconnect_from_indexed_db(u64 client_id)

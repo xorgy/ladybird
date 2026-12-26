@@ -198,16 +198,27 @@ static ServiceWorkerPartition partition_of(ServiceWorkerCacheStore::Cache const&
 
 void ServiceWorkerCacheStorage::load_stored_caches(ServiceWorkerCacheStore& store)
 {
-    VERIFY(!m_store);
-    VERIFY(m_caches.is_empty());
-    m_store = &store;
-
     // A request response list that lost its entry in a name to cache map stayed in the store for the Cache objects
     // that represented it, which went with the browser that stored it.
     if (auto result = store.delete_items_of_no_cache(); result.is_error())
         warnln("Unable to delete the stored request response lists of the Cache API that have no name: {}", result.error());
 
-    take_up_stored_caches([](ServiceWorkerPartition const&) { return true; });
+    load_stored_caches_of(store, [](ServiceWorkerPartition const&) { return true; });
+}
+
+void ServiceWorkerCacheStorage::load_stored_caches_of(ServiceWorkerCacheStore& store, Function<bool(ServiceWorkerPartition const&)> const& is_wanted)
+{
+    VERIFY(!m_store);
+    VERIFY(m_caches.is_empty());
+    m_store = &store;
+    take_up_stored_caches(is_wanted);
+}
+
+template<typename Number>
+static void raise_to(Atomic<Number>& last, Number used)
+{
+    auto known = last.load();
+    while (known < used && !last.compare_exchange_strong(known, used)) { }
 }
 
 void ServiceWorkerCacheStorage::reload_stored_caches_for_testing(Function<bool(ServiceWorkerPartition const&)> const& matches)
@@ -227,8 +238,8 @@ void ServiceWorkerCacheStorage::take_up_stored_caches(Function<bool(ServiceWorke
         return;
     }
 
-    m_next_cache_id = max(m_next_cache_id, stored.value().greatest_cache_id);
-    m_next_item_id = max(m_next_item_id, stored.value().greatest_item_id);
+    raise_to(m_numbers->last_cache, stored.value().greatest_cache_id);
+    raise_to(m_numbers->last_item, stored.value().greatest_item_id);
 
     for (auto const& stored_cache : stored.value().caches) {
         auto partition = partition_of(stored_cache);
@@ -410,7 +421,7 @@ CacheStorageResult ServiceWorkerCacheStorage::perform_name_operation(ServiceWork
         //     would not be.
         if (usage(partition) + charged_size_of_name(request.cache_name) > m_quota)
             return CacheStorageError::QuotaExceededError;
-        auto cache_id = m_next_cache_id + 1;
+        auto cache_id = m_numbers->last_cache.fetch_add(1) + 1;
         auto now = UnixDateTime::now();
         if (m_store) {
             auto result = m_store->put_cache({
@@ -426,7 +437,6 @@ CacheStorageResult ServiceWorkerCacheStorage::perform_name_operation(ServiceWork
                 return CacheStorageError::QuotaExceededError;
             }
         }
-        m_next_cache_id = cache_id;
         m_caches.set(cache_id, make<Cache>(partition, RequestResponseList {}, now, true, Vector<ClientWithCacheObjects> {}, true));
         name_to_cache_map.set(request.cache_name, cache_id);
         caches_of(partition).charged_size += charged_size_of_name(request.cache_name);
@@ -702,6 +712,7 @@ CacheStorageResult ServiceWorkerCacheStorage::batch(ServiceWorkerPartition const
 
     // NB: The store takes the whole change before cache changes, or none of it.
     auto now = UnixDateTime::now();
+    ServiceWorkerCacheStore::ItemId next_stored_item = 0;
     if (m_store) {
         Vector<ServiceWorkerCacheStore::ItemId> removed_stored_items;
         for (size_t index = 0; index < cache.size(); ++index) {
@@ -711,7 +722,8 @@ CacheStorageResult ServiceWorkerCacheStorage::batch(ServiceWorkerPartition const
 
         Vector<ServiceWorkerCacheStore::NewItem> new_items;
         new_items.ensure_capacity(added_items.size());
-        auto item_id = m_next_item_id;
+        auto item_id = m_numbers->last_item.fetch_add(added_items.size());
+        next_stored_item = item_id + 1;
         for (auto const& added_item : added_items) {
             new_items.unchecked_append({
                 .id = ++item_id,
@@ -749,7 +761,7 @@ CacheStorageResult ServiceWorkerCacheStorage::batch(ServiceWorkerPartition const
         // NB: The store has the item under the next id, with the body of its response.
         auto item = move(added_item.item);
         if (m_store) {
-            item.stored_item = ++m_next_item_id;
+            item.stored_item = next_stored_item++;
             item.body_is_stored = added_item.body->has_value();
         } else {
             item.request_response.response.body = *added_item.body;

@@ -10,6 +10,7 @@
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
@@ -63,12 +64,17 @@ public:
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
 
     static ErrorOr<NonnullOwnPtr<HistoryStore>> create(Database::Database&);
+    // A store that writes on the worker, over a connection that belongs to it. What it reads here is as of the writes that
+    // the worker is done with. The worker has to outlive the store.
+    static ErrorOr<NonnullOwnPtr<HistoryStore>> create(Database::Database& reader, Database::Database& writer, Database::Worker&);
     static NonnullOwnPtr<HistoryStore> create(Optional<FaviconStore&> favicon_store = {});
     static NonnullOwnPtr<HistoryStore> create_disabled();
 
     ~HistoryStore();
 
-    void record_visit(URL::URL const&, Optional<String> title = {}, UnixDateTime visited_at = UnixDateTime::now(), HistoryVisitTransition = HistoryVisitTransition::Link);
+    // Calls back with what the history then has of the page, unless it does not keep it.
+    using OnRecorded = Function<void(HistoryEntry)>;
+    void record_visit(URL::URL const&, Optional<String> title = {}, UnixDateTime visited_at = UnixDateTime::now(), HistoryVisitTransition = HistoryVisitTransition::Link, OnRecorded = {});
     void update_title(URL::URL const&, String const& title);
     void update_favicon(URL::URL const&, String const& favicon_hash, bool is_root_favicon = false);
 
@@ -78,14 +84,18 @@ public:
     Optional<ByteBuffer> favicon_for_origin(URL::URL const&);
     Vector<HistoryEntry> autocomplete_entries(StringView query, size_t limit = 8);
     Vector<HistoryEntry> list_entries(StringView query = {}, size_t offset = 0, size_t limit = 50, HistoryListRange const& = {});
+    // As list_entries(), but after everything that this store was told to write, and without waiting for it.
+    using OnListed = Function<void(Vector<HistoryEntry>)>;
+    void list_entries_later(String query, size_t offset, size_t limit, HistoryListRange const&, OnListed);
     Vector<String> referenced_favicon_hashes();
 
     void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at = UnixDateTime::now());
     Vector<StoredOmniboxEngagement> omnibox_engagements(StringView input, size_t limit = 50);
 
-    void remove_entry_for_url(URL::URL const&, RemoveHistoryEntryEngagements = RemoveHistoryEntryEngagements::Yes);
-    // Returns the URLs of the entries that it removed.
-    Vector<String> remove_entries_for_same_site(URL::URL const&);
+    // These call back with the URLs of the entries that they removed.
+    using OnRemoved = Function<void(Vector<String>)>;
+    void remove_entry_for_url(URL::URL const&, RemoveHistoryEntryEngagements = RemoveHistoryEntryEngagements::Yes, OnRemoved = {});
+    void remove_entries_for_same_site(URL::URL const&, OnRemoved = {});
     void remove_entries_accessed_since(UnixDateTime since);
 
 private:
@@ -177,6 +187,8 @@ private:
         PersistedStorage(Database::Database&, Statements&&);
         virtual ~PersistedStorage() override;
 
+        NonnullRefPtr<Database::Database> const& database() { return m_database; }
+
         virtual StringView name() override { return "SQL"sv; }
 
         virtual void record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition) override;
@@ -204,7 +216,20 @@ private:
 
     explicit HistoryStore(NonnullOwnPtr<StorageImpl>&&, bool is_disabled = false);
 
+    enum class IsRemoval {
+        No,
+        // The user asked for it, so it is not turned away, and shares no transaction with a later write that could undo it.
+        Yes,
+    };
+    // Has the storage do what the first says, and calls the second here with what it answered.
+    template<typename Work, typename OnComplete>
+    void write(Work, OnComplete, IsRemoval = IsRemoval::No);
+    static Vector<HistoryEntry> list_entries(StorageImpl&, StringView query, size_t offset, size_t limit, HistoryListRange const&);
+
     NonnullOwnPtr<StorageImpl> m_storage;
+    // What the worker writes to, if there is one.
+    OwnPtr<StorageImpl> m_writer;
+    Database::Worker* m_worker { nullptr };
     bool m_is_disabled { false };
 };
 

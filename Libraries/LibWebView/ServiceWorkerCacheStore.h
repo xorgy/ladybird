@@ -38,6 +38,10 @@ public:
     // the responses are files in the directory, or are kept in memory without one.
     static ErrorOr<NonnullOwnPtr<ServiceWorkerCacheStore>> create(Database::Database&, Optional<ByteString> directory = {});
 
+    // Another store over the same rows and files, with a connection of its own, for another thread. The database must be a
+    // file.
+    ErrorOr<NonnullOwnPtr<ServiceWorkerCacheStore>> open_another() const;
+
     using ItemId = u64;
 
     // https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map
@@ -120,6 +124,8 @@ private:
     };
 
     ServiceWorkerCacheStore(NonnullRefPtr<Database::Database>, Statements, NonnullOwnPtr<ServiceWorkerStoredFiles> body_files);
+    static ErrorOr<NonnullOwnPtr<ServiceWorkerCacheStore>> create_over(Database::Database&, NonnullOwnPtr<ServiceWorkerStoredFiles> body_files);
+    ErrorOr<void> find_greatest_item_id();
 
     ErrorOr<void> remove_body_files_that_no_item_names();
 

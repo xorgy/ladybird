@@ -17,6 +17,7 @@
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <AK/kmalloc.h>
+#include <LibDatabase/Worker.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebView/Export.h>
@@ -108,6 +109,7 @@ public:
 
     void register_observer(PermissionManagerObserver&);
     void unregister_observer(PermissionManagerObserver&);
+    void set_storage_worker(RefPtr<Database::Worker>);
 
     // Makes the given time pass for one origin's entries only, so concurrently running tests don't disturb each other.
     void age_origin_for_testing(URL::Origin const&, AK::Duration);
@@ -120,6 +122,7 @@ private:
     void did_change(FFI::PermissionChange);
     void notify_observers();
 
+    RefPtr<Database::Worker> m_storage_worker;
     FFI::PermissionStore const* m_store { nullptr };
     // The ordinary session's manager, which a private session's observes. Weak, since the two sessions are torn down in
     // no set order.

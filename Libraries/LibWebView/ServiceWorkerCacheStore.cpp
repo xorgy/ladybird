@@ -5,6 +5,7 @@
  */
 
 #include <AK/Endian.h>
+#include <LibDatabase/Worker.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerStoredValues.h>
@@ -21,7 +22,26 @@ ErrorOr<NonnullOwnPtr<ServiceWorkerCacheStore>> ServiceWorkerCacheStore::create(
     auto body_files = directory.has_value()
         ? TRY(ServiceWorkerStoredFiles::create(ByteString::formatted("{}/Caches", *directory)))
         : ServiceWorkerStoredFiles::create_in_memory();
+    auto store = TRY(create_over(database, move(body_files)));
+    TRY(store->remove_body_files_that_no_item_names());
+    return store;
+}
 
+ErrorOr<NonnullOwnPtr<ServiceWorkerCacheStore>> ServiceWorkerCacheStore::open_another() const
+{
+    auto const& path = m_database->database_path();
+    auto const& directory = m_body_files->directory();
+    if (!path.has_value() || !directory.has_value())
+        return Error::from_string_literal("The caches of the Cache API are not in files");
+    auto database = TRY(Database::Database::create(path->dirname(), path->title(), { .busy_timeout_in_milliseconds = Database::Worker::busy_timeout_in_milliseconds }));
+    // NB: The files that no row names are another store's that is about to add the rows.
+    auto store = TRY(create_over(database, TRY(ServiceWorkerStoredFiles::create(*directory))));
+    TRY(store->find_greatest_item_id());
+    return store;
+}
+
+ErrorOr<NonnullOwnPtr<ServiceWorkerCacheStore>> ServiceWorkerCacheStore::create_over(Database::Database& database, NonnullOwnPtr<ServiceWorkerStoredFiles> body_files)
+{
     Statements statements {};
 
     statements.select_caches = TRY(database.prepare_statement("SELECT id, storage_key, top_level_site, has_cross_site_ancestor, name, last_write FROM ServiceWorkerCaches ORDER BY id;"sv));
@@ -47,9 +67,7 @@ ErrorOr<NonnullOwnPtr<ServiceWorkerCacheStore>> ServiceWorkerCacheStore::create(
           + (SELECT COALESCE(SUM(OCTET_LENGTH(request_url_list) + OCTET_LENGTH(request_redirect_chain) + OCTET_LENGTH(request_header_list) + OCTET_LENGTH(response_header_list) + OCTET_LENGTH(response_url_list) + COALESCE(response_body_size, 0)), 0) FROM ServiceWorkerCacheItems WHERE cache_id IN (SELECT id FROM ServiceWorkerCaches WHERE last_write >= ?));
     )#"sv));
 
-    auto store = adopt_own(*new ServiceWorkerCacheStore { database, statements, move(body_files) });
-    TRY(store->remove_body_files_that_no_item_names());
-    return store;
+    return adopt_own(*new ServiceWorkerCacheStore { database, statements, move(body_files) });
 }
 
 ServiceWorkerCacheStore::ServiceWorkerCacheStore(NonnullRefPtr<Database::Database> database, Statements statements, NonnullOwnPtr<ServiceWorkerStoredFiles> body_files)
@@ -67,7 +85,11 @@ ErrorOr<void> ServiceWorkerCacheStore::remove_body_files_that_no_item_names()
         return {};
     }));
     (void)m_body_files->remove_all_but(named_files);
+    return find_greatest_item_id();
+}
 
+ErrorOr<void> ServiceWorkerCacheStore::find_greatest_item_id()
+{
     return m_database->try_execute_statement(m_statements.select_greatest_item_id, [&](auto statement_id) -> ErrorOr<void> {
         m_greatest_item_id = static_cast<u64>(m_database->result_column<i64>(statement_id, 0));
         return {};

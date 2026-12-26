@@ -128,6 +128,7 @@ set(TEST_SOURCES
     TestSettings.cpp
     TestSiteCompatibilityDataLoading.cpp
     TestSleepInhibitionReason.cpp
+    TestStorageWorkers.cpp
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
     TestSystemDescription.cpp
@@ -212,6 +213,7 @@ if (NOT WIN32)
         TestLinkHoverStatus.cpp
         TestLocalFileNavigation.cpp
         TestMessagesToUnloadedPage.cpp
+        TestLocalStorage.cpp
         TestNavigationDownloads.cpp
         TestNavigationFetch.cpp
         TestNavigationRequestServerClients.cpp

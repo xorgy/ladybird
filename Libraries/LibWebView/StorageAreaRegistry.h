@@ -60,6 +60,9 @@ public:
     // one that took its place. Only web storage is mirrored; asking for any other endpoint gets nothing, so no
     // process can write to a bottle whose endpoint has no quota.
     Optional<Connection> connect(StorageAreaListener&, StorageJar&, StorageEndpointType, String const& storage_key);
+    // As connect(), but reads the items on another thread if the jar can. The answer comes later then, unless the listener
+    // is removed first, and the event loop goes on meanwhile. It is as current as that of connect().
+    void connect_later(StorageAreaListener&, StorageJar&, StorageEndpointType, String storage_key, Function<void(Optional<Connection>)> on_connect);
     void disconnect(StorageAreaListener&, Web::StorageAPI::StorageAreaId);
     // The listener's connection is gone.
     void remove_listener(StorageAreaListener&);
@@ -69,7 +72,8 @@ public:
     // held against it.
     bool was_issued_to(StorageAreaListener const&, Web::StorageAPI::StorageAreaId) const;
 
-    // Writes from a listener. Each is dropped when the ID names no connection the listener still has.
+    // Writes from a listener. Each is dropped when the ID names no connection the listener still has. If the jar writes on
+    // another thread, everyone hears of it later, in the order of the writes.
     void set_item(StorageAreaListener&, Web::StorageAPI::StorageAreaId, Utf16String const& key, Utf16String const& value, String const& url);
     void remove_item(StorageAreaListener&, Web::StorageAPI::StorageAreaId, Utf16String const& key, String const& url);
     void clear(StorageAreaListener&, Web::StorageAPI::StorageAreaId, String const& url);
@@ -88,7 +92,7 @@ private:
         HashMap<StorageAreaListener*, Web::StorageAPI::StorageAreaId> listener_ids;
     };
 
-    void refuse_write(StorageAreaListener&, Web::StorageAPI::StorageAreaId, Area const&);
+    void write(StorageAreaListener&, Web::StorageAPI::StorageAreaId, StorageJar::Write, String const& url);
 
     // What a live id names.
     struct LiveConnection {
@@ -102,6 +106,15 @@ private:
         String url;
     };
 
+    // A connection whose bottle is being read.
+    struct PendingConnection {
+        StorageAreaListener* listener { nullptr };
+        StorageJar* jar { nullptr };
+        Function<void(Optional<Connection>)> on_connect;
+    };
+
+    Connection register_connection(StorageAreaListener&, StorageJar&, StorageBottleLocation const&, StorageBottleContents);
+
     Area* area_for(StorageJar&, StorageBottleLocation const&);
     Area* connected_area(StorageAreaListener&, Web::StorageAPI::StorageAreaId);
 
@@ -110,6 +123,8 @@ private:
     HashMap<StorageAreaListener const*, HashTable<Web::StorageAPI::StorageAreaId>> m_issued_ids;
     Optional<CurrentWrite> m_current_write;
     u64 m_next_id { 1 };
+    HashMap<u64, PendingConnection> m_pending_connections;
+    u64 m_next_pending_connection_id { 1 };
 };
 
 }

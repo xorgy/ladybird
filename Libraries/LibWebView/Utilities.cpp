@@ -12,6 +12,7 @@
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
+#include <LibDatabase/Worker.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
@@ -154,10 +155,9 @@ ErrorOr<JsonObject> read_json_file(ByteString const& path)
     return move(json.as_object());
 }
 
-ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
+static ErrorOr<void> write_whole_file(ByteString const& path, StringView contents)
 {
-    auto json = value.serialized();
-    auto error = FFI::webview_write_json_file(ffi_bytes(path), ffi_bytes(json));
+    auto error = FFI::webview_write_json_file(ffi_bytes(path), ffi_bytes(contents));
     if (error == 0)
         return {};
 #if defined(AK_OS_WINDOWS)
@@ -165,6 +165,29 @@ ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
 #else
     return Error::from_errno(error);
 #endif
+}
+
+ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
+{
+    return write_whole_file(path, value.serialized());
+}
+
+void write_json_file_later(Database::Worker* worker, ByteString path, JsonValue const& value, StringView description)
+{
+    write_serialized_json_file_later(worker, move(path), value.serialized().to_byte_string(), description);
+}
+
+void write_serialized_json_file_later(Database::Worker* worker, ByteString path, ByteString contents, StringView description)
+{
+    auto write = [path = move(path), contents = move(contents), description]() -> ErrorOr<void> {
+        if (auto result = write_whole_file(path, contents); result.is_error())
+            warnln("Unable to persist {}: {}", description, result.error());
+        return {};
+    };
+    if (worker)
+        worker->run(0, move(write), {}, Database::Worker::Importance::Required);
+    else
+        MUST(write());
 }
 
 ByteString sleep_inhibition_reason(StringView activity, URL::URL const& url, IsPrivate is_private)

@@ -8,6 +8,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
+#include <LibDatabase/Worker.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/ChannelEnd.h>
 #include <LibURL/Site.h>
@@ -132,6 +133,7 @@ ServiceWorkerRegistry::ServiceWorkerRegistry(BrowsingSession& session)
 ServiceWorkerRegistry::~ServiceWorkerRegistry()
 {
     store_changed_registrations();
+    settle();
     live_registries().remove_first_matching([this](auto* registry) { return registry == this; });
 
     for (auto& ongoing_update : m_ongoing_updates)
@@ -149,7 +151,7 @@ void ServiceWorkerRegistry::environment_was_discarded(Web::HTML::EnvironmentId c
         registry->m_ready_requests.remove_all_matching([&](ReadyRequest const& ready_request) {
             return ready_request.environment_id == environment_id;
         });
-        registry->m_cache_storage.client_was_discarded(environment_id);
+        registry->m_caches.client_was_discarded(environment_id);
 
         for (size_t i = registry->m_clients_requests.size(); i-- > 0;) {
             auto& request = *registry->m_clients_requests[i];
@@ -499,7 +501,9 @@ RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_chann
         dbgln("Unable to take up a service worker fetch channel: {}", channel.error());
         return nullptr;
     }
-    worker.process->async_connect_service_worker_fetch_channel(move(pair.value().first), {}, {});
+    send_once_started(worker, [helper_end = move(pair.value().first)](auto& process) mutable {
+        process.async_connect_service_worker_fetch_channel(move(helper_end), {}, {});
+    });
     worker.fetch_channel_of_hub = channel.release_value();
 
     worker.fetch_channel_of_hub->on_navigation_preload_unused = [weak_this = make_weak_ptr(), worker_id = worker.id](Web::ServiceWorker::FetchEventId fetch_id) {
@@ -1182,6 +1186,25 @@ ServiceWorkerScriptFetch::Client ServiceWorkerRegistry::script_fetch_client_of(J
 // https://w3c.github.io/ServiceWorker/#update-algorithm
 void ServiceWorkerRegistry::continue_update(u64 job_id, ServiceWorkerScriptFetch::Result result)
 {
+    // NB: The scripts that the fetched one is compared with come first, as if the fetch had taken a bit longer. The update
+    //     can go away meanwhile.
+    auto ongoing_update = m_ongoing_updates.find_if([&](auto const& ongoing_update) { return ongoing_update.job_id == job_id; });
+    if (ongoing_update != m_ongoing_updates.end() && ongoing_update->newest_worker.has_value() && m_storage_worker && result.has<ServiceWorkerScriptFetch::Script>()) {
+        auto newest_worker = m_service_workers.get(*ongoing_update->newest_worker);
+        if (newest_worker.has_value() && (*newest_worker)->script_resources_are_stored) {
+            load_stored_scripts((*newest_worker)->id, [weak_this = make_weak_ptr(), job_id, result = move(result)](auto scripts) mutable {
+                if (auto* registry = weak_this.ptr())
+                    registry->continue_update_with_scripts(job_id, move(result), move(scripts));
+            });
+            return;
+        }
+    }
+    continue_update_with_scripts(job_id, move(result), {});
+}
+
+// The scripts are those of the newest worker, where they had to be loaded.
+void ServiceWorkerRegistry::continue_update_with_scripts(u64 job_id, ServiceWorkerScriptFetch::Result result, Optional<Vector<ServiceWorkerScriptResource>> stored_scripts_of_newest_worker)
+{
     auto index = m_ongoing_updates.find_first_index_if([&](auto const& ongoing_update) { return ongoing_update.job_id == job_id; });
     if (!index.has_value())
         return;
@@ -1242,7 +1265,9 @@ void ServiceWorkerRegistry::continue_update(u64 job_id, ServiceWorkerScriptFetch
     //       - newestWorker's script resource map[url]'s body is not byte-for-byte identical with response's body.
     auto const* newest_worker = ongoing_update.newest_worker.has_value() ? *m_service_workers.get(*ongoing_update.newest_worker) : nullptr;
     Vector<ServiceWorkerScriptResource> newest_worker_script_resource_map;
-    if (newest_worker)
+    if (stored_scripts_of_newest_worker.has_value())
+        newest_worker_script_resource_map = stored_scripts_of_newest_worker.release_value();
+    else if (newest_worker)
         newest_worker_script_resource_map = script_resource_map_of(*newest_worker).value_or({});
     auto stored_body_is_identical = any_of(newest_worker_script_resource_map, [&](auto const& resource) { return resource.url == url && resource.body == body; });
     ongoing_update.has_updated_resources = !newest_worker
@@ -1570,6 +1595,40 @@ void ServiceWorkerRegistry::record_script(ServiceWorkerRecord& worker, ServiceWo
     worker.script_resources.append(move(script));
 }
 
+void ServiceWorkerRegistry::start_service_worker_process(ServiceWorkerRecord& worker, Registration const& registration, Vector<ServiceWorkerScriptResource> script_resources)
+{
+    auto start_deadline = worker.awaited_step == AwaitedStep::Start ? new_service_worker_start_deadline : installed_service_worker_start_deadline;
+    auto did_run = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](IPC::ReplyOr<Messages::WebWorkerServer::StartServiceWorkerResponse> reply) {
+        if (!weak_this)
+            return;
+        if (reply.is_error())
+            return weak_this->service_worker_did_run(agent_id, RunServiceWorkerResult::Failure, {});
+        weak_this->service_worker_did_run(agent_id, reply.value().result(), reply.value().take_event_types_to_handle());
+    };
+    worker.process->async_start_service_worker(ServiceWorkerStartRequest {
+                                                   .worker = ServiceWorkerDescriptor { .id = worker.id, .script_url = worker.script_url, .state = worker.state },
+                                                   .worker_type = worker.type,
+                                                   .registration = snapshot_of(registration),
+                                                   .environment_id = *worker.environment_id_of_process,
+                                                   .origin = worker.partition.storage_key.origin,
+                                                   .has_cross_site_ancestor = worker.partition.has_cross_site_ancestor,
+                                                   .top_level_origin = worker.top_level_origin,
+                                                   .script_resources = move(script_resources),
+                                                   .extendable_event_timeout_ms = static_cast<u64>(lifecycle_event_deadline().to_milliseconds()),
+                                                   .force_bypass_cache_for_import_scripts = worker.force_bypass_cache_for_import_scripts,
+                                                   .registration_is_stale = is_stale(registration),
+                                               },
+        { move(did_run), { .time_limit = start_deadline } });
+}
+
+void ServiceWorkerRegistry::send_once_started(ServiceWorkerRecord& worker, Function<void(WebWorkerClient&)> send)
+{
+    if (worker.waits_for_scripts)
+        worker.messages_waiting_for_start.append(move(send));
+    else
+        send(*worker.process);
+}
+
 // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
 bool ServiceWorkerRegistry::run_service_worker(ServiceWorkerRecord& worker)
 {
@@ -1584,9 +1643,11 @@ bool ServiceWorkerRegistry::run_service_worker(ServiceWorkerRecord& worker)
     // 3. Assert: serviceWorker's start status is null.
     // 4. Let script be serviceWorker's script resource.
     // 5. Assert: script is not null.
+    // NB: Stored scripts are read by the worker of the stores, where there is one, while the process starts.
     auto* registration = registration_by_id(worker.registration_id);
-    auto script_resources = script_resource_map_of(worker);
-    if (!script_resources.has_value() || script_resources->is_empty() || !registration)
+    auto reads_scripts_later = worker.script_resources_are_stored && m_storage_worker;
+    auto script_resources = reads_scripts_later ? Optional<Vector<ServiceWorkerScriptResource>> {} : script_resource_map_of(worker);
+    if (!registration || (!reads_scripts_later && (!script_resources.has_value() || script_resources->is_empty())))
         return false;
 
     // 6. Let startFailed be false.
@@ -1605,31 +1666,33 @@ bool ServiceWorkerRegistry::run_service_worker(ServiceWorkerRecord& worker)
     worker.agent_id = agent.value().id;
     worker.process = agent.value().client;
 
+    worker.environment_id_of_process = agent.value().environment_id;
+
     auto is_first_run = worker.state == ServiceWorkerState::Parsed;
     worker.awaited_step = is_first_run ? AwaitedStep::Start : AwaitedStep::Restart;
     // 10. Wait for serviceWorker to be running, or for startFailed to be true.
     // NB: The worker's process reports whether the worker runs. One that does not in time failed to start.
-    auto did_run = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](IPC::ReplyOr<Messages::WebWorkerServer::StartServiceWorkerResponse> reply) {
-        if (!weak_this)
-            return;
-        if (reply.is_error())
-            return weak_this->service_worker_did_run(agent_id, RunServiceWorkerResult::Failure, {});
-        weak_this->service_worker_did_run(agent_id, reply.value().result(), reply.value().take_event_types_to_handle());
-    };
-    worker.process->async_start_service_worker(ServiceWorkerStartRequest {
-                                                   .worker = ServiceWorkerDescriptor { .id = worker.id, .script_url = worker.script_url, .state = worker.state },
-                                                   .worker_type = worker.type,
-                                                   .registration = snapshot_of(*registration),
-                                                   .environment_id = agent.value().environment_id,
-                                                   .origin = origin,
-                                                   .has_cross_site_ancestor = has_cross_site_ancestor,
-                                                   .top_level_origin = worker.top_level_origin,
-                                                   .script_resources = script_resources.release_value(),
-                                                   .extendable_event_timeout_ms = static_cast<u64>(lifecycle_event_deadline().to_milliseconds()),
-                                                   .force_bypass_cache_for_import_scripts = worker.force_bypass_cache_for_import_scripts,
-                                                   .registration_is_stale = is_stale(*registration),
-                                               },
-        { move(did_run), { .time_limit = is_first_run ? new_service_worker_start_deadline : installed_service_worker_start_deadline } });
+    if (reads_scripts_later) {
+        worker.waits_for_scripts = true;
+        load_stored_scripts(worker.id, [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](Optional<Vector<ServiceWorkerScriptResource>> script_resources) {
+            auto* registry = weak_this.ptr();
+            auto* worker = registry ? registry->service_worker_of_agent(agent_id) : nullptr;
+            // NB: The worker may have been terminated since.
+            if (!worker || !worker->process || !worker->waits_for_scripts)
+                return;
+            auto* registration = registry->registration_by_id(worker->registration_id);
+            if (!registration || !script_resources.has_value() || script_resources->is_empty()) {
+                registry->service_worker_did_run(agent_id, RunServiceWorkerResult::Failure, {});
+                return;
+            }
+            registry->start_service_worker_process(*worker, *registration, script_resources.release_value());
+            worker->waits_for_scripts = false;
+            for (auto& send : exchange(worker->messages_waiting_for_start, {}))
+                send(*worker->process);
+        });
+    } else {
+        start_service_worker_process(worker, *registration, script_resources.release_value());
+    }
     start_heartbeat(worker);
     return true;
 }
@@ -2516,41 +2579,68 @@ void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection 
         script_request_client_id = hosted_client.outside_settings_id;
         return IterationDecision::Break;
     });
-    (*worker)->process->async_connect_service_worker_fetch_channel(move(channel.value().first), client_id, move(script_request_client_id));
+    send_once_started(**worker, [worker_end = move(channel.value().first), client_id, script_request_client_id = move(script_request_client_id)](auto& process) mutable {
+        process.async_connect_service_worker_fetch_channel(move(worker_end), client_id, move(script_request_client_id));
+    });
     reply(false, move(channel.value().second));
 }
 
-u64 ServiceWorkerRegistry::storage_usage(ServiceWorkerClientEnvironment const& client)
+void ServiceWorkerRegistry::storage_usage(ServiceWorkerClientEnvironment const& client, Function<void(u64)> on_usage)
 {
     auto partition = partition_of(client.settings);
-    if (!partition.has_value())
-        return 0;
+    if (!partition.has_value()) {
+        on_usage(0);
+        return;
+    }
 
-    auto usage = m_cache_storage.usage(*partition);
+    u64 usage = 0;
+    Vector<ServiceWorkerId> workers_with_stored_scripts;
     for (auto const& [worker_id, worker] : m_service_workers) {
         if (worker->partition != *partition)
             continue;
-        if (!worker->script_resources_are_stored) {
-            for (auto const& script_resource : worker->script_resources)
-                usage += script_resource.url.serialize().bytes().size() + script_resource.body.size();
+        if (worker->script_resources_are_stored) {
+            workers_with_stored_scripts.append(worker_id);
             continue;
         }
-        auto size = m_session.service_worker_store->size_of_script_resources(worker_id);
-        if (size.is_error())
-            warnln("Unable to read the size of the stored scripts of the service worker {}: {}", worker->script_url, size.error());
-        else
-            usage += size.value();
+        for (auto const& script_resource : worker->script_resources)
+            usage += script_resource.url.serialize().bytes().size() + script_resource.body.size();
     }
-    return usage;
+    // NB: The caches and the scripts are asked for at once, on workers of their own, and the last one answers.
+    struct Sum : public RefCounted<Sum> {
+        ~Sum() { on_usage(usage); }
+
+        u64 usage { 0 };
+        Function<void(u64)> on_usage;
+    };
+    auto sum = make_ref_counted<Sum>();
+    sum->usage = usage;
+    sum->on_usage = move(on_usage);
+    m_caches.usage(*partition, [sum](u64 usage) { sum->usage += usage; });
+    if (workers_with_stored_scripts.is_empty())
+        return;
+    Database::compute_on<u64>(
+        m_storage_worker, 0,
+        [store = m_session.service_worker_store.ptr(), workers = move(workers_with_stored_scripts)] {
+            u64 usage = 0;
+            for (auto worker_id : workers) {
+                auto size = store->size_of_script_resources(worker_id);
+                if (size.is_error())
+                    warnln("Unable to read the size of the stored scripts of a service worker: {}", size.error());
+                else
+                    usage += size.value();
+            }
+            return usage;
+        },
+        [sum](ErrorOr<u64> usage) { sum->usage += usage.is_error() ? 0 : usage.value(); });
 }
 
 void ServiceWorkerRegistry::cache_objects_were_released(Web::HTML::EnvironmentId const& client, ReadonlySpan<Web::ServiceWorker::CacheId> caches)
 {
-    m_cache_storage.client_released_cache_objects(client, caches);
+    m_caches.client_released_cache_objects(client, Vector<Web::ServiceWorker::CacheId> { caches });
 }
 
 // https://w3c.github.io/ServiceWorker/#cachestorage-interface
-void ServiceWorkerRegistry::cache_storage_operation(ServiceWorkerClientEnvironment const& client, Web::ServiceWorker::CacheStorageRequest const& request, IPC::Reply<Web::ServiceWorker::CacheStorageResult> reply)
+void ServiceWorkerRegistry::cache_storage_operation(ServiceWorkerClientEnvironment const& client, Web::ServiceWorker::CacheStorageRequest request, IPC::Reply<Web::ServiceWorker::CacheStorageResult> reply)
 {
     // https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map
     // The relevant name to cache map for a CacheStorage object is the name to cache map associated with the result of
@@ -2563,7 +2653,20 @@ void ServiceWorkerRegistry::cache_storage_operation(ServiceWorkerClientEnvironme
         reply(Web::ServiceWorker::CacheStorageError::SecurityError);
         return;
     }
-    reply(m_cache_storage.perform(*partition, client.settings.id(), request));
+    m_caches.perform(*partition, client.settings.id(), move(request), [reply = move(reply)](Web::ServiceWorker::CacheStorageResult result) mutable { reply(move(result)); });
+}
+
+void ServiceWorkerRegistry::settle()
+{
+    if (m_storage_worker)
+        m_storage_worker->finish();
+    m_caches.finish();
+}
+
+void ServiceWorkerRegistry::set_storage_worker(NonnullRefPtr<Database::Worker> worker)
+{
+    VERIFY(!m_storage_worker);
+    m_storage_worker = move(worker);
 }
 
 bool ServiceWorkerRegistry::is_active_service_worker_of_hosted_client(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, ServiceWorkerId worker_id) const
@@ -3006,6 +3109,8 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
     m_client_navigations.remove_all_matching([&](ClientNavigation const& navigation) { return navigation.agent_id == worker.agent_id; });
     worker.agent_id = {};
     worker.process = nullptr;
+    worker.waits_for_scripts = false;
+    worker.messages_waiting_for_start.clear();
     worker.unanswered_heartbeat = false;
     worker.messages_waiting_for_run.clear();
 
@@ -3570,7 +3675,7 @@ void ServiceWorkerRegistry::clear_registrations_for_testing(URL::Origin const& t
     }
 
     clear_registrations_matching([&](Registration const& registration) { return is_of_test(registration.key.partition); });
-    m_cache_storage.remove_caches_of_partitions_matching([&](Partition const& partition) { return is_of_test(partition); });
+    m_caches.remove_caches_of_partitions_matching([&](Partition const& partition) { return is_of_test(partition); });
 }
 
 void ServiceWorkerRegistry::clear_registrations_matching(Function<bool(Registration const&)> const& matches)
@@ -3605,13 +3710,13 @@ void ServiceWorkerRegistry::clear_site_data_since(UnixDateTime since)
     // A registration that changed is written, with the time of the change, once what changed it is done.
     store_changed_registrations();
     clear_registrations_matching([&](Registration const& registration) { return registration.last_write >= since; });
-    m_cache_storage.remove_caches_written_since(since);
+    m_caches.remove_caches_written_since(since);
 }
 
 void ServiceWorkerRegistry::clear_site_data_of(Web::StorageAPI::StorageKey const& storage_key)
 {
     clear_registrations_matching([&](Registration const& registration) { return registration.key.partition.storage_key == storage_key; });
-    m_cache_storage.remove_caches_of_partitions_matching([&](ServiceWorkerPartition const& partition) { return partition.storage_key == storage_key; });
+    m_caches.remove_caches_of_partitions_matching([&](ServiceWorkerPartition const& partition) { return partition.storage_key == storage_key; });
 }
 
 void ServiceWorkerRegistry::schedule_storing(Registration& registration)
@@ -3693,20 +3798,54 @@ void ServiceWorkerRegistry::store_registration(Registration& registration)
     if (!stored_registration.waiting_worker.has_value() && !stored_registration.active_worker.has_value())
         return;
 
-    Vector<ServiceWorkerStore::NewScriptResources> new_script_resources;
-    for (auto const* worker : workers_whose_script_resources_are_new)
-        new_script_resources.append({ .worker_id = worker->id, .script_resources = worker->script_resources.span() });
-    if (auto result = store->put_registration(stored_registration, new_script_resources); result.is_error()) {
-        warnln("Unable to store the service worker registration for the scope {}, which goes when the browser exits: {}", registration.scope_url, result.error());
-        return;
+    struct NewScripts {
+        ServiceWorkerId worker_id;
+        Vector<ServiceWorkerScriptResource> script_resources;
+    };
+    Vector<NewScripts> scripts;
+    Vector<ServiceWorkerId> workers_to_store;
+    size_t bytes = 0;
+    for (auto const* worker : workers_whose_script_resources_are_new) {
+        workers_to_store.append(worker->id);
+        scripts.append({ worker->id, worker->script_resources });
+        for (auto const& script_resource : worker->script_resources)
+            bytes += script_resource.body.size();
     }
+
+    // NB: Whatever unregisters the registration from here on has it deleted after this put it there.
     registration.is_stored = true;
 
-    // NB: The store holds the script resource maps from here on.
-    for (auto* worker : workers_whose_script_resources_are_new) {
-        worker->script_resources_are_stored = true;
-        worker->script_resources.clear();
-    }
+    auto put = [store, stored_registration = move(stored_registration), scripts = move(scripts)]() -> ErrorOr<void> {
+        Vector<ServiceWorkerStore::NewScriptResources> new_script_resources;
+        for (auto const& worker : scripts)
+            new_script_resources.append({ .worker_id = worker.worker_id, .script_resources = worker.script_resources.span() });
+        return store->put_registration(stored_registration, new_script_resources);
+    };
+    auto did_put = [weak_this = make_weak_ptr(), scope_url = registration.scope_url, workers_to_store = move(workers_to_store)](ErrorOr<void> result) {
+        if (result.is_error()) {
+            warnln("Unable to store the service worker registration for the scope {}, which goes when the browser exits: {}", scope_url, result.error());
+            return;
+        }
+        auto* registry = weak_this.ptr();
+        if (!registry)
+            return;
+        // NB: The store holds the script resource maps from here on, unless the registration was unregistered meanwhile,
+        //     whose workers run on from the maps that are here.
+        for (auto worker_id : workers_to_store) {
+            auto worker = registry->m_service_workers.get(worker_id);
+            if (!worker.has_value())
+                continue;
+            auto* registration_of_worker = registry->registration_by_id((*worker)->registration_id);
+            if (!registration_of_worker || !registration_of_worker->is_stored)
+                continue;
+            (*worker)->script_resources_are_stored = true;
+            (*worker)->script_resources.clear();
+        }
+    };
+    if (m_storage_worker)
+        m_storage_worker->run(bytes, move(put), move(did_put), Database::Worker::Importance::Required);
+    else
+        did_put(put());
 }
 
 void ServiceWorkerRegistry::forget_stored_registration(Registration& registration, KeepWorkersRunnable keep_workers_runnable)
@@ -3731,8 +3870,20 @@ void ServiceWorkerRegistry::forget_stored_registration(Registration& registratio
         }
     }
 
-    if (auto result = store->delete_registration(registration.id); result.is_error())
-        warnln("Unable to delete the stored service worker registration for the scope {}: {}", registration.scope_url, result.error());
+    auto delete_registration = [store, id = registration.id, scope_url = registration.scope_url] {
+        if (auto result = store->delete_registration(id); result.is_error())
+            warnln("Unable to delete the stored service worker registration for the scope {}: {}", scope_url, result.error());
+    };
+    if (!m_storage_worker) {
+        delete_registration();
+    } else {
+        m_storage_worker->run(
+            0, [delete_registration = move(delete_registration)]() -> ErrorOr<void> {
+                delete_registration();
+                return {};
+            },
+            {}, Database::Worker::Importance::Required);
+    }
     registration.is_stored = false;
 }
 
@@ -3740,7 +3891,7 @@ Optional<Vector<ServiceWorkerScriptResource>> ServiceWorkerRegistry::script_reso
 {
     if (!worker.script_resources_are_stored)
         return worker.script_resources;
-    auto* store = m_session.service_worker_store.ptr();
+    auto* store = m_session.service_worker_reader ? m_session.service_worker_reader.ptr() : m_session.service_worker_store.ptr();
     VERIFY(store);
     auto script_resources = store->load_script_resources(worker.id);
     if (script_resources.is_error()) {
@@ -3750,10 +3901,26 @@ Optional<Vector<ServiceWorkerScriptResource>> ServiceWorkerRegistry::script_reso
     return script_resources.release_value();
 }
 
+// Reads the scripts after everything that was to be stored before, and holds up nothing meanwhile.
+void ServiceWorkerRegistry::load_stored_scripts(ServiceWorkerId worker_id, Function<void(Optional<Vector<ServiceWorkerScriptResource>>)> on_load) const
+{
+    using Scripts = Optional<Vector<ServiceWorkerScriptResource>>;
+    Database::compute_on<Scripts>(
+        m_storage_worker, 0,
+        [store = m_session.service_worker_store.ptr(), worker_id]() -> Scripts {
+            auto script_resources = store->load_script_resources(worker_id);
+            if (!script_resources.is_error())
+                return script_resources.release_value();
+            warnln("Unable to load the stored scripts of a service worker: {}", script_resources.error());
+            return {};
+        },
+        [on_load = move(on_load)](ErrorOr<Scripts> scripts) { on_load(scripts.is_error() ? Scripts {} : scripts.release_value()); });
+}
+
 void ServiceWorkerRegistry::load_stored_caches()
 {
     if (auto* store = m_session.service_worker_cache_store.ptr())
-        m_cache_storage.load_stored_caches(*store);
+        m_caches.use_store(*store, m_session.storage_pool);
 }
 
 void ServiceWorkerRegistry::load_stored_registrations()
@@ -3893,6 +4060,7 @@ void ServiceWorkerRegistry::reload_stored_registrations_for_testing(URL::Origin 
 {
     auto is_of_test = is_partition_of_test(top_level_origin);
     store_changed_registrations();
+    settle();
 
     auto discard = [&](Registration const& registration) {
         for (auto worker_id : { registration.installing_worker, registration.waiting_worker, registration.active_worker }) {
@@ -3934,7 +4102,7 @@ void ServiceWorkerRegistry::reload_stored_registrations_for_testing(URL::Origin 
     m_ready_requests.remove_all_matching([&](auto const& ready_request) { return is_of_test(ready_request.partition); });
 
     load_stored_registrations([&](Partition const& partition) { return is_of_test(partition); });
-    m_cache_storage.reload_stored_caches_for_testing([&](Partition const& partition) { return is_of_test(partition); });
+    m_caches.reload_stored_caches_for_testing([&](Partition const& partition) { return is_of_test(partition); });
 }
 
 }

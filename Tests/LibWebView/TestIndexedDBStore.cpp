@@ -6,8 +6,14 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Vector.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/System.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
 
 namespace {
@@ -189,4 +195,105 @@ TEST_CASE(a_durable_write_is_stored_like_any_other)
     size_t databases = 0;
     EXPECT(store->load("https://example.com"sv, 1024, [&](ReadonlyBytes, ReadonlyBytes metadata) { EXPECT_EQ(StringView { metadata }, "shape"sv); ++databases; }, [&](auto...) { }));
     EXPECT_EQ(databases, 1u);
+}
+
+namespace {
+
+struct Owner final : public WebView::IndexedDBClientOwner {
+    virtual void indexed_db_events(u64, ByteBuffer) override { }
+    virtual void indexed_db_request_was_malformed() override { ++malformed_requests; }
+
+    int malformed_requests { 0 };
+};
+
+}
+
+TEST_CASE(each_storage_key_has_a_worker_and_the_event_loop_goes_on)
+{
+    Core::EventLoop loop;
+    Test::TemporaryDirectory directory { "indexed-db-workers"sv };
+    auto database = MUST(Database::Database::create(directory.path().string(), "IndexedDB"sv));
+    EXPECT_EQ(MUST(WebView::IndexedDBStore::migrate_schema(database)), Database::MigrationOutcome::Success);
+    RefPtr<WebView::BrowsingSession> session = WebView::BrowsingSession::create(WebView::IsPrivate::No);
+    session->storage_pool = MUST(Database::WorkerPool::create());
+    session->indexed_db_store = MUST(WebView::IndexedDBStore::create(database));
+    write_database(*session->indexed_db_store, "https://example.com"sv, "database"sv);
+    write_database(*session->indexed_db_store, "https://other.example"sv, "database"sv);
+
+    auto& registry = WebView::IndexedDBRegistry::the();
+    Owner owner;
+    Owner other_owner;
+    auto client = registry.connect(*session, "https://example.com"_string, owner).value();
+    auto other_client = registry.connect(*session, "https://other.example"_string, other_owner).value();
+    registry.finish(*session);
+
+    Atomic<bool> disk_answers { false };
+    registry.worker_for_testing(*session, "https://example.com"_string)->run(0, [&]() -> ErrorOr<void> {
+        while (!disk_answers)
+            MUST(Core::System::sleep_ms(1));
+        return {};
+    });
+
+    Vector<StringView> answers;
+    EXPECT(registry.handle_request(owner, client, MUST(ByteBuffer::copy(bytes("no request"sv)))));
+    EXPECT(!registry.handle_request(other_owner, client, MUST(ByteBuffer::copy(bytes("no request"sv)))));
+    registry.inspect(owner, client, MUST(ByteBuffer::copy(bytes("no question"sv))), [&](Optional<ByteBuffer> answer) {
+        EXPECT(!answer.has_value());
+        answers.append("inspect"sv);
+    });
+    registry.usage(*session, "https://example.com"_string, [&](u64) { answers.append("usage"sv); });
+    // Nothing above waited for the disk, or this would not be reached.
+    EXPECT(answers.is_empty());
+
+    // Another site has its answer while the first one waits.
+    registry.usage(*session, "https://other.example"_string, [&](u64) { answers.append("other"sv); });
+    loop.spin_until([&] { return !answers.is_empty(); });
+    EXPECT_EQ(answers, (Vector<StringView> { "other"sv }));
+    EXPECT_EQ(owner.malformed_requests, 0);
+
+    disk_answers = true;
+    loop.spin_until([&] { return answers.size() == 3; });
+    EXPECT_EQ(answers, (Vector<StringView> { "other"sv, "inspect"sv, "usage"sv }));
+    EXPECT_EQ(owner.malformed_requests, 1);
+
+    // Clearing the data of a site waits for its worker, and leaves that of others.
+    registry.clear_site_data_of(*session, "https://example.com"_string);
+    EXPECT(load(*session->indexed_db_store, "https://example.com"sv).records.is_empty());
+    EXPECT_EQ(load(*session->indexed_db_store, "https://other.example"sv).records.size(), 3u);
+
+    // A session that goes away waits for what its backends still have to do.
+    registry.disconnect(owner, client);
+    registry.disconnect(other_owner, other_client);
+    session = nullptr;
+}
+
+TEST_CASE(only_some_backends_stay_open_without_a_client)
+{
+    Core::EventLoop loop;
+    Test::TemporaryDirectory directory { "indexed-db-backends"sv };
+    auto database = MUST(Database::Database::create(directory.path().string(), "IndexedDB"sv));
+    EXPECT_EQ(MUST(WebView::IndexedDBStore::migrate_schema(database)), Database::MigrationOutcome::Success);
+    RefPtr<WebView::BrowsingSession> session = WebView::BrowsingSession::create(WebView::IsPrivate::No);
+    session->storage_pool = MUST(Database::WorkerPool::create());
+    session->indexed_db_store = MUST(WebView::IndexedDBStore::create(database));
+
+    auto& registry = WebView::IndexedDBRegistry::the();
+    Owner owner;
+    auto kept_client = registry.connect(*session, "https://kept.example"_string, owner).value();
+    for (int i = 0; i < 40; ++i) {
+        auto storage_key = MUST(String::formatted("https://site{}.example", i));
+        write_database(*session->indexed_db_store, storage_key, "database"sv);
+        auto client = registry.connect(*session, storage_key, owner).value();
+        registry.disconnect(owner, client);
+        registry.finish(*session);
+    }
+    EXPECT(registry.backend_count_for_testing(*session) <= 10u);
+
+    // One that closed is opened again.
+    bool has_answer = false;
+    registry.usage(*session, "https://site0.example"_string, [&](u64) { has_answer = true; });
+    registry.finish(*session);
+    EXPECT(has_answer);
+    registry.disconnect(owner, kept_client);
+    session = nullptr;
 }

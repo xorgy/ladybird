@@ -8,6 +8,7 @@
 #include <AK/ByteString.h>
 #include <AK/String.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
 #include <LibWebView/DownloadStore.h>
 #include <LibWebView/StringFFI.h>
 #include <LibWebView/Utilities.h>
@@ -65,7 +66,7 @@ ErrorOr<Database::MigrationOutcome> DownloadStore::migrate_schema(Database::Data
     return database.migrate("Downloads"sv, migrations, mode);
 }
 
-ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& database)
+ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& database, Database::Worker* worker)
 {
     Statements statements {};
 
@@ -122,7 +123,7 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
         FROM Downloads;
     )#"sv));
 
-    return adopt_own(*new DownloadStore { database, move(statements) });
+    return adopt_own(*new DownloadStore { database, move(statements), worker });
 }
 
 NonnullOwnPtr<DownloadStore> DownloadStore::create_disabled()
@@ -132,13 +133,32 @@ NonnullOwnPtr<DownloadStore> DownloadStore::create_disabled()
 
 static Atomic<bool> s_has_warned_of_write_failure { false };
 
-DownloadStore::DownloadStore(Database::Database& database, Statements&& statements)
+DownloadStore::DownloadStore(Database::Database& database, Statements&& statements, Database::Worker* worker)
     : m_database(&database)
+    , m_worker(worker)
     , m_statements(move(statements))
 {
 }
 
-DownloadStore::~DownloadStore() = default;
+DownloadStore::~DownloadStore()
+{
+    settle();
+}
+
+void DownloadStore::settle()
+{
+    if (m_worker)
+        m_worker->finish();
+}
+
+void DownloadStore::write(Function<ErrorOr<void>()> work, Function<void(ErrorOr<void>)> on_complete)
+{
+    if (!m_worker) {
+        on_complete(work());
+        return;
+    }
+    m_worker->write(*m_database, 0, move(work), move(on_complete), Database::Worker::Importance::Required);
+}
 
 void DownloadStore::save_download(FFI::DownloadRecord const& download, UnixDateTime updated_at)
 {
@@ -148,26 +168,19 @@ void DownloadStore::save_download(FFI::DownloadRecord const& download, UnixDateT
         return;
 
     auto text = [](FFI::FfiBytes bytes) { return MUST(String::from_utf8(string_view(bytes))); };
-    auto result = m_database->try_execute_statement(
-        m_statements.upsert_download,
-        {},
-        download.id,
-        text(download.url),
-        text(download.display_url),
-        ByteString { string_view(download.destination) },
-        ByteString { string_view(download.temporary_destination) },
-        download.total_size,
-        text(download.etag),
-        text(download.last_modified),
-        text(download.segments),
-        download.can_restart_from_zero,
-        download.may_replace_destination,
-        download.same_site_context.is_same_site,
-        download.same_site_context.is_top_level_navigation,
-        download.same_site_context.is_safe_method,
-        download.created_time,
-        updated_at);
-    warn_of_store_write_failure("download"sv, s_has_warned_of_write_failure, result);
+    // The FFI strings are borrowed only for this call.
+    write([this, id = download.id, url = text(download.url), display_url = text(download.display_url),
+              destination = ByteString { string_view(download.destination) },
+              temporary_destination = ByteString { string_view(download.temporary_destination) },
+              total_size = download.total_size, etag = text(download.etag), last_modified = text(download.last_modified),
+              segments = text(download.segments), restart = download.can_restart_from_zero, replace = download.may_replace_destination,
+              context = download.same_site_context, created_time = download.created_time, updated_at] {
+        return m_database->try_execute_statement(
+            m_statements.upsert_download, {}, id, url, display_url, destination, temporary_destination,
+            total_size, etag, last_modified, segments, restart, replace,
+            context.is_same_site, context.is_top_level_navigation, context.is_safe_method, created_time, updated_at);
+    },
+        [](ErrorOr<void> const& result) { warn_of_store_write_failure("download"sv, s_has_warned_of_write_failure, result); });
 }
 
 void DownloadStore::remove_download(i64 id)
@@ -175,13 +188,15 @@ void DownloadStore::remove_download(i64 id)
     if (!m_database)
         return;
 
-    warn_of_store_delete_failure("download"sv, m_database->try_execute_statement(m_statements.delete_download, {}, id));
+    write([this, id] { return m_database->try_execute_statement(m_statements.delete_download, {}, id); },
+        [](ErrorOr<void> const& result) { warn_of_store_delete_failure("download"sv, result); });
 }
 
 void DownloadStore::for_each_resumable_download(Function<void(FFI::DownloadRecord const&)> const& callback)
 {
     if (!m_database)
         return;
+    settle();
 
     m_database->execute_statement(
         m_statements.list_downloads,
@@ -228,6 +243,7 @@ i64 DownloadStore::maximum_download_id()
 {
     if (!m_database)
         return 0;
+    settle();
 
     i64 maximum_id = 0;
 

@@ -5,14 +5,20 @@
  */
 
 #include <AK/Vector.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
+#include <LibCore/Timer.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
 
 using Web::StorageAPI::StorageAreaId;
+using WebView::StorageAreaRegistry;
 using WebView::StorageEndpointType;
+using WebView::StorageJar;
 
 namespace {
 
@@ -389,4 +395,155 @@ TEST_CASE(writes_that_the_database_does_not_take_are_refused)
         EXPECT_EQ(event.items.size(), 1u);
     }
     EXPECT_EQ(jar->get_item(StorageEndpointType::LocalStorage, KEY, "k"_utf16), Optional<Utf16String> { "v"_utf16 });
+}
+
+namespace {
+
+// A jar that writes on a worker, and another connection to its database that can make it wait.
+struct BackgroundJar {
+    BackgroundJar()
+        : other(open())
+        , writer(open())
+        , worker(MUST(Database::Worker::create()))
+    {
+        VERIFY(MUST(StorageJar::migrate_schema(*other)) == Database::MigrationOutcome::Success);
+        MUST(writer->set_busy_timeout(10'000));
+        jar = MUST(StorageJar::create(*writer, StorageJar::Ownership::Exclusive, worker.ptr()));
+    }
+
+    NonnullRefPtr<Database::Database> open() { return MUST(Database::Database::create(directory.path().string(), "Ladybird"sv)); }
+
+    Test::TemporaryDirectory directory { "web-storage"sv };
+    NonnullRefPtr<Database::Database> other;
+    NonnullRefPtr<Database::Database> writer;
+    NonnullRefPtr<Database::Worker> worker;
+    OwnPtr<StorageJar> jar;
+};
+
+}
+
+TEST_CASE(a_slow_disk_holds_up_no_event_and_changes_no_order)
+{
+    Core::EventLoop loop;
+    BackgroundJar background;
+    auto& registry = StorageAreaRegistry::the();
+    auto key = "https://example.com"_string;
+    auto constexpr local = StorageEndpointType::LocalStorage;
+
+    FakeListener writer;
+    FakeListener mirror;
+    FakeListener late;
+    auto writer_id = registry.connect(writer, *background.jar, local, key)->id;
+    (void)registry.connect(mirror, *background.jar, local, key);
+
+    auto too_much = Utf16String::repeated('x', 6 * MiB);
+    TRY_OR_FAIL(background.other->execute_raw("BEGIN IMMEDIATE;"));
+    auto start = MonotonicTime::now();
+    registry.set_item(writer, writer_id, "a"_utf16, "1"_utf16, "https://example.com/"_string);
+    registry.set_item(writer, writer_id, "a"_utf16, "2"_utf16, "https://example.com/"_string);
+    registry.set_item(writer, writer_id, "b"_utf16, "3"_utf16, "https://example.com/"_string);
+    registry.set_item(writer, writer_id, "b"_utf16, too_much, "https://example.com/"_string);
+    registry.remove_item(writer, writer_id, "a"_utf16, "https://example.com/"_string);
+    Optional<StorageAreaRegistry::Connection> connection;
+    registry.connect_later(late, *background.jar, local, key, [&](auto result) { connection = move(result); });
+    registry.set_item(writer, writer_id, "c"_utf16, "4"_utf16, "https://example.com/"_string);
+    EXPECT(MonotonicTime::now() - start < AK::Duration::from_milliseconds(200));
+    size_t event_count = 0;
+    auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [&] { ++event_count; });
+    timer->start();
+    loop.spin_until([&] { return event_count == 20; });
+    EXPECT(writer.events.is_empty() && mirror.events.is_empty() && !connection.has_value());
+
+    TRY_OR_FAIL(background.other->execute_raw("COMMIT;"));
+    loop.spin_until([&] { return writer.events.size() == 6; });
+
+    // The writer hears of its writes in their order, as it takes back the oldest that it has no answer to.
+    for (size_t i = 0; i < 6; ++i)
+        EXPECT(writer.events[i].kind == (i == 3 ? Event::Kind::Refused : Event::Kind::Acknowledged));
+    EXPECT_EQ(writer.events[3].items.size(), 2u);
+
+    EXPECT_EQ(mirror.events.size(), 5u);
+    EXPECT_EQ(mirror.events[1].old_value, "1"_utf16);
+    EXPECT_EQ(mirror.events[1].new_value, "2"_utf16);
+    EXPECT_EQ(mirror.events[3].key, "a"_utf16);
+    EXPECT(!mirror.events[3].new_value.has_value());
+
+    // Who connects meanwhile has what was written before, and hears of what is written after.
+    VERIFY(connection.has_value());
+    EXPECT_EQ(connection->items.size(), 1u);
+    EXPECT_EQ(connection->items.first().value, "3"_utf16);
+    EXPECT_EQ(late.events.size(), 1u);
+    EXPECT_EQ(late.events.first().key, "c"_utf16);
+
+    // What is written or read at once comes after all that was reported before it.
+    registry.set_item(writer, writer_id, "b"_utf16, "5"_utf16, "https://example.com/"_string);
+    EXPECT_EQ(background.jar->get_item(local, key, "b"_utf16), "5"_utf16);
+    registry.set_item(writer, writer_id, "b"_utf16, "6"_utf16, "https://example.com/"_string);
+    EXPECT(background.jar->clear_storage_key(local, key));
+    EXPECT_EQ(late.events.size(), 4u);
+    EXPECT_EQ(late.events[2].new_value, "6"_utf16);
+    EXPECT(!late.events[3].key.has_value());
+
+    for (auto* listener : { &writer, &mirror, &late })
+        registry.remove_listener(*listener);
+}
+
+TEST_CASE(a_removal_that_fails_later_is_refused_with_what_stays)
+{
+    Core::EventLoop loop;
+    BackgroundJar background;
+    auto& registry = StorageAreaRegistry::the();
+    auto key = "https://example.com"_string;
+    auto constexpr local = StorageEndpointType::LocalStorage;
+
+    FakeListener writer;
+    FakeListener mirror;
+    auto writer_id = registry.connect(writer, *background.jar, local, key)->id;
+    (void)registry.connect(mirror, *background.jar, local, key);
+    registry.set_item(writer, writer_id, "a"_utf16, "1"_utf16, key);
+    loop.spin_until([&] { return writer.events.size() == 1; });
+
+    TRY_OR_FAIL(background.other->execute_raw("CREATE TRIGGER Fail BEFORE DELETE ON WebStorage BEGIN SELECT RAISE(FAIL, 'full'); END;"));
+    registry.clear(writer, writer_id, key);
+    registry.set_item(writer, writer_id, "b"_utf16, "2"_utf16, key);
+    loop.spin_until([&] { return writer.events.size() == 3; });
+    EXPECT(writer.events[1].kind == Event::Kind::Refused);
+    EXPECT_EQ(writer.events[1].items.size(), 1u);
+    EXPECT(writer.events[2].kind == Event::Kind::Acknowledged);
+    EXPECT_EQ(mirror.events.size(), 2u);
+    EXPECT_EQ(MUST(background.jar->get_all_items(local, key)).size(), 2u);
+
+    for (auto* listener : { &writer, &mirror })
+        registry.remove_listener(*listener);
+}
+
+TEST_CASE(a_process_or_a_jar_that_goes_while_it_writes)
+{
+    Core::EventLoop loop;
+    BackgroundJar background;
+    auto& registry = StorageAreaRegistry::the();
+    auto key = "https://example.com"_string;
+    auto constexpr local = StorageEndpointType::LocalStorage;
+
+    FakeListener gone;
+    FakeListener mirror;
+    auto gone_id = registry.connect(gone, *background.jar, local, key)->id;
+    (void)registry.connect(mirror, *background.jar, local, key);
+    size_t answers = 0;
+    registry.set_item(gone, gone_id, "a"_utf16, "1"_utf16, "https://example.com/page"_string);
+    registry.connect_later(gone, *background.jar, local, key, [&](auto) { ++answers; });
+    registry.remove_listener(gone);
+    loop.spin_until([&] { return mirror.events.size() == 1; });
+    EXPECT_EQ(mirror.events.first().url, "https://example.com/page"_string);
+    EXPECT(gone.events.is_empty());
+    EXPECT_EQ(answers, 0u);
+
+    // A page that waits for a jar that goes is answered.
+    registry.connect_later(gone, *background.jar, local, key, [&](auto) { ++answers; });
+    background.jar = nullptr;
+    EXPECT_EQ(answers, 1u);
+    auto jar = TRY_OR_FAIL(StorageJar::create(*background.other));
+    EXPECT_EQ(jar->get_item(local, key, "a"_utf16), "1"_utf16);
+    registry.remove_listener(mirror);
+    registry.remove_listener(gone);
 }

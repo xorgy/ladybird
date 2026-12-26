@@ -13,6 +13,7 @@
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/Worker.h>
 #include <LibRequests/CacheSizes.h>
 #include <LibWebCommon/IndexedDB/Backend.h>
 #include <LibWebView/Export.h>
@@ -30,6 +31,8 @@ public:
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
     static ErrorOr<NonnullOwnPtr<IndexedDBStore>> create(Database::Database&);
+    // Another store over the same rows, with a connection of its own, for another thread. The database must be a file.
+    ErrorOr<NonnullOwnPtr<IndexedDBStore>> open_another() const;
 
     virtual ~IndexedDBStore() override = default;
 

@@ -10,19 +10,24 @@
 
 namespace Web::IndexedDB {
 
-static void limit_to_memory(FFI::IndexedDbBackend* backend)
+u64 Backend::session_limit()
 {
     // NB: A memory size too small to be right means it couldn't be read, and a fixed limit stands in.
     static constexpr u64 smallest_plausible_memory = 256 * MiB;
     static constexpr u64 fallback_limit = 1 * GiB;
     auto memory = Core::System::physical_memory_bytes();
-    FFI::rust_indexed_db_backend_set_session_limit(backend, memory >= smallest_plausible_memory ? memory / 4 : fallback_limit);
+    return memory >= smallest_plausible_memory ? memory / 4 : fallback_limit;
+}
+
+void Backend::set_session_limit(u64 limit)
+{
+    FFI::rust_indexed_db_backend_set_session_limit(m_backend, limit);
 }
 
 Backend::Backend()
     : m_backend(FFI::rust_indexed_db_backend_create())
 {
-    limit_to_memory(m_backend);
+    set_session_limit(session_limit());
 }
 
 static bool load_rows(void* context, u8 const* storage_key, size_t storage_key_length, size_t largest_value, void* sink,
@@ -67,7 +72,7 @@ static FFI::IndexedDbPersistenceCallbacks callbacks_for(BackendPersistence& pers
 Backend::Backend(BackendPersistence& persistence)
     : m_backend(FFI::rust_indexed_db_backend_create_persistent(callbacks_for(persistence)))
 {
-    limit_to_memory(m_backend);
+    set_session_limit(session_limit());
 }
 
 Backend::~Backend()

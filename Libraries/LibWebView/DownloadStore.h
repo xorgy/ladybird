@@ -11,6 +11,7 @@
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
 #include <LibDatabase/Forward.h>
+#include <LibDatabase/Worker.h>
 #include <LibWebView/Export.h>
 
 namespace WebView {
@@ -30,7 +31,9 @@ public:
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
 
-    static ErrorOr<NonnullOwnPtr<DownloadStore>> create(Database::Database&);
+    // With a worker, changes are written there, and the connection belongs to it from the first one on. What reads then waits
+    // for them, so that is for the start of the browser.
+    static ErrorOr<NonnullOwnPtr<DownloadStore>> create(Database::Database&, Database::Worker* = nullptr);
 
     static NonnullOwnPtr<DownloadStore> create_disabled();
 
@@ -52,9 +55,13 @@ private:
     };
 
     DownloadStore() = default;
-    DownloadStore(Database::Database&, Statements&&);
+    DownloadStore(Database::Database&, Statements&&, Database::Worker*);
+
+    void write(Function<ErrorOr<void>()> work, Function<void(ErrorOr<void>)> on_complete);
+    void settle();
 
     RefPtr<Database::Database> m_database;
+    RefPtr<Database::Worker> m_worker;
     Statements m_statements;
 };
 

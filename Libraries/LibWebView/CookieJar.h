@@ -9,10 +9,10 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Traits.h>
-#include <LibCore/Timer.h>
 #include <LibDatabase/Forward.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibRequests/CacheSizes.h>
@@ -20,6 +20,7 @@
 #include <LibWebCommon/Forward.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/StoreSaver.h>
 
 namespace WebView {
 
@@ -64,7 +65,8 @@ public:
         Ignore,
     };
 
-    static ErrorOr<NonnullOwnPtr<CookieJar>> create(Database::Database&, PreviousSessionCookies = PreviousSessionCookies::Discard);
+    // With a worker, the jar writes there, and the connection belongs to it from here on.
+    static ErrorOr<NonnullOwnPtr<CookieJar>> create(Database::Database&, PreviousSessionCookies = PreviousSessionCookies::Discard, Database::Worker* = nullptr, AK::Duration save_delay = default_store_save_delay);
     static NonnullOwnPtr<CookieJar> create(IsPrivate = IsPrivate::No);
 
     ~CookieJar();
@@ -116,7 +118,11 @@ private:
 
         Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
-        auto take_dirty_cookies() { return move(m_dirty_cookies); }
+        StoreSaver<Cookies>::Changes take_changes();
+        bool has_changes() const { return m_has_expired_cookies || !m_dirty_cookies.is_empty(); }
+        Optional<UnixDateTime> next_expiry() const;
+        // Called when there is something to save.
+        Function<void()> on_dirty;
 
         void set_on_cookie_change(OnCookieChange on_change) { m_on_cookie_change = move(on_change); }
         void restore_dirty_cookie(CookieStorageKey, HTTP::Cookie::Cookie);
@@ -144,21 +150,24 @@ private:
         IsPrivate m_is_private { IsPrivate::No };
         Cookies m_cookies;
         Cookies m_dirty_cookies;
+        // Whether cookies expired that the database may still have.
+        bool m_has_expired_cookies { false };
         OnCookieChange m_on_cookie_change;
     };
 
     struct WEBVIEW_API PersistedStorage {
         ErrorOr<void> insert_cookie(HTTP::Cookie::Cookie const& cookie);
-        bool discard_previous_session_cookies_if_needed();
+        ErrorOr<void> save(StoreSaver<TransientStorage::Cookies>::Changes const&);
+        ErrorOr<void> discard_previous_session_cookies_if_needed();
         TransientStorage::Cookies select_cookies();
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
         PreviousSessionCookies previous_session_cookies;
-        RefPtr<Core::Timer> synchronization_timer {};
+        OwnPtr<StoreSaver<TransientStorage::Cookies>> saver {};
     };
 
-    CookieJar(Optional<PersistedStorage>, IsPrivate);
+    CookieJar(Optional<PersistedStorage>, IsPrivate, Database::Worker*, AK::Duration save_delay);
 
     AK_MAKE_NONCOPYABLE(CookieJar);
     AK_MAKE_NONMOVABLE(CookieJar);
