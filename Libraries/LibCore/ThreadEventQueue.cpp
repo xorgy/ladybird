@@ -12,6 +12,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementation.h>
 #include <LibCore/EventReceiver.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/Promise.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <errno.h>
@@ -217,6 +218,7 @@ size_t ThreadEventQueue::process()
             }
         } else {
             if (queued_event.event_type == Event::Type::DeferredInvoke) {
+                LoopStep step { "deferred_invoke"sv };
                 queued_event.m_invokee();
             } else {
                 // Receiver gone, drop the event.

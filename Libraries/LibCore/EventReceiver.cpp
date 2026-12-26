@@ -10,6 +10,7 @@
 #include <LibCore/Event.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventReceiver.h>
+#include <LibCore/LoopStep.h>
 
 namespace Core {
 
@@ -67,6 +68,7 @@ void EventReceiver::deferred_invoke(Function<void()> invokee)
 
 void EventReceiver::dispatch_event(Core::Event& e)
 {
+    LoopStep step { class_name() };
     event(e);
 }
 

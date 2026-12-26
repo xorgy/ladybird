@@ -13,6 +13,7 @@ mod fast_hash;
 pub mod float_format;
 pub mod format;
 mod generic_lexer;
+pub mod long_wait;
 pub mod math;
 pub mod perf_map;
 mod region;

@@ -26,6 +26,7 @@ set(SOURCES
     SocketAddress.cpp
     StandardPaths.cpp
     StatsLog.cpp
+    LoopStep.cpp
     ThreadEventQueue.cpp
     Timer.cpp
     TimeZone.cpp

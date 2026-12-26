@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::jit_compile_pool::{CompilePool, CompilePoolClient};
+use ak::long_wait::{LongWait, Site};
 use libjs_jit::CompileFailure;
 use libjs_jit::code::CompiledCode;
 use libjs_jit::scratch::Scratch;
@@ -274,7 +275,12 @@ impl CompileQueue {
     /// The results of the jobs that finished since the last call, waiting for one to finish if none has. The queue must
     /// have a job.
     pub fn wait_for_finished(&self) -> Vec<(u64, CompileResult)> {
-        let mut finished = vec![self.results.recv().expect("the queue keeps a sender")];
+        static SITE: Site = Site::new("jit-compile");
+        let mut finished = vec![
+            LongWait::new(&SITE)
+                .receive(&self.results)
+                .expect("the queue keeps a sender"),
+        ];
         finished.extend(self.results.try_iter());
         finished
     }
