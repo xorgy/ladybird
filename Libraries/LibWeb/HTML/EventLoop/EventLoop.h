@@ -159,12 +159,27 @@ public:
         LocalTimer,
         Watchdog,
         Manual,
+        // The page granted it to itself as the dispatch of a button or key press ended.
+        Press,
     };
     bool rendering_opportunity(HighResolutionTime::DOMHighResTimeStamp frame_time, RenderingOpportunitySource);
     void advance_last_render_opportunity_time(HighResolutionTime::DOMHighResTimeStamp frame_time);
     bool rendering_task_queued_or_running() const { return m_rendering_task_queued || m_running_rendering_task; }
     double last_render_opportunity_time() const { return m_last_render_opportunity_time; }
     void queue_task_to_process_input_events();
+    // How far the task that dispatches queued input events came.
+    enum class InputEventsTask : u8 {
+        // It ended, with every event dispatched but those that wait for a rendering update to take them in.
+        Ended,
+        // The handler of an event spins the event loop.
+        Spins,
+    };
+    // Queues the task that dispatches queued input events, unless it is queued already, and runs the steps once: as the
+    // task ends, or as it begins to spin the event loop.
+    void run_once_input_events_are_dispatched(GC::Ref<GC::Function<void(InputEventsTask)>> steps);
+    // Runs the queued rendering task before any other task, those the task that runs has queued included. It keeps its
+    // place where it would wait for a rendering update in flight, and the tasks behind it with it.
+    void run_rendering_task_next();
     bool running_synchronous_rendering_update() const { return m_running_synchronous_rendering_update; }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#termination-nesting-level
@@ -307,6 +322,7 @@ private:
     [[nodiscard]] bool run_one_turn_of_the_processing_model();
 
     void process_input_events() const;
+    void input_events_were_dispatched(InputEventsTask);
     Vector<GC::Root<DOM::Document>> take_clock_lanes_and_input_events_in(Optional<u64> update_serial);
     void update_the_rendering();
     // How the steps after style and layout take the layout of the docs: up to date, or as the update's layout that flew
@@ -385,6 +401,9 @@ private:
     bool m_input_events_task_queued { false };
     // Whether that task came while a rendering update was in flight, and runs again once the update is over.
     bool m_input_events_wait_for_rendering_update_in_flight { false };
+    // Whether the turn after this one runs the rendering task, which shows a press this one dispatched.
+    bool m_rendering_task_runs_next { false };
+    Vector<GC::Ref<GC::Function<void(InputEventsTask)>>> m_steps_once_input_events_are_dispatched;
     bool m_rendering_update_requested { false };
     MonotonicTime m_rendering_task_queued_time { MonotonicTime::now_coarse() };
 

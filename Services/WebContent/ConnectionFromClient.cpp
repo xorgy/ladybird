@@ -1275,7 +1275,14 @@ void ConnectionFromClient::enqueue_input_event(Web::QueuedInputEvent event)
     }
 
     auto is_discrete = is_discrete_input_event(event.event);
+    // A key release changes nothing a user waits to see, and hurrying it would add a rendering update per key on a
+    // page that animates.
+    auto const* key_event = event.event.get_pointer<Web::KeyEvent>();
+    auto hurries = is_discrete && !(key_event && key_event->type == Web::KeyEvent::Type::KeyUp);
     m_input_event_queue.enqueue(move(event));
+    // NB: Before the frame is asked for, which tells whether a new request needs hurrying.
+    if (hurries)
+        page->did_enqueue_discrete_input_event();
     page->page().client().request_frame();
     if (is_discrete)
         Web::HTML::main_thread_event_loop().queue_task_to_process_input_events();

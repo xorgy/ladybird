@@ -150,6 +150,7 @@ void EventLoop::visit_edges(Visitor& visitor)
     visitor.visit(m_idle_period_timer);
     visitor.visit(m_navigables_with_frames_in_flight);
     visitor.visit(m_navigables_with_clock_lanes);
+    visitor.visit(m_steps_once_input_events_are_dispatched);
 }
 
 void EventLoop::schedule()
@@ -222,6 +223,11 @@ void EventLoop::spin_until(GC::Ref<GC::Function<bool()>> goal_condition)
     //       2. Perform any steps that appear after this spin the event loop instance in the original algorithm.
     //       NOTE: This is achieved by returning from the function.
 
+    // NB: Unless a task to dispatch them is queued, the task that dispatches input events is the one that spins the event
+    //     loop, for what may be long.
+    if (!m_input_events_task_queued)
+        input_events_were_dispatched(InputEventsTask::Spins);
+
     ++m_spin_depth;
     ScopeGuard leave_spin = [this] {
         --m_spin_depth;
@@ -264,6 +270,9 @@ void EventLoop::process()
         has_runnable_tasks = run_one_turn_of_the_processing_model();
         if (!has_runnable_tasks || execution_paused() || m_spin_depth > 0)
             break;
+        // NB: Nothing comes between the dispatch of a press and the rendering update that shows it.
+        if (m_rendering_task_runs_next)
+            continue;
         if (Core::ThreadEventQueue::current().has_pending_events() || MonotonicTime::now() >= turn_deadline)
             break;
     }
@@ -299,6 +308,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
     [[maybe_unused]] double task_start_time = 0;
 
     m_task_generation++;
+    m_rendering_task_runs_next = false;
 
     // AD-HOC: A rendering update's style update and recording fly beside the tasks after it, and each is taken in
     //         once it has finished, between two tasks.
@@ -478,7 +488,17 @@ bool EventLoop::rendering_opportunity(HighResolutionTime::DOMHighResTimeStamp fr
     ++m_rendering_scheduler_counters.opportunities_received;
     if (source == RenderingOpportunitySource::Watchdog)
         ++m_rendering_scheduler_counters.watchdog_opportunities;
-    note_rendering_trace_event(source == RenderingOpportunitySource::Watchdog ? "opportunity (watchdog)"sv : "opportunity"sv);
+    switch (source) {
+    case RenderingOpportunitySource::Watchdog:
+        note_rendering_trace_event("opportunity (watchdog)"sv);
+        break;
+    case RenderingOpportunitySource::Press:
+        note_rendering_trace_event("opportunity (press)"sv);
+        break;
+    default:
+        note_rendering_trace_event("opportunity"sv);
+        break;
+    }
 
     // FIXME: 1. Wait until at least one navigable whose active document's relevant agent's event loop is eventLoop might have a rendering opportunity.
 
@@ -1122,6 +1142,7 @@ void EventLoop::queue_task_to_process_input_events()
             self.note_rendering_trace_event("input waits"sv);
             return;
         }
+        ScopeGuard run_steps_once_dispatched = [&self] { self.input_events_were_dispatched(InputEventsTask::Ended); };
         // NB: No rendering update comes with this task, and script may run for long before the next one: the lanes
         //     tick on.
         self.take_clock_lanes_and_input_events_in({});
@@ -1134,11 +1155,35 @@ void EventLoop::process_input_events_that_waited_for_rendering_update()
         queue_task_to_process_input_events();
 }
 
+void EventLoop::run_once_input_events_are_dispatched(GC::Ref<GC::Function<void(InputEventsTask)>> steps)
+{
+    m_steps_once_input_events_are_dispatched.append(steps);
+    queue_task_to_process_input_events();
+}
+
+void EventLoop::input_events_were_dispatched(InputEventsTask input_events_task)
+{
+    if (m_steps_once_input_events_are_dispatched.is_empty())
+        return;
+    GC::RootVector steps_once_dispatched { move(m_steps_once_input_events_are_dispatched) };
+    for (auto& steps : steps_once_dispatched)
+        steps->function()(input_events_task);
+}
+
+void EventLoop::run_rendering_task_next()
+{
+    if (!m_rendering_task_queued || m_running_rendering_task || holds_rendering_opportunity())
+        return;
+    m_task_queue->put_rendering_task_first();
+    m_rendering_task_runs_next = true;
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
 void EventLoop::update_the_rendering()
 {
     VERIFY(!m_running_rendering_task);
     m_running_rendering_task = true;
+    Core::LoopSite site { "rendering-update"sv };
     for (auto const& page : pages_of_local_roots())
         page->client().will_begin_rendering_update();
     auto update_start_time = HighResolutionTime::unsafe_shared_current_time();
@@ -1324,8 +1369,11 @@ void EventLoop::update_the_rendering()
                 auto style_taken_in = StyleTakenIn::No;
                 bool is_first_style_update = !document.has_completed_style_update();
                 bool flies = document.let_style_update_fly(blocker);
-                // The first layout of a doc flies behind its first style, or stays in step with the event loop.
-                if (!flies && document.has_completed_style_update()) {
+                // A doc's first style and layout, as it loads, stay in step with the event loop, unless a trial lets
+                // the first layout fly: it is the layout of the whole document, for which input would wait. Its
+                // style is brought up to date in step before it flies.
+                static bool const first_layout_flies = Core::Environment::get("LIBWEB_FIRST_LAYOUT_FLIES"sv) == "1"sv;
+                if (!flies && (first_layout_flies || document.has_completed_style_update())) {
                     style_taken_in = StyleTakenIn::Yes;
                     flies = document.let_layout_fly(blocker);
                 }

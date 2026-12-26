@@ -778,6 +778,53 @@ void PageClient::hurry_outstanding_rendering_opportunity()
         context->hurry_rendering_opportunity();
 }
 
+// A button or key press is dispatched by a task as it arrives, and the page grants itself the rendering opportunity of
+// the update that shows it as that task ends (see PressRendering). Where the task found a rendering update in flight, the
+// update after that one dispatches the press ahead of its own steps.
+void PageClient::did_enqueue_discrete_input_event()
+{
+    if (!m_press_rendering.press_was_queued())
+        return;
+    Web::HTML::main_thread_event_loop().run_once_input_events_are_dispatched(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& page_client, Web::HTML::EventLoop::InputEventsTask input_events_task) {
+        page_client->render_presses_once_dispatched(input_events_task);
+    }));
+}
+
+void PageClient::render_presses_once_dispatched(Web::HTML::EventLoop::InputEventsTask input_events_task)
+{
+    auto now = Web::HighResolutionTime::unsafe_shared_current_time();
+    auto outcome = m_press_rendering.input_events_were_dispatched({
+        .now = now,
+        .frame_interval = m_last_rendering_opportunity_frame_interval,
+        .dispatch_spins = input_events_task == Web::HTML::EventLoop::InputEventsTask::Spins,
+        .has_granted_opportunity = m_rendering_opportunity_granted,
+        .hidden = hosted_documents_are_hidden(),
+    });
+    // A test that injects the page's opportunities injects those of its presses as well.
+    if (m_manual_rendering_opportunities)
+        return;
+
+    switch (outcome) {
+    case Web::HTML::PressRendering::Outcome::TakenIn:
+        return;
+    case Web::HTML::PressRendering::Outcome::AskCompositor:
+        request_rendering_opportunity_if_needed();
+        return;
+    case Web::HTML::PressRendering::Outcome::GrantItself:
+        // NB: The opportunity may be of no use, as where nothing of the page can render yet. The page then asks for one
+        //     with its next change, as it does after such an opportunity of the compositor's.
+        grant_rendering_opportunity(now, Web::HTML::EventLoop::RenderingOpportunitySource::Press, {}, false);
+        if (!m_rendering_opportunity_granted)
+            return;
+        m_press_rendering.did_grant_itself_an_opportunity(now);
+        [[fallthrough]];
+    case Web::HTML::PressRendering::Outcome::RenderGranted:
+        Web::HTML::main_thread_event_loop().run_rendering_task_next();
+        return;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 // The compositor context the page asks rendering opportunities of: any of its local roots'.
 Optional<Web::Compositor::CompositorContextHandle&> PageClient::rendering_opportunity_context()
 {
@@ -839,6 +886,8 @@ void PageClient::request_rendering_opportunity_if_needed()
     if (!m_rendering_update_requested)
         return;
     if (m_manual_rendering_opportunities)
+        return;
+    if (m_press_rendering.holds_requests())
         return;
     if (m_compositor_rendering_opportunity_outstanding || m_frame_timer->is_active())
         return;
@@ -942,6 +991,9 @@ void PageClient::frame_timer_fired()
             }
             page_client->m_compositor_rendering_opportunity_outstanding = false;
             page_client->m_compositor_watchdog_deadline = 0;
+            // The page rendered at an opportunity it granted itself since it asked for the one that never came.
+            if (!page_client->m_rendering_update_requested)
+                return;
             page_client->grant_rendering_opportunity(Web::HighResolutionTime::unsafe_shared_current_time(), Web::HTML::EventLoop::RenderingOpportunitySource::Watchdog, {}, false);
         }));
         return;
@@ -966,6 +1018,15 @@ void PageClient::rendering_opportunity(i64 frame_time_nanoseconds, double frame_
     if (isfinite(frame_interval_milliseconds) && frame_interval_milliseconds > 0)
         m_last_rendering_opportunity_frame_interval = frame_interval_milliseconds;
     auto frame_time = static_cast<double>(frame_time_nanoseconds) / 1'000'000.0;
+    auto is_opportunity = frame_time_kind != Compositing::RenderingOpportunityFrameTime::DisplayTick || m_press_rendering.display_tick_arrived(frame_time);
+    // NB: The page may have rendered at an opportunity it granted itself since it asked for this one: at most what
+    //     changed since then waits for one.
+    if (!m_rendering_update_requested)
+        return;
+    if (!is_opportunity) {
+        request_rendering_opportunity_if_needed();
+        return;
+    }
     Optional<double> cadence;
     auto is_display_tick = false;
     switch (frame_time_kind) {
@@ -1033,6 +1094,7 @@ void PageClient::will_begin_rendering_update()
         else
             m_last_rendered_display_tick.clear();
     }
+    m_press_rendering.rendering_update_began();
     m_rendering_opportunity_for_current_update = m_rendering_opportunity_granted;
     m_rendering_opportunity_granted = false;
     m_granted_rendering_opportunity_time.clear();

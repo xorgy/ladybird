@@ -20,6 +20,7 @@
 #include <LibJS/Forward.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/EventLoop/PressRendering.h>
 #include <LibWeb/HTML/SameDocumentNavigationEntry.h>
 #include <LibWeb/HTML/Scripting/ConsoleInputCompletion.h>
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
@@ -58,6 +59,9 @@ public:
     virtual ~PageClient() override;
 
     virtual Web::PageId id() const override { return m_id; }
+
+    // A button or key press for the page was queued.
+    void did_enqueue_discrete_input_event();
 
     virtual bool is_headless() const override;
     static void set_is_headless(bool);
@@ -190,6 +194,7 @@ private:
 
     void request_rendering_opportunity_if_needed();
     void hurry_outstanding_rendering_opportunity();
+    void render_presses_once_dispatched(Web::HTML::EventLoop::InputEventsTask);
     void device_pixels_per_css_pixel_did_change();
     Optional<Web::Compositor::CompositorContextHandle&> rendering_opportunity_context();
     bool hosted_documents_are_hidden() const;
@@ -506,6 +511,7 @@ private:
     Optional<double> m_granted_rendering_opportunity_cadence;
     bool m_granted_rendering_opportunity_is_display_tick { false };
     Optional<double> m_last_rendered_display_tick;
+    Web::HTML::PressRendering m_press_rendering;
     Web::HTML::EventLoop::RenderingOpportunitySource m_granted_rendering_opportunity_source { Web::HTML::EventLoop::RenderingOpportunitySource::LocalTimer };
     Queue<PendingDOMMutation> m_pending_dom_mutations;
     Optional<Web::HTML::CrossProcessId> m_pending_root_navigable_id;

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<input id="field">
+<script>
+    asyncTest(async done => {
+        const field = document.getElementById("field");
+        field.focus();
+        await animationFrame();
+        await animationFrame();
+
+        const events = [];
+        const timer = Promise.withResolvers();
+        const message = Promise.withResolvers();
+        field.addEventListener("keydown", () => {
+            events.push("keydown");
+            setTimeout(() => {
+                events.push("timer");
+                timer.resolve();
+            }, 0);
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+                events.push("message");
+                message.resolve();
+            };
+            channel.port2.postMessage(null);
+            requestAnimationFrame(() => events.push("animation frame"));
+            Promise.resolve().then(() => events.push("microtask"));
+        }, { once: true });
+        internals.sendKeyThroughUIProcess("A");
+        await Promise.all([timer.promise, message.promise]);
+
+        // The message and the timer are tasks of different sources, so either may come first.
+        println(events.slice(0, 3).join(", "));
+        println(events.slice(3).sort().join(", "));
+        done();
+    });
+</script>

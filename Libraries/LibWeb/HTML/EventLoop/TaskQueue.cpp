@@ -72,6 +72,23 @@ void TaskQueue::add(GC::Ref<Task> task)
     m_event_loop->schedule_for_queued_task();
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+// NB: The event loop runs a task of "one such task queue, chosen in an implementation-defined manner", and the rendering
+//     task source may be associated with a task queue of its own: "every task source must be associated with a specific
+//     task queue". The task moved is the only one of its source, so the tasks of each source keep their order.
+void TaskQueue::put_rendering_task_first()
+{
+    for (auto& task : m_tasks) {
+        if (task.source() != Task::Source::Rendering)
+            continue;
+        if (&task != m_tasks.first()) {
+            m_tasks.remove(task);
+            m_tasks.prepend(task);
+        }
+        return;
+    }
+}
+
 // A task that is runnable, and that no rendering update in flight holds back.
 bool TaskQueue::is_runnable_now(Task const& task) const
 {

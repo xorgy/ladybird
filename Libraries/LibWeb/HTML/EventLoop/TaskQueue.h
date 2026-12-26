@@ -29,6 +29,9 @@ public:
 
     void enqueue(GC::Ref<HTML::Task> task) { add(task); }
 
+    // Moves the task that updates the rendering ahead of every other one.
+    void put_rendering_task_first();
+
     void remove_tasks_matching(Function<bool(HTML::Task const&)>);
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-closing
