@@ -438,6 +438,92 @@ TEST_CASE(interrupting_script_that_has_no_feedback)
     interrupt_every_never_ending_script("on,sync,threshold=0,warmup=0"sv);
 }
 
+// Script that computes in loops, calls, callbacks from native code, closures, exceptions and generators, and ends in one
+// number, which no sample may change.
+static constexpr auto SAMPLED_SCRIPT = R"~~~(
+    function mix(sum, value) { return (Math.imul(sum, 31) + value) | 0; }
+    function recurse(n) { return n < 2 ? n : recurse(n - 1) + recurse(n - 2); }
+    function* count(n) { for (let i = 0; i < n; ++i) yield i; }
+    globalThis.result = 0;
+    for (let round = 0; round < 60; ++round) {
+        let sum = round;
+        for (let i = 0; i < 20000; ++i) sum = mix(sum, i ^ round);
+        sum = mix(sum, recurse(15));
+        for (const i of count(500)) sum = mix(sum, i);
+        const numbers = Array.from({ length: 2000 }, (_, i) => Math.imul(i, 7919) % 2003);
+        numbers.sort((a, b) => a - b);
+        for (const number of numbers) sum = mix(sum, number);
+        for (let i = 0; i < 300; ++i) {
+            try { if (i % 3 === 0) throw i; sum = mix(sum, 1); } catch (error) { sum = mix(sum, error); } finally { sum = mix(sum, 2); }
+        }
+        result = mix(result, sum);
+    }
+)~~~"sv;
+
+static void sample_script_while_it_runs(StringView jit_options)
+{
+    MUST(Core::Environment::set("LIBJS_JIT"sv, jit_options, Core::Environment::Overwrite::Yes));
+    auto run = [](bool is_sampled, i32& result) {
+        Atomic<JS::VM*> sampled_vm { nullptr };
+        Atomic<bool> is_done { false };
+        u64 samples = 0;
+        auto script_thread = Threading::Thread::construct("SampledScript"sv, [&] {
+            auto vm = JS::VM::create();
+            auto root_execution_context = JS::create_simple_execution_context<JS::GlobalObject>(*vm);
+            auto run_script = [&] {
+                auto source_text = Utf16String::from_utf8_without_validation(SAMPLED_SCRIPT.bytes());
+                auto script = JS::Script::parse(source_text.utf16_view(), *root_execution_context->realm());
+                VERIFY(!script.is_error());
+                EXPECT(!vm->run(script.value()).is_error());
+            };
+            sampled_vm = vm.ptr();
+            run_script();
+            result = MUST(root_execution_context->realm()->global_object().get(JS::PropertyKey { "result"_utf16_fly_string })).as_i32();
+            is_done = true;
+            while (sampled_vm)
+                MUST(Core::System::sleep_ms(1));
+            vm->end_sampling();
+            samples = vm->samples_taken();
+            // NB: Whatever a request that came too late for the script left behind is gone.
+            run_script();
+            EXPECT_EQ(vm->samples_taken(), samples);
+            return static_cast<intptr_t>(0);
+        });
+        script_thread->set_stack_size(JS::VM::MINIMUM_THREAD_STACK_SIZE);
+        script_thread->start();
+        while (!sampled_vm)
+            MUST(Core::System::sleep_ms(1));
+        while (!is_done) {
+            if (is_sampled)
+                sampled_vm.load()->request_sample();
+            for (size_t i = 0; i < 2000 && !is_done; ++i)
+                AK::atomic_thread_fence(AK::memory_order_seq_cst);
+        }
+        sampled_vm = nullptr;
+        MUST(script_thread->join());
+        return samples;
+    };
+    i32 undisturbed = 0;
+    i32 sampled = 1;
+    EXPECT_EQ(run(false, undisturbed), 0u);
+    auto samples = run(true, sampled);
+    MUST(Core::Environment::unset("LIBJS_JIT"sv));
+    outln("{} samples with {}", samples, jit_options);
+    EXPECT(samples > 20);
+    EXPECT_EQ(undisturbed, sampled);
+}
+
+TEST_CASE(sampling_interpreted_script_changes_nothing)
+{
+    sample_script_while_it_runs("off"sv);
+}
+
+TEST_CASE(sampling_compiled_script_changes_nothing)
+{
+    sample_script_while_it_runs("on,threshold=20,warmup=2"sv);
+    sample_script_while_it_runs("on,sync,threshold=0,warmup=0"sv);
+}
+
 TEST_CASE(an_interrupted_vm_runs_nothing_anymore)
 {
     run_on_vm_threads(1, [] {

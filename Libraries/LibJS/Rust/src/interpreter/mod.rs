@@ -9,5 +9,6 @@ pub mod execution_context;
 pub mod interpreter_stack;
 pub mod run;
 pub mod runtime_functions;
+pub mod sampling;
 pub mod slow_paths;
 pub mod vm;

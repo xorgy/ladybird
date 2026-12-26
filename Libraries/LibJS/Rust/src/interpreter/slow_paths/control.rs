@@ -101,10 +101,14 @@ pub fn debugger_check_breakpoint(vm: &Vm, pc: u32) {
 }
 
 /// Every dispatch table entry of an interrupted VM leads here, which stops the interpreter (see
-/// `Vm::request_interrupt()`).
+/// `Vm::request_interrupt()`), and of one that was asked for a sample of its stack, which then goes on with the
+/// instruction it came to (see `Vm::request_sample()`).
 pub fn fallback_handler(vm: &Vm, pc: u32) -> SlowPathControl {
     // NB: Every bytecode opcode has a DSL handler, so nothing else gets here.
-    assert!(vm.interrupt_requested(), "every bytecode opcode has a handler");
+    if !vm.interrupt_requested() {
+        vm.take_sample();
+        return SlowPathControl::continue_at(pc);
+    }
     handle_asm_exception(vm, pc, vm.interrupt_exception())
 }
 

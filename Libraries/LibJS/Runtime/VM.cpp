@@ -230,6 +230,21 @@ bool VM::interrupt_requested() const
     return js_vm_interrupt_requested(vm_abi(*this));
 }
 
+void VM::request_sample()
+{
+    js_vm_request_sample(vm_abi(*this));
+}
+
+u64 VM::samples_taken() const
+{
+    return js_vm_samples_taken(vm_abi(*this));
+}
+
+void VM::end_sampling()
+{
+    js_vm_end_sampling(vm_abi(*this));
+}
+
 bool VM::is_waiting_on_shared_memory() const
 {
     return js_vm_is_waiting_on_shared_memory(vm_abi(*this));

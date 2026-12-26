@@ -693,6 +693,10 @@ pub struct Vm {
     pub jit_native_stack_limit: AtomicUsize,
     /// Set once script on this VM has to stop for good (see request_interrupt()). Any thread may set it.
     interrupt_requested: AtomicBool,
+    /// What another thread asks of a sample of the running script (see request_sample()), and what was sampled.
+    pub(crate) sample_request: crate::interpreter::sampling::SampleRequest,
+    pub(crate) samples: RefCell<crate::script_samples::Samples>,
+    pub(crate) samples_taken: Cell<u64>,
     /// This agent's node in the WaiterLists, which Atomics.wait() and memory.atomic.wait sleep on.
     agent_waiter: Arc<AgentWaiter>,
     pub(crate) async_wait_agent: std::sync::OnceLock<Arc<crate::runtime::async_wait::AsyncWaitAgent>>,
@@ -902,6 +906,9 @@ impl Vm {
             },
             jit_native_stack_limit: AtomicUsize::new(0),
             interrupt_requested: AtomicBool::new(false),
+            sample_request: Default::default(),
+            samples: Default::default(),
+            samples_taken: Cell::new(0),
             agent_waiter: AgentWaiter::new(),
             async_wait_agent: std::sync::OnceLock::new(),
             next_async_wait_id: Cell::new(1),
@@ -1030,10 +1037,7 @@ impl Vm {
         vm.head
             .native_stack_limit
             .set(heap.stack_bounds().0 + VM_STACK_SPACE_LIMIT as usize);
-        vm.jit_native_stack_limit.store(
-            vm.head.native_stack_limit.get() + JIT_NATIVE_STACK_HEADROOM,
-            Ordering::Relaxed,
-        );
+        vm.restore_jit_native_stack_limit();
         if vm.heap.set(heap).is_err() {
             unreachable!("the heap is created once");
         }
@@ -1143,6 +1147,14 @@ impl Vm {
     /// The address below which did_reach_stack_space_limit().
     pub fn native_stack_limit(&self) -> usize {
         self.head.native_stack_limit.get()
+    }
+
+    /// Lets JIT code run down to where it may, after an interrupt or a request for a sample raised the limit.
+    pub(crate) fn restore_jit_native_stack_limit(&self) {
+        self.jit_native_stack_limit.store(
+            self.head.native_stack_limit.get() + JIT_NATIVE_STACK_HEADROOM,
+            Ordering::Relaxed,
+        );
     }
 
     pub fn did_reach_jit_native_stack_limit(&self) -> bool {

@@ -74,6 +74,15 @@ public:
     void request_interrupt();
     [[nodiscard]] bool interrupt_requested() const;
 
+    // Has this VM's thread note where script is at the next place that it could be stopped at, compiled code included, and
+    // go on. A native function runs to its end first. Any thread may call this, as long as the VM stays alive until it
+    // returns.
+    void request_sample();
+    // Writes a line to the log for each of the functions that ran in the most of the samples of a task, which ends. Only
+    // this VM's thread may call this.
+    void end_sampling();
+    [[nodiscard]] u64 samples_taken() const;
+
     // Whether the thread of this VM sleeps in Atomics.wait() or memory.atomic.wait, on the list that a notify takes it
     // off. Any thread may call this, as long as the VM stays alive until it returns.
     [[nodiscard]] bool is_waiting_on_shared_memory() const;

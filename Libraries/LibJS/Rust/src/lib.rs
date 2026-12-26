@@ -152,6 +152,8 @@ pub mod random;
 pub mod runtime;
 #[cfg(not(test))]
 pub mod script;
+// NB: This uses nothing of the runtime, so it is part of a test build.
+pub mod script_samples;
 #[cfg(not(test))]
 pub mod simdjson;
 pub mod slice_block;
