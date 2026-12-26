@@ -91,6 +91,14 @@ pub(crate) fn fork_candidates<T: Copy>(
         return Vec::new();
     }
 
+    if crate::style_layout_pool::helpers_are_paid() {
+        return if threads_worth_laying_out(arena, candidates.iter().map(|&item| root_of(item)), 2) < 2 {
+            Vec::new()
+        } else {
+            candidates
+        };
+    }
+
     // Only count until we have enough work for a fork. When starting
     // outside the pool we also accept a few large jobs if each supplies
     // its share of the threshold. Give them that budget on the first walk.
@@ -208,6 +216,46 @@ pub(super) fn lay_out_in_parallel<J: Send, R: Send>(
     };
     match settings.mode {
         ForkMode::Sequential => Err(jobs),
+        ForkMode::OnStyleLayoutThreads if crate::style_layout_pool::helpers_are_paid() => {
+            // NB: The calling thread runs jobs too, whichever it is.
+            if !stack_has_room_for_forked_jobs(pass.arena()) {
+                return Err(jobs);
+            }
+            let pool = match rayon::current_thread_index() {
+                Some(_) => None,
+                None => match style_layout_pool(&pass) {
+                    None => return Err(jobs),
+                    pool => pool,
+                },
+            };
+            let most = crate::style_layout_pool::MAX_THREAD_COUNT.min(jobs.len());
+            let is_forced = forces_forks(&pass);
+            let (boxes, threads) = if is_forced {
+                (Vec::new(), most)
+            } else {
+                boxes_and_threads_worth_laying_out(pass.arena(), jobs.iter().map(&root_of), most)
+            };
+            if threads < 2 && !is_forced {
+                return Err(jobs);
+            }
+            let jobs: Vec<_> = jobs.into_iter().map(|job| std::sync::Mutex::new(Some(job))).collect();
+            let run_job = |index: usize| {
+                let job = jobs[index].lock().expect("no job is taken twice").take();
+                run_task(job.expect("no job is taken twice"))
+            };
+            Ok(if is_forced {
+                crate::style_layout_pool::run_tasks_with_helpers(pool.as_deref(), threads - 1, jobs.len(), run_job)
+            } else {
+                // NB: Boxes tell the most a job can cost. Where runs of them answer from what they kept, it is little.
+                crate::style_layout_pool::run_weighed_tasks_until_helpers_pay(
+                    pool.as_deref(),
+                    threads - 1,
+                    jobs.len(),
+                    |index| boxes[index],
+                    run_job,
+                )
+            })
+        }
         ForkMode::OnStyleLayoutThreads => {
             if rayon::current_thread_index().is_some() {
                 if !stack_has_room_for_forked_jobs(pass.arena()) {
@@ -358,6 +406,58 @@ pub(crate) fn tree_build_jobs_run_reversed() -> bool {
 fn style_layout_pool(pass: &LayoutPass<'_>) -> Option<std::sync::Arc<rayon::ThreadPool>> {
     pass.arena()
         .with_style_store(crate::css::style::RetainedState::started_style_layout_pool)
+}
+
+/// How many threads the layout of the subtrees of `roots` is worth, up to `most`, by the boxes it may lay out again.
+fn threads_worth_laying_out(arena: &LayoutNodeArena, roots: impl IntoIterator<Item = Node>, most: usize) -> usize {
+    boxes_and_threads_worth_laying_out(arena, roots, most).1
+}
+
+/// The boxes of each of `roots` too. The first are counted, up to where all threads are worth it, and the rest are taken
+/// to be like them.
+fn boxes_and_threads_worth_laying_out(
+    arena: &LayoutNodeArena,
+    roots: impl IntoIterator<Item = Node>,
+    most: usize,
+) -> (Vec<usize>, usize) {
+    let per_thread = crate::style_layout_pool::BOXES_PER_LAYOUT_THREAD;
+    let limit = most * per_thread;
+    let mut boxes = Vec::new();
+    let mut sum = 0;
+    for root in roots {
+        if sum >= limit {
+            boxes.push(sum / boxes.len());
+            continue;
+        }
+        let counted = boxes_to_lay_out_up_to(arena, root, limit - sum);
+        sum += counted;
+        boxes.push(counted);
+    }
+    (boxes, (sum / per_thread).clamp(1, most))
+}
+
+/// How many boxes of the subtree of `root` a run of it may lay out, counting no further than `limit`. Where something
+/// in the subtree changed since it was laid out, what did not change is taken to keep its layout. Where nothing did,
+/// the run has another input than before, as when a window changes its size, and all of it counts.
+fn boxes_to_lay_out_up_to(arena: &LayoutNodeArena, root: Node, limit: usize) -> usize {
+    let keeps_layout = |node| arena.with_current_committed_fragment_link(node, |_| ()).is_some();
+    if keeps_layout(root) {
+        return boxes_in_subtree_up_to(arena, root, limit);
+    }
+    let mut counted = 0;
+    let mut current = Some(root);
+    while let Some(node) = current {
+        counted += 1;
+        if counted >= limit {
+            break;
+        }
+        current = if node != root && keeps_layout(node) {
+            arena.next_node_after_layout_subtree_in_pre_order(root, node)
+        } else {
+            arena.next_node_in_layout_subtree_in_pre_order(root, node)
+        };
+    }
+    counted
 }
 
 pub(super) fn boxes_in_subtree_up_to(arena: &LayoutNodeArena, root: Node, limit: usize) -> usize {

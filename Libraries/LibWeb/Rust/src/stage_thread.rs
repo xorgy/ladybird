@@ -20,6 +20,7 @@
 //! threads that run.
 
 use crate::render_state::TaskBoundary;
+use ak::long_wait::{LongWait, Site};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::marker::PhantomData;
@@ -54,6 +55,69 @@ pub(crate) mod tsan {
 pub(crate) mod tsan {
     pub(crate) fn release(_: &std::sync::atomic::AtomicBool) {}
     pub(crate) fn acquire(_: &std::sync::atomic::AtomicBool) {}
+}
+
+/// A job that takes as long as a wait which is reported (`ak::long_wait`), told with the CPU time that it took. Whoever
+/// waits for it only knows that it does, and not whether this thread computes, or waits itself.
+struct LongJobs {
+    /// When the CPU time was read last, and what it was.
+    read: (Instant, Duration),
+    /// How long all jobs took, and how much that is at the next line about it.
+    total: Duration,
+    next_total: Duration,
+}
+
+impl LongJobs {
+    /// How old the CPU time may be that a job begins with.
+    const READ_INTERVAL: Duration = Duration::from_millis(250);
+
+    fn new() -> Self {
+        Self {
+            read: (Instant::now(), ak::long_wait::cpu_time_of_this_thread()),
+            total: Duration::ZERO,
+            next_total: Duration::from_millis(500),
+        }
+    }
+
+    fn run(&mut self, job: impl FnOnce()) {
+        let began = Instant::now();
+        if began.duration_since(self.read.0) > Self::READ_INTERVAL {
+            self.read = (began, ak::long_wait::cpu_time_of_this_thread());
+        }
+        job();
+        let took = began.elapsed();
+        self.total += took;
+        if took >= ak::long_wait::REPORT_DELAY {
+            let (read_at, cpu_time) = self.read;
+            self.read = (Instant::now(), ak::long_wait::cpu_time_of_this_thread());
+            self.report(format_args!(
+                "JOB MS={} CPU_MS={} OF_MS={}",
+                took.as_millis(),
+                self.read.1.saturating_sub(cpu_time).as_millis(),
+                self.read.0.duration_since(read_at).as_millis(),
+            ));
+        }
+        if self.total >= self.next_total {
+            self.next_total = self.total * 2;
+            self.report(format_args!(
+                "TOTAL MS={} CPU_MS={}",
+                self.total.as_millis(),
+                ak::long_wait::cpu_time_of_this_thread().as_millis(),
+            ));
+        }
+    }
+
+    fn report(&self, what: std::fmt::Arguments<'_>) {
+        // NB: The times of the workers are what they took since they started.
+        let line = format!(
+            "LBSTAGE {what} PID={} THREAD={} STYLE_THREADS={} WORKERS_CPU_MS={}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("-"),
+            crate::style_layout_pool::threads_of_process_for_report(),
+            crate::style_layout_pool::cpu_times_of_process_workers(),
+        );
+        ak::format::write_debug_line(format_args!("{line}"));
+    }
 }
 
 /// A thread that runs the jobs other threads hand it, one at a time: each while the thread that handed it waits, or
@@ -145,6 +209,7 @@ impl StageThread {
             .stack_size(STAGE_THREAD_STACK_SIZE)
             .spawn(move || {
                 run_thread_setup();
+                let mut long_jobs = LongJobs::new();
                 let mut release_memory_at = None;
                 loop {
                     let last = loop {
@@ -177,7 +242,7 @@ impl StageThread {
                         // it runs, as the thread that handed it may leave the frame it is in once it is done.
                         unsafe {
                             next = job.as_ref().next.get();
-                            (job.as_ref().run)(job, shared);
+                            long_jobs.run(|| (job.as_ref().run)(job, shared));
                         }
                     }
                     release_memory_at = Some(Instant::now() + IDLE_MEMORY_RELEASE_DELAY);
@@ -921,11 +986,14 @@ impl<R: Flown> Riding<R> {
 /// before it wakes the calling thread, and knows to wake it before the calling thread first asks `ready`, so the wake
 /// is never lost: a thread woken before it sleeps does not sleep.
 fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    static SITE: Site = Site::new("stage-thread");
+    let mut long_wait = LongWait::new(&SITE);
     loop {
         if let Some(value) = ready() {
             return value;
         }
-        std::thread::park();
+        // NB: A thread whose wake was lost would never go on, so it looks again after a while, and says so.
+        long_wait.park(String::new);
     }
 }
 
@@ -961,6 +1029,23 @@ mod tests {
 
     impl Flown for usize {
         type JoinRight = ();
+    }
+
+    // NB: Without the wakeup of the report, this never ends.
+    #[test]
+    fn a_thread_whose_wake_is_lost_goes_on() {
+        let done = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                done.store(true, Ordering::Release);
+            })
+        };
+        let began = Instant::now();
+        wait_for(|| done.load(Ordering::Acquire).then_some(()));
+        assert!(began.elapsed() < 5 * ak::long_wait::REPORT_DELAY);
+        setter.join().unwrap();
     }
 
     #[test]

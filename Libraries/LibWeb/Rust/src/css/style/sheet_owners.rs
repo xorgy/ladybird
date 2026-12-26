@@ -201,8 +201,8 @@ impl NativeStyleSheet {
         Some(sheet)
     }
 
-    /// Whether the sheet imports, or is imported by, another.
-    pub(super) fn is_in_import_graph(&self) -> bool {
+    /// Whether the sheet holds an import rule.
+    pub(super) fn holds_import_rule(&self) -> bool {
         // NB: Imports come before every rule but the layer statements among them.
         let mut has_import = false;
         let _ = self.rules().visit_rules(&mut |rule| match rule.rule_type() {
@@ -213,7 +213,12 @@ impl NativeStyleSheet {
             NativeRuleType::LayerStatement => ControlFlow::Continue(()),
             _ => ControlFlow::Break(()),
         });
-        has_import || self.parent().is_some()
+        has_import
+    }
+
+    /// Whether the sheet imports, or is imported by, another.
+    pub(super) fn is_in_import_graph(&self) -> bool {
+        self.holds_import_rule() || self.parent().is_some()
     }
 
     pub(super) fn has_document_owner(&self) -> bool {

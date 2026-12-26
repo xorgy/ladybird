@@ -61,7 +61,7 @@ const CALLING_THREAD_QUEUE_SIZE: usize = 32;
 
 /// How many elements a pass finds to style before the pool's threads join in. A pass styling fewer
 /// runs on the calling thread alone: starting the pool's threads costs more than they would save.
-const PARALLEL_PASS_SIZE: usize = 64;
+pub(super) const PARALLEL_PASS_SIZE: usize = 64;
 
 /// The computed initial values every element's style starts from.
 pub(in crate::css::style) struct InitialStyle {
@@ -2994,29 +2994,56 @@ unsafe impl Send for Scratch<'_> {}
 #[derive(Default)]
 struct FirstComputation {
     hash: std::sync::OnceLock<u64>,
-    finished: std::sync::OnceLock<()>,
+    finished: std::sync::atomic::AtomicBool,
+    /// How many threads wait for the computation, so that finishing one that none waits for wakes none.
+    waiting: std::sync::atomic::AtomicU32,
+    sleeping: std::sync::Mutex<()>,
+    woken: std::sync::Condvar,
 }
 
 struct Computing<'a>(&'a FirstComputation);
 
 impl Drop for Computing<'_> {
     fn drop(&mut self) {
-        let _ = self.0.finished.set(());
+        self.0.finish();
     }
 }
 
 impl FirstComputation {
     fn start(&self, hash: u64, waited: &mut bool) -> Option<Computing<'_>> {
-        if self.finished.get().is_none() {
+        if !self.finished.load(std::sync::atomic::Ordering::Acquire) {
             if self.hash.set(hash).is_ok() {
                 return Some(Computing(self));
             }
             if self.hash.get() == Some(&hash) {
-                self.finished.wait();
+                self.wait_until_finished();
                 *waited = true;
             }
         }
         None
+    }
+
+    fn finish(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // NB: Sequentially consistent, as in wait_until_finished(), so that this sees the waiting thread or that thread
+        //     sees the computation finished. It holds the lock from then until it sleeps, so the wake reaches it.
+        self.finished.store(true, SeqCst);
+        if self.waiting.load(SeqCst) != 0 {
+            drop(self.sleeping.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            self.woken.notify_all();
+        }
+    }
+
+    fn wait_until_finished(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        static SITE: ak::long_wait::Site = ak::long_wait::Site::new("style-first-computation");
+        let mut long_wait = ak::long_wait::LongWait::new(&SITE);
+        let mut sleeping = self.sleeping.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.waiting.fetch_add(1, SeqCst);
+        while !self.finished.load(SeqCst) {
+            sleeping = long_wait.wait(&self.woken, sleeping, |()| String::new());
+        }
+        self.waiting.fetch_sub(1, SeqCst);
     }
 }
 
@@ -3072,6 +3099,15 @@ pub(super) struct Queued {
     reasons: Option<super::records::MatchList>,
 }
 
+/// How many elements a pass has at least for the pool's threads to join in: `otherwise` where any pass may wake them.
+fn elements_worth_helpers(otherwise: usize) -> usize {
+    if crate::style_layout_pool::helpers_are_paid() {
+        crate::style_layout_pool::ELEMENTS_WORTH_HELPERS
+    } else {
+        otherwise
+    }
+}
+
 /// Hands the elements of `given` and their descendants to other tasks, a work unit each.
 fn hand_off<'scope, 'a: 'scope>(
     scope: &rayon::ScopeFifo<'scope>,
@@ -3110,6 +3146,8 @@ fn style_trees<'scope, 'a: 'scope>(
                 .as_ref()
         });
         let mut remaining_at_current_depth = discovered.len();
+        let worth_helpers = elements_worth_helpers(0);
+        let mut styled = 0;
         while let Some(Queued {
             node,
             hint: inherited,
@@ -3314,7 +3352,8 @@ fn style_trees<'scope, 'a: 'scope>(
                 let kept = remaining_at_current_depth.max(local_queue_size);
                 hand_off(scope, context, scratches, discovered.split_off(kept));
             }
-            if scope.is_none() && discovered.len() >= hand_off_size {
+            styled += 1;
+            if scope.is_none() && discovered.len() >= hand_off_size && styled + discovered.len() >= worth_helpers {
                 break;
             }
             if remaining_at_current_depth == 0 {
@@ -3432,7 +3471,7 @@ fn style_queued<T: Sync>(
     match pool {
         // A pass with few roots runs on the calling thread until it finds enough to style for the
         // pool's threads to join in.
-        Some(pool) if elements.len() < PARALLEL_PASS_SIZE => {
+        Some(pool) if elements.len() < elements_worth_helpers(PARALLEL_PASS_SIZE) => {
             let roots = elements.iter().map(queued).collect();
             let mut left = style_trees(
                 None,
@@ -3717,6 +3756,37 @@ impl Statistics {
         self.add_round(std::mem::take(&mut scratch.statistics));
         if let Some(audit) = scratch.cache_audit.take() {
             self.cache_audit.add(*audit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_computation_tests {
+    use super::FirstComputation;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn every_thread_that_waits_for_a_first_computation_goes_on() {
+        const WAITERS: usize = 4;
+        for _ in 0..200 {
+            let computation = FirstComputation::default();
+            let went_on = AtomicUsize::new(0);
+            let computing = computation.start(7, &mut false).expect("the first one computes");
+            assert!(
+                computation.start(8, &mut false).is_none(),
+                "another hash waits for nothing"
+            );
+            std::thread::scope(|scope| {
+                for _ in 0..WAITERS {
+                    scope.spawn(|| {
+                        assert!(computation.start(7, &mut false).is_none());
+                        went_on.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+                drop(computing);
+            });
+            assert_eq!(went_on.into_inner(), WAITERS);
+            assert_eq!(computation.waiting.into_inner(), 0);
         }
     }
 }

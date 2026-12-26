@@ -300,7 +300,12 @@ impl RetainedState {
                     .or_insert_with(|| self.element_record_damage_to(facts, entry.old, entry.new));
             }
         };
-        if moving.len() > ELEMENTS_PER_TASK
+        let fewest = if crate::style_layout_pool::helpers_are_paid() {
+            crate::style_layout_pool::ELEMENTS_WORTH_HELPERS
+        } else {
+            ELEMENTS_PER_TASK
+        };
+        if moving.len() > fewest
             && let Some(pool) = self.style_layout_pool.as_ref().and_then(|pool| pool.started())
         {
             use rayon::prelude::*;

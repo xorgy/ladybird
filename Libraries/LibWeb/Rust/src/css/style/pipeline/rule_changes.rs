@@ -441,8 +441,13 @@ impl RuleIndexChanges {
             .flat_map(|&root| state.projection.style_preorder(root))
             .collect();
         let walk = || RestyleWalk::new(self, state, index, records);
+        let fewest = if crate::style_layout_pool::helpers_are_paid() {
+            crate::style_layout_pool::ELEMENTS_WORTH_HELPERS
+        } else {
+            ELEMENTS_PER_TASK
+        };
         let found: Vec<Vec<(StyleNodeID, Restyled)>> = match pool {
-            Some(pool) if elements.len() > ELEMENTS_PER_TASK => {
+            Some(pool) if elements.len() > fewest => {
                 use rayon::prelude::*;
                 pool.install(|| {
                     elements

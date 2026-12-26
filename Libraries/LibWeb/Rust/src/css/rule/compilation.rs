@@ -289,6 +289,35 @@ pub(crate) unsafe fn style_sheet_compile(
     publisher.finish();
 }
 
+/// As [`style_sheet_compile`] for `rule`, a style rule of the sheet's own list that holds no rule: nothing around it says
+/// anything of it, so its place in the list is all that is looked for.
+///
+/// # Safety
+/// As for [`style_sheet_compile`].
+pub(crate) unsafe fn style_sheet_compile_top_level_style_rule(
+    sheet: &NativeStyleSheet,
+    rule: &NativeRule,
+    environment: FfiMediaEnvironment<'_>,
+    host: CompilationHost<'_>,
+    publication: &NativeStylePublication,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let publisher = unsafe { Publisher::new(publication) };
+    let successor = super::mutation::successor_of_top_level_rule(sheet, rule, |identity| {
+        publisher.host().published_rules().contains(publisher.sheet(), identity)
+    });
+    let publisher = publisher.before(successor);
+    visit_rule(
+        RuleRef::Materialized(rule),
+        sheet,
+        &CompilationContext::default(),
+        environment.borrow(),
+        host,
+        Some(&publisher),
+    );
+    publisher.finish();
+}
+
 /// Compiles `sheet`, contents that a document's sheets share, which import nothing, into the sheet `sheet_id` of the document of `host`, and answers whether a rule declares transitions.
 pub(crate) fn compile_shared_contents(
     sheet: &NativeStyleSheet,

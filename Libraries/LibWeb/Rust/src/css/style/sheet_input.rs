@@ -19,7 +19,7 @@ use crate::css::media_list::MediaQueries;
 use crate::css::parser::query_parser::FfiMediaEnvironment;
 use crate::css::rule::compilation::{
     CompilationHost, NativeCompilationPurpose, NativeStylePublication, style_sheet_compile,
-    user_agent_style_sheet_publish,
+    style_sheet_compile_top_level_style_rule, user_agent_style_sheet_publish,
 };
 use crate::css::rule::read::RuleRef;
 use crate::css::rule::{NativeRule, NativeRuleType};
@@ -355,8 +355,37 @@ fn compile_rules_into(
     purpose: NativeCompilationPurpose,
     may_name_layers: MayNameLayers,
 ) {
+    compile_into(
+        host,
+        document,
+        sheet_id,
+        sheet,
+        RulesToCompile::Of(rule_identity),
+        purpose,
+        may_name_layers,
+    );
+}
+
+/// Which rules of a sheet are compiled.
+#[derive(Clone, Copy)]
+enum RulesToCompile<'a> {
+    /// The rule of the identity and what it holds, or every rule for 0.
+    Of(u64),
+    /// This rule, of the sheet's own list, which is a style rule that holds no rule.
+    TopLevelStyleRule(&'a NativeRule),
+}
+
+fn compile_into(
+    host: &DocumentHost,
+    document: NodeRef,
+    sheet_id: u32,
+    sheet: &NativeStyleSheet,
+    rules: RulesToCompile<'_>,
+    purpose: NativeCompilationPurpose,
+    may_name_layers: MayNameLayers,
+) {
     // An implicit scope is named by its root's identity, which a root still waiting to arrive takes first.
-    if crate::css::rule::read::rule_list_has_implicit_scope(sheet.rules()) {
+    if matches!(rules, RulesToCompile::Of(_)) && crate::css::rule::read::rule_list_has_implicit_scope(sheet.rules()) {
         take_in_pending_style_arrivals(document);
     }
     let compilation = CompilationHost {
@@ -379,7 +408,16 @@ fn compile_rules_into(
     let publication = NativeStylePublication { host, sheet: sheet_id };
     with_media_environment(document, MediaEnvironmentReaders::MediaRules, &mut |environment| {
         // SAFETY: The publication names the live host of the document and a sheet of its engine.
-        unsafe { style_sheet_compile(sheet, rule_identity, purpose, environment, compilation, &publication) };
+        unsafe {
+            match rules {
+                RulesToCompile::Of(identity) => {
+                    style_sheet_compile(sheet, identity, purpose, environment, compilation, &publication);
+                }
+                RulesToCompile::TopLevelStyleRule(rule) => {
+                    style_sheet_compile_top_level_style_rule(sheet, rule, environment, compilation, &publication);
+                }
+            }
+        };
     });
     // OPTIMIZATION: The layer order is made from every rule of every sheet of the scope. Rules that name no layer leave
     //               it as it is.
@@ -1025,10 +1063,15 @@ pub unsafe extern "C" fn rust_sheet_record_rule_conditions(sheet: &NativeStyleSh
 // A rule arrived in `sheet`: `rule`, or the rules of the sheet the import rule `identity` names loaded. Compile it, and
 // everything it brings with it, into the position it holds.
 fn record_rule_inserted(sheet: &NativeStyleSheet, rule: Option<&NativeRule>, identity: u64) {
-    let Some(sheet) = sheet.compiled_sheet() else {
+    let Some(compiled_sheet) = sheet.compiled_sheet() else {
         return;
     };
-    let sheet = &*sheet;
+    // OPTIMIZATION: A style rule of the sheet itself that holds no rule is compiled on its own, by its place. Finding it
+    //               and what is around it walks the sheet, and a page that makes its style rules as it runs has thousands.
+    let alone = rule
+        .filter(|rule| crate::css::rule::is_style_rule_without_child_rules(rule) && rule.parent().is_none())
+        .filter(|_| std::ptr::eq(&raw const *compiled_sheet, sheet));
+    let sheet = &*compiled_sheet;
     let (identity, changes_environment, may_name_layers) = match rule {
         Some(rule) => (
             RuleRef::Materialized(rule).identity(),
@@ -1045,12 +1088,12 @@ fn record_rule_inserted(sheet: &NativeStyleSheet, rule: Option<&NativeRule>, ide
         if changes_environment {
             document.document_core().bump_style_environment_version();
         }
-        compile_rules_into(
+        compile_into(
             host,
             document,
             sheet_id,
             sheet,
-            identity,
+            alone.map_or(RulesToCompile::Of(identity), RulesToCompile::TopLevelStyleRule),
             NativeCompilationPurpose::Rules,
             may_name_layers,
         );
@@ -1175,8 +1218,24 @@ pub fn rule_removed(
 ) {
     let sheet = &*sheet.retained();
     record_rule_removed(sheet, rule, detached_import);
-    invalidate_owners(sheet);
-    sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
+    let is_style_rule_alone = crate::css::rule::is_style_rule_without_child_rules(rule);
+    // OPTIMIZATION: As where such a rule arrives (`rule_inserted`).
+    if is_style_rule_alone && is_sheet_of_style_element(sheet) {
+        sheet.engine.drop_rule_cache();
+    } else {
+        invalidate_owners(sheet);
+    }
+    if !is_style_rule_alone {
+        sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
+    }
+}
+
+fn is_sheet_of_style_element(sheet: &NativeStyleSheet) -> bool {
+    !sheet.constructed()
+        && sheet.engine.owner_node().is_some_and(|node| {
+            node.class_id()
+                .is_a(crate::dom::node_class::NodeClassId::HTMLStyleElement)
+        })
 }
 
 /// What `rule`, a rule of `sheet`, declares changed.
@@ -1250,19 +1309,9 @@ pub unsafe extern "C" fn rust_sheet_media_changed(sheet: &NativeStyleSheet) {
 /// or the rules of the sheet, or `inserted`, hold an import rule.
 fn recalculate_rule_caches(sheet: &NativeStyleSheet, inserted: Option<&NativeRule>) {
     sheet.engine.drop_rule_cache();
-    let is_import = |rule_type| rule_type == NativeRuleType::Import;
     if sheet.engine.flag(super::sheet_owners::SHEET_ENGINE_HAS_IMPORTS)
-        || inserted.is_some_and(|rule| is_import(RuleRef::Materialized(rule).rule_type()))
-        || sheet
-            .rules()
-            .visit_rules(&mut |rule| {
-                if is_import(rule.rule_type()) {
-                    std::ops::ControlFlow::Break(())
-                } else {
-                    std::ops::ControlFlow::Continue(())
-                }
-            })
-            .is_break()
+        || inserted.is_some_and(|rule| RuleRef::Materialized(rule).rule_type() == NativeRuleType::Import)
+        || sheet.holds_import_rule()
     {
         // SAFETY: The state of a sheet that changes is live.
         unsafe { web_css_sheet_recalculate_rule_caches(sheet.companion()) };
@@ -1300,12 +1349,8 @@ pub fn rule_inserted(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &Nati
     //     evaluation tells what changed by what they evaluated to before it.
     // OPTIMIZATION: A style rule that holds no rule defines nothing the rule cache of a scope collects, so the cache
     //               stands. A page that makes its style rules as it runs inserts one such rule after another.
-    let style_element_sheet = !sheet.constructed()
-        && sheet.engine.owner_node().is_some_and(|node| {
-            node.class_id()
-                .is_a(crate::dom::node_class::NodeClassId::HTMLStyleElement)
-        });
-    if !style_element_sheet
+    let is_style_rule_alone = crate::css::rule::is_style_rule_without_child_rules(rule);
+    if !is_sheet_of_style_element(sheet)
         || !matches!(
             RuleRef::Materialized(rule).rule_type(),
             NativeRuleType::Keyframes | NativeRuleType::Style
@@ -1313,10 +1358,13 @@ pub fn rule_inserted(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &Nati
         || holds_media_rule(RuleRef::Materialized(rule))
     {
         invalidate_owners(sheet);
-    } else if !crate::css::rule::is_style_rule_without_child_rules(rule) {
+    } else if !is_style_rule_alone {
         super::scope_sheets::invalidate_rule_caches_of_owners(sheet);
     }
-    sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
+    // OPTIMIZATION: Such a rule is no font rule and holds none, which every rule of the sheet would be asked for.
+    if !is_style_rule_alone {
+        sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
+    }
 }
 
 /// # Safety

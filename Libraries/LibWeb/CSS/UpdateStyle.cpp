@@ -9,6 +9,7 @@
 #include <AK/Format.h>
 #include <AK/HashTable.h>
 #include <AK/ScopeGuard.h>
+#include <LibCore/LoopStep.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -440,6 +441,7 @@ static void update_style(Layout::BegunRead const& read, DOM::Document& document,
         document.update_highlight_style_observability();
     }
     StyleUpdateScope style_update_scope { document.style_computer() };
+    Core::LoopSite site { "style"sv };
 
     document.begin_style_stabilization_epoch();
     ScopeGuard end_stabilization_epoch = [&] {

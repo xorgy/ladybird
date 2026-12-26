@@ -610,7 +610,18 @@ impl NativeRuleList {
                 return RuleInsertionResult::IndexSizeError;
             }
             let before = &rules[..index];
-            let after = &rules[index..];
+            // OPTIMIZATION: Imports and namespaces come before every rule but the layer statements among them, so what
+            //               follows those is not looked at for each rule a page inserts after thousands of others.
+            let first_other = rules
+                .iter()
+                .position(|rule| {
+                    !matches!(
+                        rule.rule_type,
+                        NativeRuleType::Import | NativeRuleType::Namespace | NativeRuleType::LayerStatement
+                    )
+                })
+                .unwrap_or(rules.len());
+            let after = &rules[index.min(first_other)..first_other];
             let import_after = after.iter().any(|rule| rule.rule_type == NativeRuleType::Import);
             let disallowed = match rule_type {
                 NativeRuleType::LayerStatement => false,

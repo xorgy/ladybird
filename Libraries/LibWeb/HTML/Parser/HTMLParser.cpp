@@ -13,6 +13,7 @@
 #include <AK/FFIHelpers.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/UnicodeUtils.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/StatsLog.h>
 #include <LibGC/Heap.h>
 #include <LibTextCodec/Decoder.h>
@@ -120,11 +121,13 @@ static GC::Ref<HTMLParser> create_parser(DOM::Document& document, ParserScriptin
 
 void HTMLParser::run()
 {
+    Core::LoopSite site { "html-parser"sv };
     Parser::rust_html_parser_run(this);
 }
 
 void HTMLParser::run_and_record_source()
 {
+    Core::LoopSite site { "html-parser"sv };
     Parser::rust_html_parser_run_and_record_source(this);
 }
 

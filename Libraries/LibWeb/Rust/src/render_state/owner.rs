@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
+use ak::long_wait::{LongWait, Site};
+
 /// The host's name for its document's render state, which it mints without asking the owner.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct DocumentId(u64);
@@ -91,8 +93,12 @@ impl Turns {
             return;
         }
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        static SITE: Site = Site::new("render-state-turn");
+        let mut long_wait = LongWait::new(&SITE);
         while self.serving.load(Ordering::SeqCst) != ticket {
-            waiting = self.turn_ended.wait(waiting).unwrap_or_else(PoisonError::into_inner);
+            waiting = long_wait.wait(&self.turn_ended, waiting, |()| {
+                format!("TURN={ticket} SERVING={}", self.serving.load(Ordering::SeqCst))
+            });
         }
     }
 

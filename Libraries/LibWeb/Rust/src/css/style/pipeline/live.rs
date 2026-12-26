@@ -1970,13 +1970,39 @@ impl Live {
         };
 
         let pool = pool.as_deref();
-        for (followed_visits, followed_tests) in [
-            follow_in_tasks(pool, moves, MOVES_PER_TASK, follow_moves),
-            follow_in_tasks(pool, new_previous_siblings, MOVES_PER_TASK, follow_new_previous),
-            follow_in_tasks(pool, changes, CHANGES_PER_TASK, follow_all),
-        ] {
+        if crate::style_layout_pool::helpers_are_paid() {
+            let tasks_of = |changes: usize, per_task: usize| changes.div_ceil(per_task);
+            let (moved, preceded) = (
+                tasks_of(moves.len(), MOVES_PER_TASK),
+                tasks_of(new_previous_siblings.len(), MOVES_PER_TASK),
+            );
+            let count = moved + preceded + tasks_of(changes.len(), CHANGES_PER_TASK);
+            fn task<T>(items: &[T], per_task: usize, index: usize) -> &[T] {
+                &items[index * per_task..items.len().min((index + 1) * per_task)]
+            }
+            let (followed_visits, followed_tests) =
+                crate::style_layout_pool::run_tasks_until_helpers_pay(pool, count, |index| {
+                    if index < moved {
+                        follow_moves(task(moves, MOVES_PER_TASK, index))
+                    } else if index < moved + preceded {
+                        follow_new_previous(task(new_previous_siblings, MOVES_PER_TASK, index - moved))
+                    } else {
+                        follow_all(task(changes, CHANGES_PER_TASK, index - moved - preceded))
+                    }
+                })
+                .into_iter()
+                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             visits += followed_visits;
             tests += followed_tests;
+        } else {
+            for (followed_visits, followed_tests) in [
+                follow_in_tasks(pool, moves, MOVES_PER_TASK, follow_moves),
+                follow_in_tasks(pool, new_previous_siblings, MOVES_PER_TASK, follow_new_previous),
+                follow_in_tasks(pool, changes, CHANGES_PER_TASK, follow_all),
+            ] {
+                visits += followed_visits;
+                tests += followed_tests;
+            }
         }
         // NB: Each thread's followers add to the memo of the thread.
         for memo in self.scratch.memos.made() {
@@ -4897,7 +4923,17 @@ impl StyleEngine {
 
     fn live_pass_rounds(&mut self, root: StyleNodeID, everything: bool) {
         let threads = self.retained.live_style.as_ref().map_or(0, |live| live.threads);
-        let pool = self.style_layout_pool(threads);
+        // Small documents cannot fill even the first parallel queue. Avoid starting
+        // a process-wide pool for them. Recheck on each pass as parsing progresses.
+        let pool = if (self.retained.tree.connected_element_count() as usize) < traversal::PARALLEL_PASS_SIZE
+            && matches!(
+                self.retained.style_layout_pool.as_deref(),
+                Some(crate::style_layout_pool::StyleLayoutPool::OfProcess(_))
+            ) {
+            None
+        } else {
+            self.style_layout_pool(threads)
+        };
         // NB: A thread that first asks for a font resolves it there and then, under a lock, rather than leave it for a
         //     round between all the threads of the pass, each a barrier.
         self.retained.pass_fonts = self

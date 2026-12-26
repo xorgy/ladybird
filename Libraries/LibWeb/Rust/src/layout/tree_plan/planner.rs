@@ -749,12 +749,12 @@ impl JobProgress {
     }
 
     fn wait_past(&self, seen: u64) {
-        let count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        drop(
-            self.changed
-                .wait_while(count, |count| *count == seen)
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        static SITE: ak::long_wait::Site = ak::long_wait::Site::new("tree-build-job");
+        let mut long_wait = ak::long_wait::LongWait::new(&SITE);
+        let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count == seen {
+            count = long_wait.wait(&self.changed, count, |count| format!("PROGRESS={count}"));
+        }
     }
 }
 

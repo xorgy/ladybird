@@ -45,40 +45,68 @@ fn visit_list(
     ControlFlow::Continue(())
 }
 
+/// The first rule of `rule` and what it holds that is `published`, once the rule `identity` was `found`.
+fn walk_to_successor(
+    rule: RuleRef<'_>,
+    sheet: &NativeStyleSheet,
+    identity: u64,
+    found: &mut bool,
+    published: &mut impl FnMut(u64) -> bool,
+) -> ControlFlow<u64> {
+    if rule.identity() == identity {
+        *found = true;
+        return ControlFlow::Continue(());
+    }
+    if *found && published(rule.identity()) {
+        return ControlFlow::Break(rule.identity());
+    }
+    let mut successor = ControlFlow::Continue(());
+    let mut visit = |child: RuleRef<'_>, sheet: &NativeStyleSheet| {
+        successor = walk_to_successor(child, sheet, identity, found, published);
+        successor.map_break(|_| ())
+    };
+    if rule.rule_type() == NativeRuleType::Import {
+        if let Some(imported) = sheet.imported_sheet(rule.identity()) {
+            let _ = imported.rules().visit_rules(&mut |child| visit(child, &imported));
+        }
+    } else if rule.rule_type() != NativeRuleType::Keyframes {
+        let _ = rule.visit_children(&mut |child| visit(child, sheet));
+    }
+    successor
+}
+
+/// As [`successor`] for `rule`, which is in the sheet's own list and holds no rule: only the rules after it are read.
+pub(crate) fn successor_of_top_level_rule(
+    sheet: &NativeStyleSheet,
+    rule: &NativeRule,
+    mut published: impl FnMut(u64) -> bool,
+) -> u64 {
+    let rules = sheet.rules().materialized_rules();
+    let Some(index) = rules.iter().rposition(|held| std::ptr::eq(&raw const **held, rule)) else {
+        return 0;
+    };
+    let mut found = true;
+    rules[index + 1..]
+        .iter()
+        .find_map(|next| {
+            walk_to_successor(
+                RuleRef::Materialized(next),
+                sheet,
+                rule.identity,
+                &mut found,
+                &mut published,
+            )
+            .break_value()
+        })
+        .unwrap_or(0)
+}
+
 /// The identity of the first rule after the subtree of the rule `identity` that is `published`, or 0 for none.
 pub(crate) fn successor(sheet: &NativeStyleSheet, identity: u64, mut published: impl FnMut(u64) -> bool) -> u64 {
-    fn walk(
-        rule: RuleRef<'_>,
-        sheet: &NativeStyleSheet,
-        identity: u64,
-        found: &mut bool,
-        published: &mut impl FnMut(u64) -> bool,
-    ) -> ControlFlow<u64> {
-        if rule.identity() == identity {
-            *found = true;
-            return ControlFlow::Continue(());
-        }
-        if *found && published(rule.identity()) {
-            return ControlFlow::Break(rule.identity());
-        }
-        let mut successor = ControlFlow::Continue(());
-        let mut visit = |child: RuleRef<'_>, sheet: &NativeStyleSheet| {
-            successor = walk(child, sheet, identity, found, published);
-            successor.map_break(|_| ())
-        };
-        if rule.rule_type() == NativeRuleType::Import {
-            if let Some(imported) = sheet.imported_sheet(rule.identity()) {
-                let _ = imported.rules().visit_rules(&mut |child| visit(child, &imported));
-            }
-        } else if rule.rule_type() != NativeRuleType::Keyframes {
-            let _ = rule.visit_children(&mut |child| visit(child, sheet));
-        }
-        successor
-    }
     let mut found = false;
     let mut successor = 0;
     let _ = sheet.rules().visit_rules(&mut |rule| {
-        walk(rule, sheet, identity, &mut found, &mut published).map_break(|identity| successor = identity)
+        walk_to_successor(rule, sheet, identity, &mut found, &mut published).map_break(|identity| successor = identity)
     });
     successor
 }
@@ -140,6 +168,44 @@ mod tests {
         assert_eq!(successor(&sheet, rules[2].identity, published), last);
         assert_eq!(successor(&sheet, last, published), 0);
         assert_eq!(successor(&sheet, 0, published), 0);
+    }
+
+    // A style rule a page inserts is compiled by its place in the sheet's own list, which names the same rule after it as
+    // the walk of the sheet does, whatever is around it and published.
+    #[test]
+    fn the_place_of_a_top_level_rule_names_the_rule_the_walk_names() {
+        let sheet = sheet(
+            "@layer a; .一 {} @media all { .二 {} .三 {} } .四 {} @keyframes k { from { opacity: 0 } } @layer 空; .五 {} \
+             @supports (display: grid) { @media all { .六 {} } } .七 {} .八 {}",
+        );
+        let rules = sheet.rules().materialized_rules();
+        let mut identities = Vec::new();
+        for rule in rules.iter() {
+            let _ = visit_rule(rule, &sheet, None, &mut |rule| {
+                identities.push(rule.identity);
+                ControlFlow::Continue(true)
+            });
+        }
+        let mut checked = 0;
+        for rule in rules
+            .iter()
+            .filter(|rule| crate::css::rule::is_style_rule_without_child_rules(rule))
+        {
+            for pattern in 0..1_u32 << identities.len().min(14) {
+                let published = |identity| {
+                    identities
+                        .iter()
+                        .position(|held| *held == identity)
+                        .is_some_and(|index| pattern >> (index % 14) & 1 == 1)
+                };
+                assert_eq!(
+                    successor_of_top_level_rule(&sheet, rule, published),
+                    successor(&sheet, rule.identity, published)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 5000, "{checked}");
     }
 
     #[test]
