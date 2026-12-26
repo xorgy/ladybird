@@ -12,11 +12,10 @@ use libjs_parser::columns::FunctionIndexView;
 use libjs_parser::intern::Interner;
 use libjs_parser::intern::LongRow;
 use libjs_parser::intern::NameTables;
-use libjs_parser::intern::NameTablesMut;
 use libjs_parser::intern::Row;
 use std::sync::OnceLock;
 
-/// The tables of an interner on the heap, at the size they have, which the reparse context of a source keeps.
+/// The tables of an interner on the heap, at the size they have.
 pub(crate) struct KeptNames {
     rows: Box<[Row]>,
     shift: u32,
@@ -47,10 +46,6 @@ impl KeptNames {
         INITIAL.get_or_init(|| Self::of(&Interner::initial(zone).tables()))
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.spans.len()
-    }
-
     pub(crate) fn tables(&self) -> NameTables<'_> {
         NameTables {
             rows: &self.rows,
@@ -60,18 +55,6 @@ impl KeptNames {
             long_count: self.long_count,
             text: &self.text,
             spans: &self.spans,
-        }
-    }
-
-    pub(crate) fn tables_mut(&mut self) -> NameTablesMut<'_> {
-        NameTablesMut {
-            rows: &mut self.rows,
-            shift: self.shift,
-            count: self.count,
-            long_rows: &mut self.long_rows,
-            long_count: self.long_count,
-            text: &mut self.text,
-            spans: &mut self.spans,
         }
     }
 }

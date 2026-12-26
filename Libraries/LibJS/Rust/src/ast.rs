@@ -12,6 +12,7 @@
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use ak::Utf16String;
 
@@ -26,7 +27,10 @@ use crate::utf16::Utf16View;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
 use libjs_parser::columns::tag;
+use libjs_parser::intern::KnownNames;
 use libjs_parser::intern::NameTables;
+use libjs_parser::intern::index_names;
+use libjs_parser::intern::rows_of_index;
 use libjs_parser::token::N_PROTO;
 use libjs_parser::token::T;
 pub(crate) use libjs_parser::tree::CapturedName;
@@ -267,127 +271,92 @@ pub enum ForInOfKind {
 // Names
 // =============================================================================
 
+/// The code units of a name that is not ASCII.
 #[derive(Clone, Copy)]
-struct NameSpan {
+struct Utf16NameSpan {
+    name: u32,
     start: u32,
-    length: u32,
-    is_ascii: bool,
+    end: u32,
 }
 
-/// The text of every name of a source: one byte per code unit for ASCII names, which is nearly all of them, and UTF-16
-/// for the others, along with the UTF-8 that a parser knows them by.
+/// The text of every name of a source, in the UTF-8 that a parser knows them by, which is one byte per code unit for ASCII
+/// names, and that is nearly all of them. The others are here as UTF-16 as well.
 #[derive(Default)]
 pub(crate) struct NameTable {
-    spans: Box<[NameSpan]>,
-    ascii_text: Box<[u8]>,
+    text: Box<[u8]>,
+    /// The start and the length of the text of each name.
+    spans: Box<[(u32, u32)]>,
     utf16_text: Box<[u16]>,
-    utf8_text: Box<[u8]>,
-    /// Where the UTF-8 of each non-ASCII name starts and ends, in the order of the names.
-    utf8_spans: Box<[(u32, u32)]>,
+    /// The names that are not ASCII, in the order of the names.
+    utf16_spans: Box<[Utf16NameSpan]>,
+    /// The index for `known_names()`, worked out when the first function gets parsed again.
+    index: OnceLock<Box<[u32]>>,
 }
 
 impl NameTable {
     /// The table of the names of a parse, whose interner has these `tables`.
     pub(crate) fn from_interner_tables(tables: &NameTables<'_>) -> Self {
-        // OPTIMIZATION: Text that is all ASCII is the same here as in the interner.
-        if tables.text.is_ascii() {
-            let spans = tables.spans.iter().map(|&(start, length)| NameSpan {
-                start,
-                length,
-                is_ascii: true,
-            });
-            return Self {
-                spans: spans.collect(),
-                ascii_text: tables.text.into(),
-                ..Self::default()
-            };
-        }
-        Self::from_parser_names(
-            tables
-                .spans
-                .iter()
-                .map(|&(start, length)| &tables.text[start as usize..(start + length) as usize]),
-        )
-    }
-
-    /// The table of `names`, in the order of their ids, which works out the size of each list first.
-    fn from_parser_names<'a>(names: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> Self {
-        let (mut ascii_bytes, mut utf16_units, mut utf8_bytes, mut utf8_names) = (0, 0, 0, 0);
-        for name in names.clone() {
-            if name.is_ascii() {
-                ascii_bytes += name.len();
-            } else {
-                utf16_units += String::from_utf8_lossy(name).encode_utf16().count();
-                utf8_bytes += name.len();
-                utf8_names += 1;
+        let mut utf16_text = Vec::new();
+        let mut utf16_spans = Vec::new();
+        // OPTIMIZATION: Nearly every source has only ASCII names, which one look at all of the text tells.
+        if !tables.text.is_ascii() {
+            for (id, &(start, length)) in tables.spans.iter().enumerate() {
+                let name = &tables.text[start as usize..(start + length) as usize];
+                if !name.is_ascii() {
+                    let start = u32_from_usize(utf16_text.len());
+                    utf16_text.extend(String::from_utf8_lossy(name).encode_utf16());
+                    utf16_spans.push(Utf16NameSpan {
+                        name: u32_from_usize(id),
+                        start,
+                        end: u32_from_usize(utf16_text.len()),
+                    });
+                }
             }
         }
-        let mut spans = Vec::with_capacity(names.len());
-        let mut ascii_text = Vec::with_capacity(ascii_bytes);
-        let mut utf16_text = Vec::with_capacity(utf16_units);
-        let mut utf8_text = Vec::with_capacity(utf8_bytes);
-        let mut utf8_spans = Vec::with_capacity(utf8_names);
-        for name in names {
-            let span = if name.is_ascii() {
-                let start = ascii_text.len();
-                ascii_text.extend_from_slice(name);
-                NameSpan {
-                    start: u32_from_usize(start),
-                    length: u32_from_usize(name.len()),
-                    is_ascii: true,
-                }
-            } else {
-                let start = utf16_text.len();
-                utf16_text.extend(String::from_utf8_lossy(name).encode_utf16());
-                let utf8_start = u32_from_usize(utf8_text.len());
-                utf8_text.extend_from_slice(name);
-                utf8_spans.push((utf8_start, u32_from_usize(utf8_text.len())));
-                NameSpan {
-                    start: u32_from_usize(start),
-                    length: u32_from_usize(utf16_text.len() - start),
-                    is_ascii: false,
-                }
-            };
-            spans.push(span);
-        }
         Self {
-            spans: spans.into_boxed_slice(),
-            ascii_text: ascii_text.into_boxed_slice(),
+            text: tables.text.into(),
+            spans: tables.spans.into(),
             utf16_text: utf16_text.into_boxed_slice(),
-            utf8_text: utf8_text.into_boxed_slice(),
-            utf8_spans: utf8_spans.into_boxed_slice(),
+            utf16_spans: utf16_spans.into_boxed_slice(),
+            index: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.spans.len()
     }
 
     pub(crate) fn memory_size(&self) -> usize {
-        size_of_val(&*self.spans)
-            + size_of_val(&*self.ascii_text)
+        size_of_val(&*self.text)
+            + size_of_val(&*self.spans)
             + size_of_val(&*self.utf16_text)
-            + size_of_val(&*self.utf8_text)
-            + size_of_val(&*self.utf8_spans)
+            + size_of_val(&*self.utf16_spans)
+            + self.index.get().map_or(0, |index| size_of_val(&**index))
     }
 
-    /// The names as a parser knows them, in the order of their ids.
-    pub(crate) fn parser_names(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        let mut utf8_spans = self.utf8_spans.iter();
-        self.spans.iter().map(move |span| {
-            if span.is_ascii {
-                &self.ascii_text[span.start as usize..(span.start + span.length) as usize]
-            } else {
-                let &(start, end) = utf8_spans.next().expect("every non-ASCII name has its UTF-8");
-                &self.utf8_text[start as usize..end as usize]
-            }
-        })
+    /// The names for a parse of a part of the source again.
+    pub(crate) fn known_names(&self) -> KnownNames<'_> {
+        KnownNames {
+            text: &self.text,
+            spans: &self.spans,
+            index: self.index.get_or_init(|| {
+                let mut index = vec![0; rows_of_index(self.spans.len())].into_boxed_slice();
+                index_names(&self.text, &self.spans, &mut index);
+                index
+            }),
+        }
     }
 
     fn text(&self, name: Name) -> Utf16View<'_> {
-        let span = self.spans[name.0 as usize];
-        let (start, end) = (span.start as usize, (span.start + span.length) as usize);
-        if span.is_ascii {
-            Utf16View::Ascii(&self.ascii_text[start..end])
-        } else {
-            Utf16View::Utf16(&self.utf16_text[start..end])
+        // OPTIMIZATION: Most sources have no such names at all.
+        if !self.utf16_spans.is_empty()
+            && let Ok(at) = self.utf16_spans.binary_search_by_key(&name.0, |span| span.name)
+        {
+            let span = self.utf16_spans[at];
+            return Utf16View::Utf16(&self.utf16_text[span.start as usize..span.end as usize]);
         }
+        let (start, length) = self.spans[name.0 as usize];
+        Utf16View::Ascii(&self.text[start as usize..(start + length) as usize])
     }
 }
 

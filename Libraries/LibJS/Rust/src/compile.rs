@@ -1614,6 +1614,12 @@ mod tests {
         assert!(Arc::ptr_eq(&first.declarations, &second.declarations));
     }
 
+    /// The memory size once the index of the names is there, which the first function that is parsed again makes.
+    fn memory_size_with_names(program: &CompiledProgram) -> usize {
+        program.script.names.known_names();
+        program.memory_size()
+    }
+
     #[test]
     fn a_retaining_script_compiles_a_function_once() {
         let program = compile(SOURCE);
@@ -1627,7 +1633,7 @@ mod tests {
     #[test]
     fn other_scripts_keep_nothing() {
         let program = compile(SOURCE);
-        let size = program.memory_size();
+        let size = memory_size_with_names(&program);
         let payload = first_payload(&program);
         let first = compile_with_enough_stack(&payload, false);
         let second = compile_with_enough_stack(&payload, false);
@@ -1669,10 +1675,24 @@ mod tests {
     }
 
     #[test]
+    fn the_index_of_the_names_is_made_once_for_a_source() {
+        let program = compile(SOURCE);
+        let payload = first_payload(&program);
+        compile_with_enough_stack(&payload, false);
+        let size = program.memory_size();
+        let index = payload.script.names.known_names().index.as_ptr();
+        crate::parser::release_idle_reparse_contexts();
+        assert!(!payload.script.has_reparse_context());
+        compile_with_enough_stack(&payload, false);
+        assert_eq!(payload.script.names.known_names().index.as_ptr(), index);
+        assert_eq!(program.memory_size(), size);
+    }
+
+    #[test]
     fn code_compiled_with_its_program_goes_to_the_first_call() {
         let program = compile("(() => {})();");
         let payload = program.executable.shared_function_data[0].description.payload.clone();
-        let size = program.memory_size();
+        let size = memory_size_with_names(&program);
         let compiled = compile_with_enough_stack(&payload, false);
         assert!(!has_kept_code(&payload));
         assert_eq!(Arc::strong_count(&compiled.executable), 1);
@@ -1683,7 +1703,7 @@ mod tests {
     fn memory_size_shrinks_when_a_function_with_kept_code_goes_away() {
         let program = compile("function outer() { (() => {})(); }");
         program.set_retains_compiled_functions(true);
-        let size = program.memory_size();
+        let size = memory_size_with_names(&program);
         let payload = first_payload(&program);
         let outer = compile_with_enough_stack(&payload, false);
         let inner_payload = outer.executable.shared_function_data[0].description.payload.clone();
@@ -1699,7 +1719,7 @@ mod tests {
     fn memory_size_grows_with_the_code_kept() {
         let program = compile(SOURCE);
         program.set_retains_compiled_functions(true);
-        let size = program.memory_size();
+        let size = memory_size_with_names(&program);
         let payload = first_payload(&program);
         let compiled = compile_with_enough_stack(&payload, false);
         assert_eq!(program.memory_size(), size + compiled.memory_size());

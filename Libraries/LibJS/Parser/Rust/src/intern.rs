@@ -8,8 +8,8 @@
 //! two words, with no text compare. Names of one or two bytes, which is most of minified code, skip even that.
 //!
 //! The tables of an interner are slices. Those of a first parse are in its work zone, and the ones that it outgrows
-//! stay there until the parse ends. The reparse context of a source keeps the names of the source in tables of its own
-//! (see `KeptNames` in LibJS), and each parse of a function again interns its names with those tables in place.
+//! stay there until the parse ends. A parse of a function again starts with small tables, and finds the id of each name
+//! that it meets for the first time in the names that are kept of its source (see `KnownNames`).
 
 use super::token::{KEYWORDS, SPECIAL_NAMES};
 use ak::Zone;
@@ -43,12 +43,98 @@ pub struct Interner<'z> {
     count: u32,
     long_rows: &'z mut [LongRow],
     long_count: u32,
-    /// Each name's text, in UTF-8, in the first `text_len` bytes, which are written. The rest is room for more.
+    /// The names that have an id already, which are the first ones. Those of a first parse are none.
+    known: KnownNames<'z>,
+    /// The text of each name after the known ones, in UTF-8, in the first `text_len` bytes, which are written. The rest
+    /// is room for more.
     text: &'z mut [MaybeUninit<u8>],
     text_len: u32,
-    /// The start and the length of the text of each name, in the first `len` entries, which are written.
+    /// The start and the length of the text of each of these names, in the first `len` entries, which are written.
     spans: &'z mut [MaybeUninit<(u32, u32)>],
     len: u32,
+}
+
+/// The names of an earlier parse, in the order of their ids, with an index to find the id of a name.
+#[derive(Clone, Copy, Default)]
+pub struct KnownNames<'t> {
+    /// The text of the names, in UTF-8.
+    pub text: &'t [u8],
+    /// The start and the length of the text of each name.
+    pub spans: &'t [(u32, u32)],
+    /// What `index_names()` makes of them.
+    pub index: &'t [u32],
+}
+
+/// The hash of a name for `index_names()`, whose high bits are the good ones.
+fn hash_name(bytes: &[u8]) -> u64 {
+    if bytes.len() <= 16 {
+        let (k0, k1) = key_from_bytes(bytes);
+        return hash_key(k0, k1);
+    }
+    hash_bytes(bytes)
+}
+
+/// Where a search for the name with `hash` starts in an index of `rows` rows, and the bits of the hash that its row has
+/// above those of `id_mask`.
+#[inline(always)]
+fn place_in_index(hash: u64, rows: usize, id_mask: u32) -> (usize, u32) {
+    // NB: An index has at least two rows.
+    let bits = rows.trailing_zeros();
+    ((hash >> (64 - bits)) as usize, (hash << bits >> 32) as u32 & !id_mask)
+}
+
+/// The bits of a row of an index that hold an id, for `names` names.
+#[inline(always)]
+fn id_mask(names: usize) -> u32 {
+    u32::MAX >> (names as u32).leading_zeros()
+}
+
+/// The rows of an index of `names` names, at least half of which stay free.
+pub fn rows_of_index(names: usize) -> usize {
+    (names * 2).next_power_of_two()
+}
+
+/// Makes an index of names, all different, whose `spans` are in `text`, in `index`, which has `rows_of_index()` rows,
+/// all 0. It is a hash table. A row is one more than the id of a name, below as many bits of the hash of the name as
+/// there is room for, or 0.
+pub fn index_names(text: &[u8], spans: &[(u32, u32)], index: &mut [u32]) {
+    let rows = index.len();
+    assert_eq!(rows, rows_of_index(spans.len()));
+    let id_mask = id_mask(spans.len());
+    for (id, &(start, length)) in spans.iter().enumerate() {
+        let hash = hash_name(&text[start as usize..(start + length) as usize]);
+        let (mut at, hash_bits) = place_in_index(hash, rows, id_mask);
+        while index[at] != 0 {
+            at = (at + 1) & (rows - 1);
+        }
+        index[at] = hash_bits | (id as u32 + 1);
+    }
+}
+
+impl<'t> KnownNames<'t> {
+    #[inline]
+    fn text(&self, id: u32) -> &'t [u8] {
+        let (start, length) = self.spans[id as usize];
+        &self.text[start as usize..(start + length) as usize]
+    }
+
+    fn find(&self, name: &[u8]) -> Option<u32> {
+        if self.spans.is_empty() {
+            return None;
+        }
+        let id_mask = id_mask(self.spans.len());
+        let (mut at, hash_bits) = place_in_index(hash_name(name), self.index.len(), id_mask);
+        loop {
+            let row = self.index[at];
+            if row == 0 {
+                return None;
+            }
+            if row & !id_mask == hash_bits && self.text((row & id_mask) - 1) == name {
+                return Some((row & id_mask) - 1);
+            }
+            at = (at + 1) & (self.index.len() - 1);
+        }
+    }
 }
 
 /// The tables of an interner, all of which are written, for a copy of them that stays around.
@@ -62,17 +148,6 @@ pub struct NameTables<'t> {
     pub spans: &'t [(u32, u32)],
 }
 
-/// Tables that an interner can work with in place (see `Interner::of_tables()`).
-pub struct NameTablesMut<'t> {
-    pub rows: &'t mut [Row],
-    pub shift: u32,
-    pub count: u32,
-    pub long_rows: &'t mut [LongRow],
-    pub long_count: u32,
-    pub text: &'t mut [u8],
-    pub spans: &'t mut [(u32, u32)],
-}
-
 /// Makes room for `more` values after the first `len` of `list`. A list that is too short for them moves to new memory
 /// of `zone`, with at least twice the room.
 fn reserve<'z, T: Copy>(zone: &'z Zone, list: &mut &'z mut [MaybeUninit<T>], len: usize, more: usize) {
@@ -82,13 +157,6 @@ fn reserve<'z, T: Copy>(zone: &'z Zone, list: &mut &'z mut [MaybeUninit<T>], len
     let grown = zone.alloc_uninit_slice((len + more).max(list.len() * 2));
     grown[..len].copy_from_slice(&list[..len]);
     *list = grown;
-}
-
-/// `values` as room for values, all of which is written.
-fn as_room<T: Copy>(values: &mut [T]) -> &mut [MaybeUninit<T>] {
-    // SAFETY: A `MaybeUninit<T>` has the layout of a `T`. An interner only writes values into its room, so the values
-    //         that the caller sees again stay written.
-    unsafe { &mut *(core::ptr::from_mut(values) as *mut [MaybeUninit<T>]) }
 }
 
 #[inline(always)]
@@ -157,6 +225,7 @@ impl<'z> Interner<'z> {
                 count: initial.count,
                 long_rows: zone.alloc_slice_copy(initial.long_rows),
                 long_count: initial.long_count,
+                known: KnownNames::default(),
                 text,
                 text_len: initial.text.len() as u32,
                 spans,
@@ -194,36 +263,12 @@ impl<'z> Interner<'z> {
             count: 0,
             long_rows: zone.alloc_slice_fill(long_rows, EMPTY_LONG_ROW),
             long_count: 0,
+            known: KnownNames::default(),
             text: zone.alloc_uninit_slice(text_capacity),
             text_len: 0,
             spans: zone.alloc_uninit_slice(rows / 2),
             len: 0,
         }
-    }
-
-    /// An interner that gives the names of an earlier parse the ids they had, sized to stay around with a source of any
-    /// size (see `tables()`). `names` yields them in id order, none of them twice, and starts with the names that every
-    /// interner starts with.
-    pub fn with_names<'a>(zone: &'z Zone, names: impl ExactSizeIterator<Item = &'a [u8]>) -> Self {
-        let rows = (names.len() * 2).next_power_of_two();
-        let mut interner = Self::empty(zone, &mut [], rows, 1 << 4, names.len() * 8);
-        let mask = rows - 1;
-        for name in names {
-            if name.len() > 16 || name.last() == Some(&0) {
-                interner.intern_bytes(name);
-                continue;
-            }
-            let id = interner.add_name(name);
-            let (k0, k1) = key_from_bytes(name);
-            let mut index = (hash_key(k0, k1) >> interner.shift) as usize;
-            // NB: The names are all different, so the first free row is the one.
-            while interner.rows[index].id != NONE {
-                index = (index + 1) & mask;
-            }
-            interner.rows[index] = Row { k0, k1, id };
-            interner.count += 1;
-        }
-        interner
     }
 
     /// The tables, at the size they have, to copy. The table of short names is left out.
@@ -240,34 +285,28 @@ impl<'z> Interner<'z> {
         }
     }
 
-    /// An interner with `tables` in place. The text and the span of a name that they do not have go to `zone`, and so
-    /// do the rows when they grow, so that the tables never refer to the zone. But the row of such a name is written
-    /// into `tables` first, so that they stay as they were only if no name is new.
-    pub fn of_tables(zone: &'z Zone, tables: NameTablesMut<'z>) -> Self {
+    /// An interner for a parse of `source_len` units of a source again, all of whose names are `known` and keep their ids.
+    pub fn of_known_names(zone: &'z Zone, known: KnownNames<'z>, source_len: usize) -> Self {
+        // NB: These tables only hold the names that the parse meets, so that they are small and stay in the cache.
+        let rows = (source_len / 16).clamp(1 << 4, 1 << 12).next_power_of_two();
         Self {
-            zone,
-            short: &mut [],
-            shift: tables.shift,
-            count: tables.count,
-            long_count: tables.long_count,
-            text_len: tables.text.len() as u32,
-            len: tables.spans.len() as u32,
-            rows: tables.rows,
-            long_rows: tables.long_rows,
-            text: as_room(tables.text),
-            spans: as_room(tables.spans),
+            known,
+            ..Self::empty(zone, &mut [], rows, 1 << 4, 0)
         }
     }
 
     // NB: An interner is never empty: it starts with the names that every interner has.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        self.len as usize
+        self.known.spans.len() + self.len as usize
     }
 
     #[inline]
     pub fn text(&self, id: u32) -> &[u8] {
-        let (start, len) = self.spans()[id as usize];
+        let Some(own) = (id as usize).checked_sub(self.known.spans.len()) else {
+            return self.known.text(id);
+        };
+        let (start, len) = self.spans()[own];
         // SAFETY: The text of a name is written.
         unsafe { self.text[start as usize..(start + len) as usize].assume_init_ref() }
     }
@@ -280,15 +319,20 @@ impl<'z> Interner<'z> {
     #[inline]
     fn spans(&self) -> &[(u32, u32)] {
         // SAFETY: The first `len` spans are written.
-        unsafe { self.spans[..self.len()].assume_init_ref() }
+        unsafe { self.spans[..self.len as usize].assume_init_ref() }
     }
 
+    /// The id of a name that the tables do not have: the one that it is known by, or else a new one.
     fn add_name(&mut self, bytes: &[u8]) -> u32 {
-        let id = self.len;
+        if let Some(id) = self.known.find(bytes) {
+            return id;
+        }
+        let id = self.len() as u32;
+        let own = self.len as usize;
         let start = self.text_len as usize;
-        reserve(self.zone, &mut self.spans, id as usize, 1);
+        reserve(self.zone, &mut self.spans, own, 1);
         reserve(self.zone, &mut self.text, start, bytes.len());
-        self.spans[id as usize].write((start as u32, bytes.len() as u32));
+        self.spans[own].write((start as u32, bytes.len() as u32));
         self.text[start..start + bytes.len()].write_copy_of_slice(bytes);
         self.len += 1;
         self.text_len += bytes.len() as u32;
@@ -407,7 +451,9 @@ impl<'z> Interner<'z> {
 #[cfg(test)]
 mod tests {
     use super::Interner;
-    use super::NameTablesMut;
+    use super::KnownNames;
+    use super::index_names;
+    use super::rows_of_index;
     use ak::Zone;
 
     #[test]
@@ -447,23 +493,30 @@ mod tests {
                     assert_eq!(interner.intern_bytes(name), *id);
                 }
 
-                // NB: The tables of a reparse context are a copy of those that an interner makes with the names.
-                let made = Interner::with_names(&zone, (0..interner.len()).map(|id| interner.text(id as u32)));
-                let tables = made.tables();
-                let kept = NameTablesMut {
-                    rows: zone.alloc_slice_copy(tables.rows),
-                    shift: tables.shift,
-                    count: tables.count,
-                    long_rows: zone.alloc_slice_copy(tables.long_rows),
-                    long_count: tables.long_count,
-                    text: zone.alloc_slice_copy(tables.text),
-                    spans: zone.alloc_slice_copy(tables.spans),
+                // Every name has the id again that it is known by, and a name that is not known a new one after them.
+                let tables = interner.tables();
+                let index = zone.alloc_slice_fill(rows_of_index(tables.spans.len()), 0);
+                index_names(tables.text, tables.spans, index);
+                let known = KnownNames {
+                    text: tables.text,
+                    spans: tables.spans,
+                    index,
                 };
-                let mut reparsed = Interner::of_tables(&zone, kept);
-                for (name, id) in &expected {
-                    assert_eq!(reparsed.intern_bytes(name), *id);
-                    assert_eq!(reparsed.text(*id), name);
+                let mut reparsed = Interner::of_known_names(&zone, known, 0);
+                assert_eq!(reparsed.len(), interner.len());
+                for id in 0..interner.len() as u32 {
+                    assert_eq!(reparsed.intern_bytes(interner.text(id)), id);
+                    assert_eq!(reparsed.intern_bytes(interner.text(id)), id);
+                    assert_eq!(reparsed.text(id), interner.text(id));
                 }
+                assert_eq!(reparsed.len(), interner.len());
+                for name in [b"not_known".as_slice(), b"a name that is long and not known"] {
+                    let id = reparsed.intern_bytes(name);
+                    assert_eq!(id as usize + 1, reparsed.len());
+                    assert_eq!(reparsed.intern_bytes(name), id);
+                    assert_eq!(reparsed.text(id), name);
+                }
+                assert_eq!(reparsed.len(), interner.len() + 2);
             }
         }
     }

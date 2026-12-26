@@ -69,8 +69,6 @@ pub struct FunctionRow(pub(crate) u32);
 /// What the parses of the functions of one source again hand on to each other. A parse of a function has its work data
 /// in the work zone of its thread, and this on the heap.
 struct ReparseContext {
-    /// The names of the source.
-    names: KeptNames,
     /// The state of each name, which is clean between two parses.
     name_states: Box<[base::NameState]>,
     /// The last stamp of a name state.
@@ -85,9 +83,8 @@ static SOURCES_WITH_REPARSE_CONTEXT: Mutex<Vec<Weak<ScriptData>>> = Mutex::new(V
 const REPARSE_CONTEXT_IDLE_COLLECTIONS: u8 = 1;
 
 /// Lets go of the reparse contexts at the first collection after they were used, unless a compile job holds one. A
-/// context holds every name of its source a second time, in tables sized for lookups, and most sources stop
-/// compiling functions once their page has loaded. The next function of such a source to be parsed again builds the
-/// context again.
+/// context has a state for every name of its source, and most sources stop compiling functions once their page has
+/// loaded. The next function of such a source to be parsed again makes the context again.
 pub(crate) fn release_idle_reparse_contexts() {
     let mut released = Vec::new();
     let mut sources = SOURCES_WITH_REPARSE_CONTEXT
@@ -264,7 +261,7 @@ impl ScriptData {
         let (ast, node) = {
             let mut context = self.reparse_context.lock().expect("a reparse does not panic");
             if context.is_none() {
-                *context = Some(self.make_reparse_context(zone));
+                *context = Some(self.make_reparse_context());
                 SOURCES_WITH_REPARSE_CONTEXT
                     .lock()
                     .expect("nothing panics with the sources")
@@ -287,13 +284,9 @@ impl ScriptData {
         Ok((self.tree_of_rows(ast.into_columns(), node), node))
     }
 
-    /// A reparse context, whose tables are worked out in `zone` and copied out at their final size.
-    fn make_reparse_context(&self, zone: &Zone) -> ReparseContext {
-        let names = KeptNames::of(&Interner::with_names(zone, self.names.parser_names()).tables());
-        let name_states = vec![base::UNUSED_NAME; names.len().next_power_of_two()].into_boxed_slice();
+    fn make_reparse_context(&self) -> ReparseContext {
         ReparseContext {
-            names,
-            name_states,
+            name_states: vec![base::UNUSED_NAME; self.names.len()].into_boxed_slice(),
             stamp: 0,
         }
     }
@@ -314,11 +307,12 @@ impl ScriptData {
         let length = (self.index.end[row_index] - self.index.start[row_index]) as usize;
         let whole_function_nodes = length / 3 + 16;
         let estimated_nodes = whole_function_nodes.min(1 << 16);
-        let name_count = context.names.len();
+        let names = self.names.known_names();
+        let name_count = names.spans.len();
         let mut parser = Parser::for_reparsing(
             zone,
             self.program_type == ProgramType::Module,
-            Interner::of_tables(zone, context.names.tables_mut()),
+            Interner::of_known_names(zone, names, length),
             &mut context.name_states,
             context.stamp,
             self.index.view(),
@@ -333,7 +327,7 @@ impl ScriptData {
         parser.stack_limit = stack_limit;
         let node = parser.reparse_function(row.0);
         let error = parser.err.take();
-        // NB: The tables of the context, and the name states that cover them, stay as they are only if no name is new.
+        // NB: The name states of the context cover only the names that are known.
         assert_eq!(
             parser.interner.len(),
             name_count,
