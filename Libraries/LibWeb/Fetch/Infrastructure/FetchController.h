@@ -124,6 +124,10 @@ public:
     [[nodiscard]] bool has_reported_network_activity() const { return m_has_reported_network_activity; }
     void set_has_reported_network_activity() { m_has_reported_network_activity = true; }
 
+    // The record of the fetch in the fetch group of its client. The group finds the record for as long as the controller
+    // lives, and keeps neither alive.
+    void set_fetch_record(GC::Ref<FetchRecord> fetch_record) { m_fetch_record = fetch_record; }
+
     [[nodiscard]] TaskDestination const& task_destination() const { return m_task_destination; }
     void set_task_destination(TaskDestination task_destination) { m_task_destination = move(task_destination); }
 
@@ -165,6 +169,7 @@ private:
     NonnullRefPtr<FetchControlBlock> m_control_block;
     RefPtr<Request> m_request;
     GC::Ptr<HTML::EnvironmentSettingsObject> m_settings_object;
+    GC::Ptr<FetchRecord> m_fetch_record;
     RefPtr<NetworkObservation> m_network_observation;
     Optional<Engine::Event::ObservedRequest> m_observed_request;
     bool m_has_reported_network_activity { false };

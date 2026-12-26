@@ -28,7 +28,7 @@ use crate::fetch::infrastructure::http::requests::CppRequest;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::fetch::infrastructure::http::responses::{BodyBytes, ImmutableBytes};
 use crate::streams::algorithms::{CancelAlgorithm, FlushAlgorithm, PullAlgorithm};
-use crate::streams::cpp::{CppPromiseAlgorithm, CppSteps};
+use crate::streams::cpp::{CppPromiseAlgorithm, CppSteps, SharedBytes};
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_stream::{ReadableStream, ReadableStreamReader, is_readable_stream_locked};
 use crate::streams::readable_stream_default_reader::{
@@ -331,6 +331,21 @@ impl ResponseBodyForwarding {
     /// The chunk steps of the read request of a pull, given the promise of the pull.
     pub(crate) fn read_request_chunk_steps(&self, vm: &Vm, promise: StoredPromise, chunk: Value) {
         if ReadableStream::enqueue(self.destination, vm, chunk).is_err() {
+            let error = exception_value(
+                vm,
+                promise.realm(),
+                Exception::type_error("Response body chunk could not be enqueued"),
+            );
+            ReadableStream::error(self.destination, vm, error);
+        }
+        promise.resolve(vm, ());
+    }
+
+    /// The chunk steps of the read request of a pull, given the promise of the pull and what would be the bytes of a new
+    /// Uint8Array.
+    pub(crate) fn read_request_shared_bytes_steps(&self, vm: &Vm, promise: StoredPromise, bytes: SharedBytes) {
+        // NB: This fails only for a pending read into a view whose buffer is detached, like enqueueing the array.
+        if ReadableStream::enqueue_shared_bytes(self.destination, vm, bytes).is_err() {
             let error = exception_value(
                 vm,
                 promise.realm(),

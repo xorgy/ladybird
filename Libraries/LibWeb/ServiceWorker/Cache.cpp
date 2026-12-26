@@ -307,8 +307,8 @@ void web_service_worker_cache_batch(HTML::EnvironmentSettingsObject* settings_po
         if (!body)
             continue;
         ++batch->bodies_to_read;
-        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { settings }, batch, index), [](auto& settings, auto& batch, auto& index, ByteBuffer bytes) {
-            batch->request.operations[index].response->body = move(bytes);
+        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { settings }, batch, index), [](auto& settings, auto& batch, auto& index, Core::ImmutableBytes bytes) {
+            batch->request.operations[index].response->body = MUST(bytes.copy_to_byte_buffer());
             body_of_batch_was_read(*settings, *batch);
         });
         auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(batch), [](auto& batch, Streams::StreamError) {

@@ -39,7 +39,7 @@ class WEB_API ReadableStreamDefaultReader : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(ReadableStreamDefaultReader, readable_stream_default_reader)
 
 public:
-    using SuccessSteps = GC::Function<void(ByteBuffer)>;
+    using SuccessSteps = GC::Function<void(Core::ImmutableBytes)>;
     using FailureSteps = GC::Function<void(StreamError)>;
 
     // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-a-chunk

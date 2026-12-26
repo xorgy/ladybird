@@ -440,6 +440,88 @@ TEST_CASE(a_transferred_channel_fails_a_sniff_whose_header_it_kept)
     check_a_channel_ending_fails_the_sniff_once(MAX_SNIFF_BYTES, true);
 }
 
+template<typename>
+struct FunctionOf;
+template<typename T>
+struct FunctionOf<GC::Function<T>> {
+    using Type = T;
+};
+
+// Reads all bytes of a stream, and gives where they are and whether they are the expected ones.
+struct ReadBytes : RefCounted<ReadBytes> {
+    GC_HOLDS_NO_CELL_EDGES;
+
+    Core::ImmutableBytes expected;
+    u8 const* data { nullptr };
+    bool as_expected { false };
+    bool settled { false };
+};
+
+static NonnullRefPtr<ReadBytes> read_all_bytes(GC::Ref<Web::Streams::ReadableStream> stream, Core::ImmutableBytes const& expected)
+{
+    using Reader = Web::Streams::ReadableStreamDefaultReader;
+    auto& heap = GC::Heap::the();
+    auto read = make_ref_counted<ReadBytes>();
+    read->expected = expected;
+    auto reader = MUST(stream->get_a_reader());
+    reader->read_all_bytes(
+        GC::create_function<FunctionOf<Reader::SuccessSteps>::Type>(heap, GC::captures(read), [](auto& read, auto bytes) {
+            read->data = bytes.bytes().data();
+            read->as_expected = bytes.bytes() == read->expected.bytes();
+            read->settled = true;
+        }),
+        GC::create_function<FunctionOf<Reader::FailureSteps>::Type>(heap, GC::captures(read), [](auto& read, auto) { read->settled = true; }));
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [] { });
+    deadline->start();
+    Web::HTML::main_thread_event_loop().spin_until(GC::create_function(heap, GC::captures(read, deadline->make_weak_ptr<Core::Timer>()), [](auto& read, auto& deadline) {
+        return read->settled || !deadline || !deadline->is_active();
+    }));
+    return read;
+}
+
+TEST_CASE(reading_a_body_over_bytes_copies_nothing)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    BodyStreamHarness harness;
+
+    auto bytes = make_bytes(200'000, 0);
+    auto body = Body::create_over_bytes(Web::Streams::ReadableStream::create(*harness.settings), bytes);
+    auto read = read_all_bytes(body->stream(), bytes);
+    EXPECT(read->as_expected);
+    EXPECT_EQ(read->data, bytes.bytes().data());
+}
+
+TEST_CASE(reading_slices_of_one_storage_from_a_channel_copies_nothing)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    BodyStreamHarness harness;
+    harness.create_stream({ .low = 100'000, .high = 400'000 });
+
+    auto bytes = make_bytes(200'000, 0);
+    for (size_t offset = 0; offset < bytes.size(); offset += 50'000)
+        EXPECT_EQ(harness.channel->write(bytes.slice(offset, 50'000)), FetchByteChannel::WriteResult::Accepted);
+    (void)harness.channel->close();
+    auto read = read_all_bytes(*harness.stream, bytes);
+    EXPECT(read->as_expected);
+    EXPECT_EQ(read->data, bytes.bytes().data());
+}
+
+TEST_CASE(reading_bytes_of_several_storages_gives_them_in_order)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    BodyStreamHarness harness;
+    harness.create_stream({ .low = 100'000, .high = 400'000 });
+
+    auto bytes = make_bytes(90'000, 7);
+    for (size_t offset = 0; offset < bytes.size(); offset += 30'000)
+        EXPECT_EQ(harness.channel->write(MUST(Core::ImmutableBytes::copy(bytes.bytes().slice(offset, 30'000)))), FetchByteChannel::WriteResult::Accepted);
+    (void)harness.channel->close();
+    EXPECT(read_all_bytes(*harness.stream, bytes)->as_expected);
+}
+
 TEST_CASE(a_body_over_bytes_sniffs_at_once)
 {
     Core::EventLoop event_loop;

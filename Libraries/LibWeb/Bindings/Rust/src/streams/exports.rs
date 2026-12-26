@@ -21,9 +21,12 @@ use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::promise::exception_value;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::world::with_call_context;
+use crate::fetch::infrastructure::http::responses::ImmutableBytes;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm};
-use crate::streams::cpp::{CppBytesSteps, CppFailureSteps, CppPromiseAlgorithm, CppReadRequest};
-use crate::streams::readable_byte_stream_controller::readable_byte_stream_controller_enqueue_native_bytes;
+use crate::streams::cpp::{CppBytesSteps, CppFailureSteps, CppPromiseAlgorithm, CppReadRequest, SharedBytes};
+use crate::streams::readable_byte_stream_controller::{
+    readable_byte_stream_controller_enqueue_native_bytes, readable_byte_stream_controller_enqueue_shared_bytes,
+};
 use crate::streams::readable_stream::ReadableStreamReader;
 use crate::streams::readable_stream::{ReadableStream, ReadableStreamState, is_readable_stream_locked};
 use crate::streams::readable_stream_default_reader::{ReadAllBytesSteps, ReadableStreamDefaultReader};
@@ -139,6 +142,24 @@ pub extern "C" fn web_rust_readable_stream_enqueue_native_bytes(
     })
 }
 
+/// web_rust_readable_stream_enqueue_native_bytes() with bytes that the stream shares.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_readable_stream_enqueue_shared_bytes(
+    stream: &InterfaceCell,
+    bytes: &ImmutableBytes,
+) -> bool {
+    let vm = stream.vm();
+    let stream = stream.object::<ReadableStream>();
+    stream.with_context(vm, |cx| {
+        let Some(ReadableStreamController::ReadableByteStreamController(controller)) = stream.controller() else {
+            panic!("C++ enqueues bytes into a stream with a ReadableByteStreamController");
+        };
+        let bytes = SharedBytes::share(bytes);
+        let result = readable_byte_stream_controller_enqueue_shared_bytes(cx, controller, bytes);
+        completed_normally(cx, result)
+    })
+}
+
 /// The byte length of the current BYOB request view of the stream, if it has one,
 /// https://streams.spec.whatwg.org/#readablestream-current-byob-request-view
 #[unsafe(no_mangle)]
@@ -160,11 +181,11 @@ pub extern "C" fn web_rust_readable_stream_current_byob_request_view_byte_length
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_readable_stream_pull_from_bytes_or_error_if_readable(
     stream: &InterfaceCell,
-    bytes: ak::Span<'_, u8>,
+    bytes: &ImmutableBytes,
 ) -> bool {
     let vm = stream.vm();
     let stream = stream.object::<ReadableStream>();
-    let Err(exception) = ReadableStream::pull_from_bytes(stream, vm, bytes.as_slice()) else {
+    let Err(exception) = ReadableStream::pull_from_shared_bytes(stream, vm, SharedBytes::share(bytes)) else {
         return true;
     };
     let error = exception_value(vm, stream.realm(), exception);

@@ -70,6 +70,16 @@ public:
 
 private:
     virtual void visit_edges(Visitor& visitor) override;
+    virtual void finalize() override;
+
+    // The bytes that wait in the channel, which belong to nothing else the collector knows of.
+    virtual size_t external_memory_size() const override;
+    // Counts the bytes that arrived since the last call towards the next collection.
+    void account_for_buffered_bytes();
+    void watch_for_full_buffer();
+
+    // Whether a wake does something that can be observed even if nothing else refers to the source.
+    bool must_live_until_woken() const;
 
     Engine::WakeTicket arm_waiter(Engine::FetchByteChannel::WakeOn);
     void on_pull_wake();
@@ -86,6 +96,7 @@ private:
     GC::Ptr<Infrastructure::FetchController> m_fetch_controller;
     GC::Ref<Streams::ReadableStream> m_stream;
     NonnullRefPtr<Engine::FetchByteChannel> m_channel;
+    NonnullRefPtr<Core::WeakEventLoopReference> m_loop;
     BodyStreamWakeToken const m_registry_token { 0 };
 
     GC::Ptr<WebIDL::Promise> m_pending_pull_promise;
@@ -93,6 +104,8 @@ private:
     Optional<Engine::WakeTicket> m_pull_ticket;
     Optional<Engine::WakeTicket> m_push_ticket;
     Optional<Engine::WakeTicket> m_resource_header_ticket;
+    Optional<Engine::WakeTicket> m_full_buffer_ticket;
+    u64 m_accounted_byte_count { 0 };
     GC::Ptr<GC::Function<void(Core::ImmutableBytes, Infrastructure::Body::SniffOutcome)>> m_on_resource_header;
     bool m_has_taken_bytes { false };
 

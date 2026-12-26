@@ -175,8 +175,8 @@ void load_fallback_favicon_if_needed(GC::Ref<DOM::Document> document)
         auto icon_url = request->url();
         auto response_url = response->url().value_or(icon_url);
 
-        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(document, move(icon_url), move(response_url), move(mime_type)), [](auto& document, auto& icon_url, auto& response_url, auto& mime_type, ByteBuffer body) {
-            Favicon::decode(body, icon_url, response_url, mime_type, document)
+        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(document, move(icon_url), move(response_url), move(mime_type)), [](auto& document, auto& icon_url, auto& response_url, auto& mime_type, Core::ImmutableBytes body) {
+            Favicon::decode(body.bytes(), icon_url, response_url, mime_type, document)
                 ->when_resolved(GC::weak_callback(*document, [](DOM::Document& document, GC::Root<Favicon>& favicon) {
                     auto navigable = document.navigable();
                     if (!navigable || !navigable->is_traversable() || !document.is_fully_active())

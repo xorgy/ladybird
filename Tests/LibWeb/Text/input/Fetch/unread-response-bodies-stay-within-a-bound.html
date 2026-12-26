@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // The bytes of bodies that nobody reads count towards the next collection. This page allocates next to nothing else,
+    // and never asks for a collection.
+    promiseTest(async () => {
+        const size = 512 * 1024;
+        const server = httpTestServer();
+        const url = await server.createEcho("GET", `/unread-response-bound-${crypto.randomUUID()}`, {
+            status: 200,
+            headers: {
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",
+                "Content-Type": "application/octet-stream",
+            },
+            body: "x".repeat(size),
+        });
+
+        const weakResponses = [];
+        let most = 0;
+        for (let i = 0; i < 300; i++) {
+            await (async () => weakResponses.push(new WeakRef(await fetch(url))))();
+            if (i % 10 === 9) {
+                await timeout(0);
+                most = Math.max(most, weakResponses.filter(weak => weak.deref()).length * size);
+            }
+        }
+        println(`at most 96 MiB of 150 MiB held: ${most <= 96 * 1024 * 1024 || `no, ${most}`}`);
+    });
+</script>

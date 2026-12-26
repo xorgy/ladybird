@@ -32,7 +32,7 @@ class WEB_API Body final : public GC::Cell {
 
 public:
     // processBody must be an algorithm accepting a byte sequence.
-    using ProcessBodyCallback = GC::Ref<GC::Function<void(ByteBuffer)>>;
+    using ProcessBodyCallback = GC::Ref<GC::Function<void(Core::ImmutableBytes)>>;
     // processBodyError must be an algorithm optionally accepting an exception.
     // NB: The algorithm gets what LibWeb's C++ code learns of the exception.
     using ProcessBodyErrorCallback = GC::Ref<GC::Function<void(Streams::StreamError)>>;

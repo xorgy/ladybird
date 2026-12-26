@@ -16,6 +16,7 @@ use crate::bindings::conversions::BufferSource;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::promise::promise_from_abi;
 use crate::bindings::world::StoredPromise;
+use crate::fetch::infrastructure::http::responses::ImmutableBytes;
 use crate::webidl::dom_exception::AnyDOMException;
 
 unsafe extern "C" {
@@ -35,14 +36,103 @@ unsafe extern "C" {
     /// Performs the error steps of a Streams::ReadRequest.
     fn web_streams_read_request_error_steps(read_request: *mut c_void, error: StreamError);
 
-    /// Calls a GC::Function<void(ByteBuffer)> with a copy of the bytes.
-    fn web_streams_call_bytes_steps(function: *mut c_void, bytes: ak::Span<'_, u8>);
+    /// Calls a GC::Function<void(Core::ImmutableBytes)> with the bytes of a new Core::ImmutableBytes, which it takes over.
+    fn web_streams_call_bytes_steps(function: *mut c_void, bytes: *mut c_void);
+
+    /// A new Core::ImmutableBytes with a copy of the bytes.
+    fn web_streams_shared_bytes_create(bytes: ak::Span<'_, u8>) -> *mut c_void;
+
+    /// A new Core::ImmutableBytes that shares the storage of another.
+    fn web_streams_shared_bytes_clone(bytes: *const c_void) -> *mut c_void;
+
+    fn web_streams_shared_bytes_delete(bytes: *mut c_void);
+
+    /// The length of the bytes of a Core::ImmutableBytes, and where they are.
+    fn web_streams_shared_bytes_view(bytes: *const c_void, data: *mut *const u8) -> usize;
+
+    /// Core::ImmutableBytes::append_if_adjacent().
+    fn web_streams_shared_bytes_append_if_adjacent(bytes: *mut c_void, other: *const c_void) -> bool;
+
+    /// Core::ImmutableBytes::holder_count().
+    fn web_streams_shared_bytes_holder_count(bytes: *const c_void) -> usize;
 
     /// Calls a GC::Function<void(Streams::StreamError)>.
     fn web_streams_call_failure_steps(function: *mut c_void, error: StreamError);
 
     /// Calls a GC::Function<void()>.
     fn web_streams_call_steps(function: *mut c_void);
+}
+
+/// Bytes that nothing writes to any more, which C++ and Rust share: a Core::ImmutableBytes.
+pub(crate) struct SharedBytes {
+    bytes: NonNull<c_void>,
+    data: *const u8,
+    length: usize,
+}
+
+impl SharedBytes {
+    /// # Safety
+    /// This is a new Core::ImmutableBytes, which nothing else deletes.
+    unsafe fn adopt(bytes: *mut c_void) -> Self {
+        let bytes = NonNull::new(bytes).expect("C++ gives new bytes");
+        let mut data = core::ptr::null();
+        // SAFETY: These are live Core::ImmutableBytes, by the contract above.
+        let length = unsafe { web_streams_shared_bytes_view(bytes.as_ptr(), &raw mut data) };
+        Self { bytes, data, length }
+    }
+
+    /// The bytes that C++ lends for a call.
+    pub(crate) fn share(bytes: &ImmutableBytes) -> Self {
+        // SAFETY: The bytes are live, and the clone is new.
+        unsafe { Self::adopt(web_streams_shared_bytes_clone(core::ptr::from_ref(bytes).cast())) }
+    }
+
+    pub(crate) fn copy_of(bytes: &[u8]) -> Self {
+        // SAFETY: C++ copies the bytes into a new Core::ImmutableBytes.
+        unsafe { Self::adopt(web_streams_shared_bytes_create(ak::Span::new(bytes))) }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.length == 0 {
+            return &[];
+        }
+        // SAFETY: The storage of a Core::ImmutableBytes stays where it is, unchanged, for as long as one holds it.
+        unsafe { core::slice::from_raw_parts(self.data, self.length) }
+    }
+
+    /// This holder's share of the storage, which others may hold too, like the HTTP memory cache.
+    pub(crate) fn external_memory_size(&self) -> usize {
+        // SAFETY: This is a live Core::ImmutableBytes.
+        self.length / unsafe { web_streams_shared_bytes_holder_count(self.bytes.as_ptr()) }.max(1)
+    }
+
+    /// Grows this by `other`, if that comes right after it in the same storage.
+    pub(crate) fn append_if_adjacent(&mut self, other: &Self) -> bool {
+        // SAFETY: Both are live Core::ImmutableBytes, and nothing else refers to this one.
+        if !unsafe { web_streams_shared_bytes_append_if_adjacent(self.bytes.as_ptr(), other.bytes.as_ptr()) } {
+            return false;
+        }
+        self.length += other.length;
+        true
+    }
+
+    fn into_raw(self) -> *mut c_void {
+        core::mem::ManuallyDrop::new(self).bytes.as_ptr()
+    }
+}
+
+impl Clone for SharedBytes {
+    fn clone(&self) -> Self {
+        // SAFETY: This is a live Core::ImmutableBytes, and the clone is new.
+        unsafe { Self::adopt(web_streams_shared_bytes_clone(self.bytes.as_ptr())) }
+    }
+}
+
+impl Drop for SharedBytes {
+    fn drop(&mut self) {
+        // SAFETY: This is a live Core::ImmutableBytes that nothing else deletes, and its storage is counted atomically.
+        unsafe { web_streams_shared_bytes_delete(self.bytes.as_ptr()) };
+    }
 }
 
 /// A promise-returning algorithm with no arguments that C++ set a stream up with, a pullAlgorithm or a flushAlgorithm.
@@ -81,6 +171,17 @@ impl CppReadRequest {
         unsafe { web_streams_read_request_chunk_steps(self.0.as_ptr(), bytes) };
     }
 
+    /// The chunk steps, given what would be the bytes of a new Uint8Array.
+    pub(crate) fn shared_bytes_steps(&self, bytes: &SharedBytes) {
+        // SAFETY: The cell is a live Streams::ReadRequest, which takes over the new ByteBuffer.
+        unsafe {
+            web_streams_read_request_chunk_steps(
+                self.0.as_ptr(),
+                web_streams_copy_bytes(ak::Span::new(bytes.as_slice())),
+            );
+        }
+    }
+
     pub(crate) fn close_steps(&self) {
         // SAFETY: The cell is a live Streams::ReadRequest.
         unsafe { web_streams_read_request_close_steps(self.0.as_ptr()) };
@@ -101,9 +202,9 @@ impl CppBytesSteps {
         Self(CppCell::from_lent(cell))
     }
 
-    pub(crate) fn call(&self, bytes: &[u8]) {
-        // SAFETY: The cell is a live GC::Function<void(ByteBuffer)>, which copies the bytes.
-        unsafe { web_streams_call_bytes_steps(self.0.as_ptr(), ak::Span::new(bytes)) };
+    pub(crate) fn call(&self, bytes: SharedBytes) {
+        // SAFETY: The cell is a live GC::Function<void(Core::ImmutableBytes)>, which takes over the bytes.
+        unsafe { web_streams_call_bytes_steps(self.0.as_ptr(), bytes.into_raw()) };
     }
 }
 

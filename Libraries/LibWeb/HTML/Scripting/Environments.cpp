@@ -105,20 +105,10 @@ void EnvironmentSettingsObject::visit_edges(Cell::Visitor& visitor)
     DOM::RustFFI::rust_html_trace_environment_settings_object(&m_core, reinterpret_cast<GCVisitor*>(&visitor));
     visitor.visit(m_owned_worker_agents);
 
-    // Keep the fetch records of the fetches that are still under way, since aborting the document or terminating its
-    // fetch group has to reach them. A record whose fetch is over is left to the collector, and leaves the group as
-    // it's finalized.
-    for (auto& fetch_record : m_fetch_group) {
-        auto controller = fetch_record.fetch_controller();
-        if (fetch_record.request().done())
-            continue;
-        if (controller && !controller->control_block().is_ongoing())
-            continue;
-        // NB: The request is only done once the body of the response is read to its end, which script may never do.
-        if (controller && controller->has_nothing_to_stop())
-            continue;
-        visitor.visit(fetch_record);
-    }
+    // NB: The records of the fetch group are not visited. The agent keeps the controller of a fetch, which keeps its
+    //     record, for as long as the network works on it, and the body of the response keeps the controller after that. A
+    //     request is done only once its response's body has been read, so visiting the records of all others would keep
+    //     each response that nobody reads until the document goes. A record leaves the group as it's finalized.
 }
 
 void EnvironmentSettingsObject::discard_environment()

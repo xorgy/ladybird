@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // Bodies of the memory cache share their bytes with the cache. What script gets of them is its own to write to,
+    // whichever way it reads.
+    asyncTest(async done => {
+        const httpServer = httpTestServer();
+        const size = 100000;
+        const body = Array.from({ length: size }, (_, i) => String.fromCharCode(97 + (i % 23))).join("");
+        const url = await httpServer.createEcho("GET", `/shared-body-${crypto.randomUUID()}`, {
+            status: 200,
+            headers: {
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "max-age=3600",
+                "Content-Type": "application/octet-stream",
+            },
+            body,
+        });
+        const expected = new TextEncoder().encode(body);
+        const same = bytes => bytes.length === size && bytes.every((byte, i) => byte === expected[i]);
+        const collect = async (stream, spoil) => {
+            const reader = stream.getReader();
+            const result = new Uint8Array(size);
+            let offset = 0;
+            for (;;) {
+                const { value, done: streamDone } = await reader.read();
+                if (streamDone) break;
+                result.set(value, offset);
+                offset += value.length;
+                if (spoil) value.fill(0);
+            }
+            return offset === size ? result : new Uint8Array(0);
+        };
+
+        println(`first read: ${same(new Uint8Array(await (await fetch(url)).arrayBuffer()))}`);
+        println(`chunks: ${same(await collect((await fetch(url)).body, true))}`);
+
+        const spoiled = new Uint8Array(await (await fetch(url)).arrayBuffer());
+        println(`arrayBuffer: ${same(spoiled)}`);
+        spoiled.fill(0);
+
+        const [one, two] = (await fetch(url)).body.tee();
+        println(`tee, first branch: ${same(await collect(one, false))}`);
+        println(`tee, second branch: ${same(await collect(two, false))}`);
+
+        const response = await fetch(url);
+        const clone = response.clone();
+        println(`clone: ${same(await collect(clone.body, true))}`);
+        println(`cloned: ${same(new Uint8Array(await response.arrayBuffer()))}`);
+
+        const blobStream = new Blob([expected]).stream();
+        const byobReader = blobStream.getReader({ mode: "byob" });
+        const { value: start } = await byobReader.read(new Uint8Array(1000));
+        byobReader.releaseLock();
+        const rest = [];
+        const reader = blobStream.getReader();
+        for (;;) {
+            const { value, done: streamDone } = await reader.read();
+            if (streamDone) break;
+            rest.push(value);
+        }
+        println(`byob read, then the rest: ${same(new Uint8Array(await new Blob([start, ...rest]).arrayBuffer()))}`);
+
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", url, false);
+        xhr.send();
+        println(`synchronous XHR: ${xhr.responseText === body}`);
+
+        println(`last read: ${same(new Uint8Array(await (await fetch(url)).arrayBuffer()))}`);
+        done();
+    });
+</script>

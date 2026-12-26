@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // Nothing may keep a Response whose body nobody reads: neither the fetch group of the document, whose requests are
+    // done only once a body is read, nor the transfer of a body that is longer than what is buffered of it, which does not
+    // end before it is read, nor a signal that could still abort the fetch.
+    promiseTest(async () => {
+        const server = httpTestServer();
+        const create = size =>
+            server.createEcho("GET", `/unread-response-${crypto.randomUUID()}`, {
+                status: 200,
+                headers: {
+                    "Access-Control-Allow-Origin": "*",
+                    "Cache-Control": "no-store",
+                    "Content-Type": "application/octet-stream",
+                },
+                body: "x".repeat(size),
+            });
+        const short = await create(10000);
+        const long = await create(3000000);
+        const signal = new AbortController().signal;
+        const pumps = internals.networkBodyPumpCount();
+
+        const test = async (name, start) => {
+            const weakResponses = [];
+            await (async () => {
+                for (let i = 0; i < 5; i++) weakResponses.push(new WeakRef(await start()));
+            })();
+            await collectGarbageUntilCleared(weakResponses, 30);
+            const left = weakResponses.filter(weak => weak.deref()).length;
+            println(`${name}: ${left} of ${weakResponses.length} responses left`);
+        };
+        await test("short body", () => fetch(short));
+        await test("long body", () => fetch(long));
+        await test("long body with a signal", () => fetch(long, { signal }));
+        await test("long body, read once", async () => {
+            const response = await fetch(long);
+            await response.body.getReader().read();
+            return response;
+        });
+        await test("long body, cloned", async () => {
+            const response = await fetch(long);
+            response.clone();
+            return response;
+        });
+
+        await collectGarbageUntil(() => internals.networkBodyPumpCount() <= pumps, 30);
+        println(`transfers left: ${Math.max(0, internals.networkBodyPumpCount() - pumps)}`);
+        println(`signal aborted: ${signal.aborted}`);
+    });
+</script>

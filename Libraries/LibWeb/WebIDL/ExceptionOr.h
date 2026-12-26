@@ -23,7 +23,8 @@ namespace Web::WebIDL {
     E(URIError)
 
 #define E(x) x,
-enum class SimpleExceptionType {
+// Rust takes and reads it as one byte.
+enum class SimpleExceptionType : u8 {
     ENUMERATE_SIMPLE_WEBIDL_EXCEPTION_TYPES(E)
 };
 #undef E

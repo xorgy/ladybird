@@ -85,7 +85,7 @@ void SVGResourceDocument::fetch(NonnullRefPtr<Fetch::Infrastructure::Request> re
             return;
         }
         auto url = response->url().value_or(self->m_url);
-        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(weak_this, url), [](auto& weak_this, auto& url, ByteBuffer data) {
+        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(weak_this, url), [](auto& weak_this, auto& url, Core::ImmutableBytes data) {
             auto self = weak_this.ptr();
             if (!self)
                 return;

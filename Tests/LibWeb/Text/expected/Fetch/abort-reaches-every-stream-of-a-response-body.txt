@@ -1,0 +1,4 @@
+the body: the reason
+the body of a clone: the reason
+the body of a clone of a Response that is kept: the reason
+the Response is kept: true

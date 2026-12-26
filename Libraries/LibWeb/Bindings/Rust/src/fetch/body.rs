@@ -40,6 +40,7 @@ use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::file_api::blob::Blob;
 use crate::file_api::file::File;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, StartAlgorithm};
+use crate::streams::cpp::SharedBytes;
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_stream::{
     ReadableStream, create_readable_stream, is_readable_stream_locked, readable_stream_close,
@@ -423,6 +424,16 @@ impl IncrementalRead {
         //          where possible.
         // SAFETY: Copying the bytes neither runs script nor allocates a cell.
         let bytes = unsafe { BufferSource::TypedArray(array).with_bytes(<[u8]>::to_vec) };
+        Self::process_chunk(this, vm, bytes);
+    }
+
+    /// The chunk steps, given what would be the bytes of a new Uint8Array.
+    pub(crate) fn shared_bytes_steps(this: Gc<EmbedderCell<Self>>, vm: &Vm, bytes: &SharedBytes) {
+        Self::process_chunk(this, vm, bytes.as_slice().to_vec());
+    }
+
+    fn process_chunk(this: Gc<EmbedderCell<Self>>, vm: &Vm, bytes: Vec<u8>) {
+        let task_destination = this.task_destination_realm.global_object();
         let bytes = ProcessBodyBytes {
             bytes: Rc::new(RefCell::new(bytes)),
         };

@@ -78,8 +78,8 @@ void web_html_object_element_fetch(Node* node, void const* raw_url, u64 fetch_id
         if (response->type() == Fetch::Infrastructure::Response::Type::Opaque || response->type() == Fetch::Infrastructure::Response::Type::OpaqueRedirect)
             response = response->unsafe_response();
 
-        auto on_data_read = GC::create_function(GC::Heap::the(), GC::captures(object, response, fetch_id), [](auto& object, auto& response, auto fetch_id, ByteBuffer data) {
-            resource_did_load(object, fetch_id, response, data);
+        auto on_data_read = GC::create_function(GC::Heap::the(), GC::captures(object, response, fetch_id), [](auto& object, auto& response, auto fetch_id, Core::ImmutableBytes data) {
+            resource_did_load(object, fetch_id, response, data.bytes());
         });
         auto on_error = GC::create_function(GC::Heap::the(), GC::captures(object, fetch_id), [](auto& object, auto fetch_id, Streams::StreamError) {
             rust_html_object_element_resource_did_fail(&object, fetch_id);

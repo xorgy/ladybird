@@ -8,12 +8,16 @@
 #pragma once
 
 #include <AK/Forward.h>
+#include <LibCore/ImmutableBytes.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Streams/Algorithms.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Bindings/ReadableStream.h>
+
+GC_UNTRACED_CAPTURE(Core::ImmutableBytes);
 
 namespace Web::Streams {
 
@@ -74,6 +78,8 @@ public:
     // ReadableByteStreamControllerEnqueue on the stream's controller, a ReadableByteStreamController, with a chunk of
     // the bytes.
     WebIDL::ExceptionOr<void> enqueue_bytes(ReadonlyBytes);
+    // The stream shares the bytes, and copies them only for a reader that has them as an ArrayBuffer.
+    WebIDL::ExceptionOr<void> enqueue_bytes(Core::ImmutableBytes const&);
 
     // The byte length of https://streams.spec.whatwg.org/#readablestream-current-byob-request-view, if the stream,
     // which is set up with byte reading support, has one.
@@ -83,7 +89,7 @@ public:
     // NB: The stream is set up with byte reading support, and the caller removes the pulled bytes from its own buffer,
     //     having sized them by the current BYOB request view. If this throws, errors the stream with the exception if it is
     //     readable and returns false.
-    [[nodiscard]] bool pull_from_bytes_or_error_if_readable(ReadonlyBytes);
+    [[nodiscard]] bool pull_from_bytes_or_error_if_readable(Core::ImmutableBytes const&);
 
     // https://streams.spec.whatwg.org/#readablestream-close
     void close();

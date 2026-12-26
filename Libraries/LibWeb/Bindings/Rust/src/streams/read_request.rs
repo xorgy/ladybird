@@ -8,13 +8,13 @@
 //! https://streams.spec.whatwg.org/#read-into-request: one variant for each place that defines one, holding what its
 //! steps refer to. The steps of a variant are next to the algorithm that defines them.
 
-use libjs_rust::api::{EmbedderCell, Gc, Trace, Value, Vm};
+use libjs_rust::api::{ArrayBuffer, ArrayBufferShared, EmbedderCell, Gc, Must, Realm, Trace, Value, Vm, construct};
 
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{IteratorResult, StoredPromise};
 use crate::fetch::body::IncrementalRead;
 use crate::fetch::fetching::ResponseBodyForwarding;
-use crate::streams::cpp::CppReadRequest;
+use crate::streams::cpp::{CppReadRequest, SharedBytes};
 use crate::streams::readable_stream::async_iterator_read_request_steps;
 use crate::streams::readable_stream_default_reader::{ReadLoop, ReadableStreamDefaultReader};
 use crate::streams::readable_stream_pipe_to::PipeTo;
@@ -52,6 +52,34 @@ pub(crate) enum ReadRequest {
 }
 
 impl ReadRequest {
+    /// The chunk steps, given what would be the bytes of a new Uint8Array in `realm`, which is made only for the steps that
+    /// can hand it to script.
+    pub(crate) fn shared_bytes_steps(&self, vm: &Vm, realm: Gc<Realm>, bytes: SharedBytes) {
+        match self {
+            Self::ReadLoop(read_loop) => ReadLoop::shared_bytes_steps(*read_loop, vm, bytes),
+            Self::Cpp(read_request) => read_request.shared_bytes_steps(&bytes),
+            Self::IncrementallyRead(read) => IncrementalRead::shared_bytes_steps(*read, vm, &bytes),
+            Self::ForwardResponseBody { forwarding, promise } => {
+                forwarding.read_request_shared_bytes_steps(vm, *promise, bytes);
+            }
+            Self::DefaultReaderRead(_)
+            | Self::AsyncIterator { .. }
+            | Self::DefaultTee(_)
+            | Self::ByteTee(_)
+            | Self::PipeTo(_) => {
+                let buffer = ArrayBuffer::create_from_bytes(vm, realm, bytes.as_slice(), ArrayBufferShared::No);
+                let view = construct(
+                    vm,
+                    realm.intrinsics().uint8_array_constructor(vm),
+                    &[Value::from_object(buffer)],
+                    None,
+                )
+                .must();
+                self.chunk_steps(vm, Value::from_object(view));
+            }
+        }
+    }
+
     // chunk steps, given chunk
     pub(crate) fn chunk_steps(&self, vm: &Vm, chunk: Value) {
         match self {

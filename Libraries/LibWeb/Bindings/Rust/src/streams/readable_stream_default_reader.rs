@@ -19,7 +19,7 @@ use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::fetch::body::FullyReadSteps;
-use crate::streams::cpp::{CppBytesSteps, CppFailureSteps, CppReadRequest};
+use crate::streams::cpp::{CppBytesSteps, CppFailureSteps, CppReadRequest, SharedBytes};
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_byte_stream_controller::ReadableByteStreamController;
 use crate::streams::readable_stream::{
@@ -194,7 +194,7 @@ impl ReadableStreamDefaultReader {
         let read_request = READ_LOOP_CLASS.allocate(vm, |_| ReadLoop {
             realm,
             reader,
-            bytes: core::cell::RefCell::new(Vec::new()),
+            bytes: core::cell::RefCell::new(ReadBytes::Copied(Vec::new())),
             steps,
         });
 
@@ -255,11 +255,14 @@ pub(crate) enum ReadAllBytesSteps {
 
 impl ReadAllBytesSteps {
     // successSteps, which is an algorithm accepting a byte sequence
-    fn call_success_steps(&self, vm: &Vm, bytes: Vec<u8>) {
+    fn call_success_steps(&self, vm: &Vm, bytes: ReadBytes) {
         match self {
-            Self::Cpp { success_steps, .. } => success_steps.call(&bytes),
-            Self::FullyRead(steps) => steps.success_steps(vm, bytes),
-            Self::IntoPromise(steps) => steps.success_steps(vm, bytes),
+            Self::Cpp { success_steps, .. } => success_steps.call(match bytes {
+                ReadBytes::Shared(bytes) => bytes,
+                ReadBytes::Copied(bytes) => SharedBytes::copy_of(&bytes),
+            }),
+            Self::FullyRead(steps) => steps.success_steps(vm, bytes.into_vec()),
+            Self::IntoPromise(steps) => steps.success_steps(vm, bytes.into_vec()),
         }
     }
 
@@ -273,6 +276,48 @@ impl ReadAllBytesSteps {
     }
 }
 
+/// The byte sequence of a read-loop. Bytes that the stream shares stay as they are while they are all in one storage.
+enum ReadBytes {
+    Shared(SharedBytes),
+    Copied(Vec<u8>),
+}
+
+impl ReadBytes {
+    fn append(&mut self, bytes: &[u8]) {
+        if let Self::Shared(shared) = self {
+            let mut copied = Vec::with_capacity(shared.as_slice().len() + bytes.len());
+            copied.extend_from_slice(shared.as_slice());
+            *self = Self::Copied(copied);
+        }
+        let Self::Copied(copied) = self else {
+            unreachable!("the bytes were just copied");
+        };
+        copied.extend_from_slice(bytes);
+    }
+
+    fn append_shared(&mut self, bytes: SharedBytes) {
+        if let Self::Copied(copied) = self
+            && copied.is_empty()
+        {
+            *self = Self::Shared(bytes);
+            return;
+        }
+        if let Self::Shared(shared) = self
+            && shared.append_if_adjacent(&bytes)
+        {
+            return;
+        }
+        self.append(bytes.as_slice());
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Shared(shared) => shared.as_slice().to_vec(),
+            Self::Copied(copied) => copied,
+        }
+    }
+}
+
 /// The state of a read-loop, https://streams.spec.whatwg.org/#read-loop, whose read request reads the next chunk with
 /// the same state.
 #[derive(Trace)]
@@ -280,7 +325,7 @@ pub(crate) struct ReadLoop {
     realm: Gc<Realm>,
     reader: Ref<ReadableStreamDefaultReader>,
     #[gc(untraced)]
-    bytes: core::cell::RefCell<Vec<u8>>,
+    bytes: core::cell::RefCell<ReadBytes>,
     steps: ReadAllBytesSteps,
 }
 
@@ -310,7 +355,7 @@ impl ReadLoop {
         //     a view onto an SAB with no conversion having had the chance to reject one. So, use with_bytes() to read
         //     it through — rather than handing over a pointer into memory that another agent can be writing.
         // SAFETY: Appending the bytes to bytes neither runs script nor allocates a cell.
-        unsafe { BufferSource::TypedArray(array).with_bytes(|bytes| this.bytes.borrow_mut().extend_from_slice(bytes)) };
+        unsafe { BufferSource::TypedArray(array).with_bytes(|bytes| this.bytes.borrow_mut().append(bytes)) };
 
         // FIXME: As the spec suggests, implement this non-recursively - instead of directly. It is not too big of a
         //        deal currently as we enqueue the entire blob buffer in one go, meaning that we only recurse a single
@@ -320,10 +365,16 @@ impl ReadLoop {
         readable_stream_default_reader_read(vm, this.reader, ReadRequest::ReadLoop(this));
     }
 
+    /// The chunk steps, given what would be the bytes of a new Uint8Array.
+    pub(crate) fn shared_bytes_steps(this: Gc<EmbedderCell<Self>>, vm: &Vm, bytes: SharedBytes) {
+        this.bytes.borrow_mut().append_shared(bytes);
+        readable_stream_default_reader_read(vm, this.reader, ReadRequest::ReadLoop(this));
+    }
+
     // close steps
     pub(crate) fn close_steps(&self, vm: &Vm) {
         // 1. Call successSteps with bytes.
-        let bytes = core::mem::take(&mut *self.bytes.borrow_mut());
+        let bytes = self.bytes.replace(ReadBytes::Copied(Vec::new()));
         self.steps.call_success_steps(vm, bytes);
     }
 

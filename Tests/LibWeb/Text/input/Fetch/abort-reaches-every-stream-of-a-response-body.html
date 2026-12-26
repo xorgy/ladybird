@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // Aborting a fetch errors the body of its response with the reason, also for script that kept only the stream.
+    promiseTest(async () => {
+        const server = httpTestServer();
+        const url = await server.createEcho("GET", `/abort-without-response-${crypto.randomUUID()}`, {
+            status: 200,
+            headers: {
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",
+                "Content-Type": "application/octet-stream",
+            },
+            body: "x".repeat(3000000),
+        });
+        const test = async (name, keep) => {
+            const controller = new AbortController();
+            const weakResponses = [];
+            const kept = await (async () => {
+                const response = await fetch(url, { signal: controller.signal });
+                weakResponses.push(new WeakRef(response));
+                return keep(response);
+            })();
+            await collectGarbageUntilCleared(weakResponses, 30);
+            controller.abort("the reason");
+            const reader = kept.getReader();
+            try {
+                await reader.read();
+                println(`${name}: read`);
+            } catch (error) {
+                println(`${name}: ${error}`);
+            }
+        };
+        await test("the body", response => response.body);
+        await test("the body of a clone", response => response.clone().body);
+        let response;
+        await test("the body of a clone of a Response that is kept", original => (response = original).clone().body);
+        println(`the Response is kept: ${response.ok}`);
+    });
+</script>

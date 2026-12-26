@@ -26,6 +26,7 @@ use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValu
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm};
+use crate::streams::cpp::SharedBytes;
 use crate::streams::cross_realm_transform::{
     create_entangled_ports, deserialize_message_port, serialize_message_port, set_up_cross_realm_transform_readable,
     set_up_cross_realm_transform_writable,
@@ -34,9 +35,10 @@ use crate::streams::queuing_strategy::{QueuingStrategy, extract_high_water_mark,
 use crate::streams::read_request::{ReadIntoRequest, ReadRequest};
 use crate::streams::readable_byte_stream_controller::{
     ReadableByteStreamController, readable_byte_stream_controller_close, readable_byte_stream_controller_enqueue,
-    readable_byte_stream_controller_enqueue_native_bytes, readable_byte_stream_controller_error,
-    readable_byte_stream_controller_get_byob_request, readable_byte_stream_controller_respond,
-    set_up_readable_byte_stream_controller, set_up_readable_byte_stream_controller_from_underlying_source,
+    readable_byte_stream_controller_enqueue_native_bytes, readable_byte_stream_controller_enqueue_shared_bytes,
+    readable_byte_stream_controller_error, readable_byte_stream_controller_get_byob_request,
+    readable_byte_stream_controller_respond, set_up_readable_byte_stream_controller,
+    set_up_readable_byte_stream_controller_from_underlying_source,
 };
 use crate::streams::readable_stream_byob_reader::{ReadableStreamBYOBReader, set_up_readable_stream_byob_reader};
 use crate::streams::readable_stream_default_controller::{
@@ -759,6 +761,17 @@ impl ReadableStream {
         })
     }
 
+    /// ReadableStreamEnqueue with what would be the bytes of a new Uint8Array, for a stream with a
+    /// ReadableByteStreamController, https://streams.spec.whatwg.org/#readablestream-enqueue
+    pub(crate) fn enqueue_shared_bytes(this: Ref<Self>, vm: &Vm, bytes: SharedBytes) -> WebIdlResult<()> {
+        this.with_context(vm, |cx| {
+            let Some(ReadableStreamController::ReadableByteStreamController(controller)) = this.controller() else {
+                panic!("bytes are enqueued into a stream with a ReadableByteStreamController");
+            };
+            readable_byte_stream_controller_enqueue_shared_bytes(cx, controller, bytes)
+        })
+    }
+
     // https://streams.spec.whatwg.org/#readablestream-enqueue
     pub(crate) fn enqueue(this: Ref<Self>, vm: &Vm, chunk: Value) -> WebIdlResult<()> {
         this.with_context(vm, |cx| {
@@ -810,6 +823,20 @@ impl ReadableStream {
 
     // https://streams.spec.whatwg.org/#readablestream-pull-from-bytes
     pub(crate) fn pull_from_bytes(this: Ref<Self>, vm: &Vm, bytes: &[u8]) -> WebIdlResult<()> {
+        Self::pull_from_bytes_that_may_be_shared(this, vm, bytes, None)
+    }
+
+    /// pull_from_bytes() with bytes that the stream can share.
+    pub(crate) fn pull_from_shared_bytes(this: Ref<Self>, vm: &Vm, bytes: SharedBytes) -> WebIdlResult<()> {
+        Self::pull_from_bytes_that_may_be_shared(this, vm, bytes.as_slice(), Some(&bytes))
+    }
+
+    fn pull_from_bytes_that_may_be_shared(
+        this: Ref<Self>,
+        vm: &Vm,
+        bytes: &[u8],
+        shared: Option<&SharedBytes>,
+    ) -> WebIdlResult<()> {
         this.with_context(vm, |cx| {
             // 1. Assert: stream.[[controller]] implements ReadableByteStreamController.
             let Some(ReadableStreamController::ReadableByteStreamController(controller)) = this.controller() else {
@@ -851,7 +878,12 @@ impl ReadableStream {
                 // 1. Set view to the result of creating a Uint8Array from pulled in stream’s relevant Realm.
                 // 2. Perform ? ReadableByteStreamControllerEnqueue(stream.[[controller]], view).
                 // NB: The bytes are enqueued without the view, which nothing could observe.
-                readable_byte_stream_controller_enqueue_native_bytes(cx, controller, pulled)?;
+                match shared {
+                    Some(shared) => {
+                        readable_byte_stream_controller_enqueue_shared_bytes(cx, controller, shared.clone())?;
+                    }
+                    None => readable_byte_stream_controller_enqueue_native_bytes(cx, controller, pulled)?,
+                }
             }
 
             Ok(())
@@ -1411,6 +1443,23 @@ pub(crate) fn readable_stream_fulfill_read_into_request(
     else {
         read_into_request.chunk_steps(vm, chunk);
     }
+}
+
+/// ReadableStreamFulfillReadRequest with done false, given what would be the bytes of a new Uint8Array in `realm`,
+/// https://streams.spec.whatwg.org/#readable-stream-fulfill-read-request
+pub(crate) fn readable_stream_fulfill_read_request_with_shared_bytes(
+    vm: &Vm,
+    stream: Ref<ReadableStream>,
+    realm: Gc<Realm>,
+    bytes: SharedBytes,
+) {
+    let Some(ReadableStreamReader::ReadableStreamDefaultReader(reader)) = stream.reader() else {
+        return;
+    };
+    let Some(read_request) = reader.take_first_read_request(vm) else {
+        return;
+    };
+    read_request.shared_bytes_steps(vm, realm, bytes);
 }
 
 // https://streams.spec.whatwg.org/#readable-stream-fulfill-read-request

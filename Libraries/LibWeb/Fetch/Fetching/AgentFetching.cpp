@@ -313,6 +313,7 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
     if (request.is_subresource_request()) {
         // 1. Let record be a new fetch record whose request is request and controller is fetchParams’s controller.
         auto record = Infrastructure::FetchRecord::create(request, controller);
+        controller->set_fetch_record(record);
 
         // 2. Append record to request’s client’s fetch group’s fetch records.
         // AD-HOC: A client another process hosts has its fetch group there.
@@ -645,10 +646,12 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
         GC::Ptr<GC::Function<void(HighResolutionTime::DOMHighResTimeStamp)>> network_completion_steps;
         auto observes_fetches = HTML::surrounding_agent().network_activity_observers->observes_fetches();
         if (request->initiator_type().has_value() || (observes_fetches && !request->is_navigation_request())) {
-            network_completion_steps = GC::create_function(GC::Heap::the(), GC::captures(controller, response_view, agent_timing_info, setup_report_timing_steps, report_timing_if_appropriate), [](auto& controller, auto& response_view, auto& agent_timing_info, auto& setup_report_timing_steps, auto& report_timing_if_appropriate, HighResolutionTime::DOMHighResTimeStamp unsafe_end_time) {
+            // NB: The controller keeps these steps until the body ends, which it may not do before it is read, so they do
+            //     not keep the body's stream.
+            network_completion_steps = GC::create_function(GC::Heap::the(), GC::captures(controller, response_view->record(), agent_timing_info, setup_report_timing_steps, report_timing_if_appropriate), [](auto& controller, auto& response, auto& agent_timing_info, auto& setup_report_timing_steps, auto& report_timing_if_appropriate, HighResolutionTime::DOMHighResTimeStamp unsafe_end_time) {
                 setup_report_timing_steps->function()(unsafe_end_time);
                 report_timing_if_appropriate->function()();
-                report_response_completed_to_observers(controller, *response_view->record()->unsafe_response(), *agent_timing_info);
+                report_response_completed_to_observers(controller, *response->unsafe_response(), *agent_timing_info);
             });
         }
         // NB: Only a channel still being written at the handover has a delivery id, which its EndOfBody carries.
@@ -736,7 +739,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
     if (algorithms->process_response_consume_body()) {
         // 1. Let processBody given nullOrBytes be this step: run fetchParams’s process response consume body given
         //    response and nullOrBytes.
-        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(algorithms, internal_response, response_view), [](auto& algorithms, auto& internal_response, auto& response_view, ByteBuffer bytes) {
+        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(algorithms, internal_response, response_view), [](auto& algorithms, auto& internal_response, auto& response_view, Core::ImmutableBytes bytes) {
             if (auto body = internal_response->body(); body.has_value()) {
                 if (auto source = body->source(); source.has_value()) {
                     algorithms->process_response_consume_body()->function()(response_view, *source);
@@ -750,7 +753,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
                     return;
                 }
             }
-            algorithms->process_response_consume_body()->function()(response_view, Core::ImmutableBytes::adopt(move(bytes)));
+            algorithms->process_response_consume_body()->function()(response_view, move(bytes));
         });
 
         // 2. Let processBodyError be this step: run fetchParams’s process response consume body given response and
@@ -785,7 +788,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
         else if (read_body_in_parallel) {
             HTML::TemporaryExecutionContext const execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
-            auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(process_body, process_response_end_of_body), [](auto& process_body, auto& process_response_end_of_body, ByteBuffer bytes) {
+            auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(process_body, process_response_end_of_body), [](auto& process_body, auto& process_response_end_of_body, Core::ImmutableBytes bytes) {
                 // NB: processResponseEndOfBody runs first, as step 8's flush algorithm would have: It sets up the fetch
                 //     controller's report timing steps, which the caller may invoke as soon as processBody has run.
                 process_response_end_of_body->function()();

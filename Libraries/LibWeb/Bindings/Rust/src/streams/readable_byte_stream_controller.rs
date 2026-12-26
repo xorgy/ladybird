@@ -26,13 +26,15 @@ use crate::streams::abstract_operations::{
     can_copy_data_block_bytes_buffer, can_transfer_array_buffer, transfer_array_buffer,
 };
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, StartAlgorithm};
+use crate::streams::cpp::SharedBytes;
 use crate::streams::read_request::{ReadIntoRequest, ReadRequest};
 use crate::streams::readable_stream::{
     ReadableStream, ReadableStreamReader, ReadableStreamState, complete_rendering_pending_stream,
     is_readable_stream_locked, readable_stream_add_read_into_request, readable_stream_add_read_request,
     readable_stream_close, readable_stream_error, readable_stream_fulfill_read_into_request,
-    readable_stream_fulfill_read_request, readable_stream_get_num_read_into_requests,
-    readable_stream_get_num_read_requests, readable_stream_has_byob_reader, readable_stream_has_default_reader,
+    readable_stream_fulfill_read_request, readable_stream_fulfill_read_request_with_shared_bytes,
+    readable_stream_get_num_read_into_requests, readable_stream_get_num_read_requests, readable_stream_has_byob_reader,
+    readable_stream_has_default_reader,
 };
 use crate::streams::readable_stream_byob_request::ReadableStreamBYOBRequest;
 use crate::streams::underlying_source::{ReadableStreamController, UnderlyingSource};
@@ -84,11 +86,19 @@ impl EmbedderValue for PullIntoDescriptor {
 
 pub(crate) type PullIntoDescriptorRef = Gc<EmbedderCell<PullIntoDescriptor>>;
 
+/// The buffer of a readable byte stream queue entry. Bytes that C++ gave to the stream become an ArrayBuffer only for a
+/// reader that needs one, which nothing can observe.
+#[derive(Clone, Trace)]
+pub(crate) enum QueuedBuffer {
+    ArrayBuffer(Gc<ArrayBuffer>),
+    Shared(#[gc(untraced)] SharedBytes),
+}
+
 /// A readable byte stream queue entry, https://streams.spec.whatwg.org/#readable-byte-stream-queue-entry
 #[derive(Clone, Trace)]
 pub(crate) struct ReadableByteStreamQueueEntry {
     // https://streams.spec.whatwg.org/#readable-byte-stream-queue-entry-buffer
-    pub(crate) buffer: Gc<ArrayBuffer>,
+    pub(crate) buffer: QueuedBuffer,
     // https://streams.spec.whatwg.org/#readable-byte-stream-queue-entry-byte-offset
     #[gc(untraced)]
     pub(crate) byte_offset: u64,
@@ -131,7 +141,35 @@ pub(crate) struct ReadableByteStreamController {
     stream: RecordedCell<Option<Ref<ReadableStream>>>,
 }
 
-impl Wrappable for ReadableByteStreamController {}
+impl Wrappable for ReadableByteStreamController {
+    const OWNS_EXTERNAL_MEMORY: bool = true;
+
+    /// The bytes that C++ gave to the stream and that wait to be read. An ArrayBuffer in the queue counts its own.
+    fn external_memory_size(&self) -> usize {
+        self.queue
+            .borrow()
+            .iter()
+            .map(|entry| entry.buffer.external_memory_size())
+            .sum()
+    }
+}
+
+impl QueuedBuffer {
+    fn external_memory_size(&self) -> usize {
+        match self {
+            Self::ArrayBuffer(_) => 0,
+            Self::Shared(bytes) => bytes.external_memory_size(),
+        }
+    }
+
+    /// Takes the bytes off what waits for a collection as they leave the queue: what is made of them counts itself.
+    fn uncount(&self, vm: &Vm) {
+        let external_memory_size = self.external_memory_size();
+        if external_memory_size != 0 {
+            vm.heap().did_free_patient_external_memory(external_memory_size);
+        }
+    }
+}
 
 impl ReadableByteStreamController {
     pub(crate) fn new(_: &DeferGc<'_>) -> Self {
@@ -601,7 +639,7 @@ pub(crate) fn readable_byte_stream_controller_convert_pull_into_descriptor(
 fn readable_byte_stream_controller_enqueue_transferred_buffer(
     cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
-    transferred_buffer: Gc<ArrayBuffer>,
+    transferred_buffer: QueuedBuffer,
     byte_offset: u64,
     byte_length: u64,
 ) -> WebIdlResult<()> {
@@ -670,21 +708,29 @@ fn readable_byte_stream_controller_enqueue_transferred_buffer(
                 readable_byte_stream_controller_shift_pending_pull_into(vm, controller);
             }
 
-            // 3. Let transferredView be ! Construct(%Uint8Array%, « transferredBuffer, byteOffset, byteLength »).
-            let transferred_view = construct(
-                vm,
-                cx.realm().intrinsics().uint8_array_constructor(vm),
-                &[
-                    Value::from_object(transferred_buffer),
-                    Value::from_f64(byte_offset as f64),
-                    Value::from_f64(byte_length as f64),
-                ],
-                None,
-            )
-            .must();
+            match transferred_buffer {
+                QueuedBuffer::ArrayBuffer(transferred_buffer) => {
+                    // 3. Let transferredView be ! Construct(%Uint8Array%, « transferredBuffer, byteOffset, byteLength »).
+                    let transferred_view = construct(
+                        vm,
+                        cx.realm().intrinsics().uint8_array_constructor(vm),
+                        &[
+                            Value::from_object(transferred_buffer),
+                            Value::from_f64(byte_offset as f64),
+                            Value::from_f64(byte_length as f64),
+                        ],
+                        None,
+                    )
+                    .must();
 
-            // 4. Perform ! ReadableStreamFulfillReadRequest(stream, transferredView, false).
-            readable_stream_fulfill_read_request(vm, stream, Value::from_object(transferred_view), false);
+                    // 4. Perform ! ReadableStreamFulfillReadRequest(stream, transferredView, false).
+                    readable_stream_fulfill_read_request(vm, stream, Value::from_object(transferred_view), false);
+                }
+                QueuedBuffer::Shared(bytes) => {
+                    // NB: Shared bytes are enqueued whole.
+                    readable_stream_fulfill_read_request_with_shared_bytes(vm, stream, cx.realm(), bytes);
+                }
+            }
         }
     }
     // 10. Otherwise, if ! ReadableStreamHasBYOBReader(stream) is true,
@@ -775,7 +821,7 @@ pub(crate) fn readable_byte_stream_controller_enqueue(
     readable_byte_stream_controller_enqueue_transferred_buffer(
         cx,
         controller,
-        transferred_buffer,
+        QueuedBuffer::ArrayBuffer(transferred_buffer),
         byte_offset,
         byte_length,
     )
@@ -798,6 +844,22 @@ pub(crate) fn readable_byte_stream_controller_enqueue_native_bytes(
     // OPTIMIZATION: Native byte producers have no observable chunk object to detach, so enter the enqueue algorithm
     //               after the TransferArrayBuffer step with an already-owned ArrayBuffer.
     let transferred_buffer = ArrayBuffer::create_from_bytes(cx.vm(), cx.realm(), bytes, ArrayBufferShared::No);
+    let transferred_buffer = QueuedBuffer::ArrayBuffer(transferred_buffer);
+    readable_byte_stream_controller_enqueue_transferred_buffer(cx, controller, transferred_buffer, 0, byte_length)
+}
+
+/// readable_byte_stream_controller_enqueue_native_bytes() with bytes that the stream can share.
+pub(crate) fn readable_byte_stream_controller_enqueue_shared_bytes(
+    cx: &BrandedCallContext<'_>,
+    controller: Ref<ReadableByteStreamController>,
+    bytes: SharedBytes,
+) -> WebIdlResult<()> {
+    let stream = controller.stream();
+    if controller.close_requested() || stream.state() != ReadableStreamState::Readable {
+        return Ok(());
+    }
+    let byte_length = bytes.as_slice().len() as u64;
+    let transferred_buffer = QueuedBuffer::Shared(bytes);
     readable_byte_stream_controller_enqueue_transferred_buffer(cx, controller, transferred_buffer, 0, byte_length)
 }
 
@@ -805,10 +867,12 @@ pub(crate) fn readable_byte_stream_controller_enqueue_native_bytes(
 pub(crate) fn readable_byte_stream_controller_enqueue_chunk_to_queue(
     vm: &Vm,
     controller: Ref<ReadableByteStreamController>,
-    buffer: Gc<ArrayBuffer>,
+    buffer: QueuedBuffer,
     byte_offset: u64,
     byte_length: u64,
 ) {
+    let external_memory_size = buffer.external_memory_size();
+
     // 1. Append a new readable byte stream queue entry with buffer buffer, byte offset byteOffset, and byte length
     //    byteLength to controller.[[queue]].
     controller.queue.borrow_mut(vm).push_back(ReadableByteStreamQueueEntry {
@@ -821,6 +885,10 @@ pub(crate) fn readable_byte_stream_controller_enqueue_chunk_to_queue(
     controller
         .queue_total_size
         .set(controller.queue_total_size.get() + byte_length as f64);
+
+    if external_memory_size != 0 {
+        vm.heap().did_allocate_patient_external_memory(external_memory_size);
+    }
 }
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerenqueueclonedchunktoqueue
@@ -847,6 +915,7 @@ pub(crate) fn readable_byte_stream_controller_enqueue_cloned_chunk_to_queue(
     };
 
     // 3. Perform ! ReadableByteStreamControllerEnqueueChunkToQueue(controller, cloneResult.[[Value]], 0, byteLength).
+    let clone_result = QueuedBuffer::ArrayBuffer(clone_result);
     readable_byte_stream_controller_enqueue_chunk_to_queue(cx.vm(), controller, clone_result, 0, byte_length);
     Ok(())
 }
@@ -994,29 +1063,38 @@ pub(crate) fn readable_byte_stream_controller_fill_pull_into_descriptor_from_que
         let descriptor_buffer = pull_into_descriptor.buffer.get();
 
         // 5. Let queueBuffer be headOfQueue’s buffer.
-        let queue_buffer = head_of_queue.buffer;
+        let queue_buffer = &head_of_queue.buffer;
 
         // 6. Let queueByteOffset be headOfQueue’s byte offset.
         let queue_byte_offset = head_of_queue.byte_offset;
 
-        // 7. Assert: ! CanCopyDataBlockBytes(descriptorBuffer, destStart, queueBuffer, queueByteOffset, bytesToCopy) is
-        //    true.
-        assert!(can_copy_data_block_bytes_buffer(
-            descriptor_buffer,
-            dest_start,
-            queue_buffer,
-            queue_byte_offset,
-            bytes_to_copy
-        ));
+        match queue_buffer {
+            QueuedBuffer::ArrayBuffer(queue_buffer) => {
+                // 7. Assert: ! CanCopyDataBlockBytes(descriptorBuffer, destStart, queueBuffer, queueByteOffset,
+                //    bytesToCopy) is true.
+                assert!(can_copy_data_block_bytes_buffer(
+                    descriptor_buffer,
+                    dest_start,
+                    *queue_buffer,
+                    queue_byte_offset,
+                    bytes_to_copy
+                ));
 
-        // 8. Perform ! CopyDataBlockBytes(descriptorBuffer.[[ArrayBufferData]], destStart,
-        //    queueBuffer.[[ArrayBufferData]], queueByteOffset, bytesToCopy).
-        head_of_queue.buffer.copy_data_to(
-            &descriptor_buffer,
-            head_of_queue.byte_offset as usize,
-            dest_start as usize,
-            bytes_to_copy as usize,
-        );
+                // 8. Perform ! CopyDataBlockBytes(descriptorBuffer.[[ArrayBufferData]], destStart,
+                //    queueBuffer.[[ArrayBufferData]], queueByteOffset, bytesToCopy).
+                queue_buffer.copy_data_to(
+                    &descriptor_buffer,
+                    queue_byte_offset as usize,
+                    dest_start as usize,
+                    bytes_to_copy as usize,
+                );
+            }
+            QueuedBuffer::Shared(bytes) => {
+                let start = queue_byte_offset as usize;
+                let bytes = &bytes.as_slice()[start..start + bytes_to_copy as usize];
+                descriptor_buffer.overwrite(dest_start as usize, bytes);
+            }
+        }
 
         {
             let mut queue = queue.borrow_mut(vm);
@@ -1024,7 +1102,9 @@ pub(crate) fn readable_byte_stream_controller_fill_pull_into_descriptor_from_que
             // 9. If headOfQueue’s byte length is bytesToCopy,
             if head_of_queue.byte_length == bytes_to_copy {
                 // 1. Remove queue[0].
-                queue.pop_front();
+                if let Some(entry) = queue.pop_front() {
+                    entry.buffer.uncount(vm);
+                }
             }
             // 10. Otherwise,
             else {
@@ -1085,6 +1165,7 @@ pub(crate) fn readable_byte_stream_controller_fill_read_request_from_queue(
         .borrow_mut(vm)
         .pop_front()
         .expect("a controller with bytes in its queue has a queue entry");
+    entry.buffer.uncount(vm);
 
     // 4. Set controller.[[queueTotalSize]] to controller.[[queueTotalSize]] − entry’s byte length.
     controller
@@ -1094,12 +1175,24 @@ pub(crate) fn readable_byte_stream_controller_fill_read_request_from_queue(
     // 5. Perform ! ReadableByteStreamControllerHandleQueueDrain(controller).
     readable_byte_stream_controller_handle_queue_drain(cx, controller);
 
+    let entry_buffer = match entry.buffer {
+        QueuedBuffer::ArrayBuffer(buffer) => buffer,
+        QueuedBuffer::Shared(bytes) if bytes.as_slice().len() as u64 == entry.byte_length => {
+            read_request.shared_bytes_steps(vm, cx.realm(), bytes);
+            return;
+        }
+        // NB: Reads into views of script took the start of these bytes.
+        QueuedBuffer::Shared(bytes) => {
+            ArrayBuffer::create_from_bytes(vm, cx.realm(), bytes.as_slice(), ArrayBufferShared::No)
+        }
+    };
+
     // 6. Let view be ! Construct(%Uint8Array%, « entry’s buffer, entry’s byte offset, entry’s byte length »).
     let view = construct(
         vm,
         cx.realm().intrinsics().uint8_array_constructor(vm),
         &[
-            Value::from_object(entry.buffer),
+            Value::from_object(entry_buffer),
             Value::from_f64(entry.byte_offset as f64),
             Value::from_f64(entry.byte_length as f64),
         ],

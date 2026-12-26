@@ -7,6 +7,7 @@
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
 #include <LibGC/Root.h>
+#include <LibGC/WeakInlines.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
@@ -28,8 +29,10 @@ Infrastructure::FetchController* web_fetch_body_stream_pull_source_cancel(BodySt
 
 GC_DEFINE_ALLOCATOR(BodyStreamPullSource);
 
-// Roots a pull source only while a wake is owed; tokens are never reused, and the consumer loop must outlive every
-// source with a wake owed.
+// Finds the pull source that a wake is owed to. It roots the source only while the wake is for something that can be
+// observed, like a read. A source that waits for nothing but the end of its body lives as long as the stream it belongs
+// to, so that the body of a response that nobody reads goes when the response does.
+// Tokens are never reused, and the consumer loop must outlive every source with a wake owed.
 class BodyStreamWakeRegistry {
 public:
     static BodyStreamWakeRegistry& the()
@@ -42,23 +45,40 @@ public:
 
     void arm(BodyStreamWakeToken token, BodyStreamPullSource& source)
     {
-        m_armed_sources.ensure(token, [&] { return GC::make_root(source); });
+        m_armed_sources.ensure(token, [&] { return GC::Weak { source }; });
     }
-    void disarm(BodyStreamWakeToken token) { m_armed_sources.remove(token); }
-    void disarm_all() { m_armed_sources.clear(); }
+    void set_rooted(BodyStreamWakeToken token, BodyStreamPullSource& source, bool rooted)
+    {
+        if (rooted)
+            m_rooted_sources.ensure(token, [&] { return GC::make_root(source); });
+        else
+            m_rooted_sources.remove(token);
+    }
+    void disarm(BodyStreamWakeToken token)
+    {
+        m_armed_sources.remove(token);
+        m_rooted_sources.remove(token);
+    }
+    void disarm_all()
+    {
+        m_armed_sources.clear();
+        m_rooted_sources.clear();
+    }
 
     void notify(BodyStreamWakeToken token, Engine::WakeTicket ticket)
     {
-        auto source = m_armed_sources.take(token);
-        if (!source.has_value())
+        auto armed_source = m_armed_sources.get(token);
+        if (!armed_source.has_value() || !armed_source->ptr())
             return;
-        if ((*source)->on_wake(ticket) == BodyStreamPullSource::WakeResult::StillAwaited)
-            m_armed_sources.set(token, source.release_value());
+        auto source = GC::make_root(*armed_source->ptr());
+        if (source->on_wake(ticket) == BodyStreamPullSource::WakeResult::Consumed)
+            disarm(token);
     }
 
 private:
     u64 m_next_token { 1 };
-    HashMap<BodyStreamWakeToken, GC::Root<BodyStreamPullSource>> m_armed_sources;
+    HashMap<BodyStreamWakeToken, GC::Weak<BodyStreamPullSource>> m_armed_sources;
+    HashMap<BodyStreamWakeToken, GC::Root<BodyStreamPullSource>> m_rooted_sources;
 };
 
 void disarm_all_body_stream_wakes()
@@ -88,6 +108,7 @@ BodyStreamPullSource::BodyStreamPullSource(GC::Ptr<Infrastructure::FetchControll
     : m_fetch_controller(fetch_controller)
     , m_stream(stream)
     , m_channel(move(channel))
+    , m_loop(Core::EventLoop::current_weak())
     , m_registry_token(wake_sink.registry_token())
 {
 }
@@ -101,6 +122,43 @@ void BodyStreamPullSource::visit_edges(Visitor& visitor)
     visitor.visit(m_stream);
     visitor.visit(m_pending_pull_promise);
     visitor.visit(m_on_resource_header);
+}
+
+// https://fetch.spec.whatwg.org/#fetch-elsewhere
+// The user agent may terminate an ongoing fetch if that termination is not observable through script.
+void BodyStreamPullSource::finalize()
+{
+    Base::finalize();
+    BodyStreamWakeRegistry::the().disarm(m_registry_token);
+    if (m_detached)
+        return;
+    // NB: The transport hears of this, which must not happen in the middle of a collection.
+    m_loop->deferred_invoke([channel = m_channel] { channel->abandon(); });
+}
+
+size_t BodyStreamPullSource::external_memory_size() const
+{
+    return m_channel->buffered_byte_count();
+}
+
+void BodyStreamPullSource::account_for_buffered_bytes()
+{
+    auto buffered_byte_count = m_channel->buffered_byte_count();
+    if (buffered_byte_count > m_accounted_byte_count)
+        heap().did_allocate_patient_external_memory(buffered_byte_count - m_accounted_byte_count);
+    m_accounted_byte_count = buffered_byte_count;
+}
+
+// A body that is longer than the buffer stops arriving once the buffer is full, and does not end until it is read.
+void BodyStreamPullSource::watch_for_full_buffer()
+{
+    if (!m_full_buffer_ticket.has_value())
+        m_full_buffer_ticket = arm_waiter(Engine::FetchByteChannel::BufferedAtLeast { m_channel->initial_credit() });
+}
+
+bool BodyStreamPullSource::must_live_until_woken() const
+{
+    return m_pull_ticket.has_value() || m_push_ticket.has_value() || m_resource_header_ticket.has_value();
 }
 
 // This implements the pullAlgorithm of HTTP-network fetch.
@@ -120,6 +178,7 @@ GC::Ref<WebIDL::Promise> BodyStreamPullSource::pull()
         if (auto push_ticket = exchange(m_push_ticket, {}); push_ticket.has_value())
             m_channel->disarm_waiter(*push_ticket);
         m_pull_ticket = arm_waiter(Engine::FetchByteChannel::BufferedAtLeast { 1 });
+        BodyStreamWakeRegistry::the().set_rooted(m_registry_token, *this, true);
     }
 
     // 3. Return promise.
@@ -135,6 +194,7 @@ GC::Ptr<Infrastructure::FetchController> BodyStreamPullSource::cancel()
     m_pull_ticket = {};
     m_push_ticket = {};
     m_resource_header_ticket = {};
+    m_full_buffer_ticket = {};
 
     // A pull promise created before the cancellation still settles, and so does a read of the resource header.
     if (auto promise = exchange(m_pending_pull_promise, nullptr))
@@ -153,6 +213,7 @@ Infrastructure::FetchController* web_fetch_body_stream_pull_source_cancel(BodySt
 void BodyStreamPullSource::watch_channel()
 {
     m_end_ticket = arm_waiter(Engine::FetchByteChannel::EndOnly {});
+    watch_for_full_buffer();
     push_while_paused();
 }
 
@@ -162,6 +223,7 @@ void BodyStreamPullSource::read_resource_header(Infrastructure::Body::ResourceHe
     VERIFY(!m_on_resource_header);
     m_on_resource_header = on_resource_header;
     m_resource_header_ticket = arm_waiter(Engine::FetchByteChannel::PrefixOf { Infrastructure::MAX_SNIFF_BYTES });
+    BodyStreamWakeRegistry::the().set_rooted(m_registry_token, *this, true);
 }
 
 // The channel kept the header from the moment its waiter was due, so a later error does not fail a complete one. A
@@ -206,10 +268,14 @@ BodyStreamPullSource::WakeResult BodyStreamPullSource::on_wake(Engine::WakeTicke
     } else if (ticket == m_resource_header_ticket) {
         m_resource_header_ticket = {};
         on_resource_header_wake(ticket);
+    } else if (ticket == m_full_buffer_ticket) {
+        m_full_buffer_ticket = {};
+        account_for_buffered_bytes();
     }
 
-    // The source stays rooted while any of its waiters is still owed a wake.
-    if (m_end_ticket.has_value() || m_pull_ticket.has_value() || m_push_ticket.has_value() || m_resource_header_ticket.has_value())
+    // The source stays armed while any of its waiters is still owed a wake.
+    BodyStreamWakeRegistry::the().set_rooted(m_registry_token, *this, must_live_until_woken());
+    if (m_end_ticket.has_value() || m_full_buffer_ticket.has_value() || must_live_until_woken())
         return WakeResult::StillAwaited;
     return WakeResult::Consumed;
 }
@@ -253,6 +319,7 @@ void BodyStreamPullSource::push_while_paused()
     if (!m_fetch_controller || m_fetch_controller->control_block().body_intent() != Engine::BodyIntent::SyncAccumulate)
         return;
     m_push_ticket = arm_waiter(Engine::FetchByteChannel::BufferedAtLeast { 1 });
+    BodyStreamWakeRegistry::the().set_rooted(m_registry_token, *this, true);
 }
 
 void BodyStreamPullSource::on_push_wake()
@@ -266,6 +333,8 @@ void BodyStreamPullSource::on_push_wake()
 // A pending pull or the push while paused carries the body's end itself.
 void BodyStreamPullSource::on_end_wake()
 {
+    // NB: Whatever is left is read later, if at all.
+    account_for_buffered_bytes();
     if (m_detached || m_pending_pull_promise || m_push_ticket.has_value())
         return;
     settle_without_reading();
@@ -331,17 +400,32 @@ void BodyStreamPullSource::drain_into_stream()
         return m_channel->take_all();
     }();
 
+    // NB: What the stream makes of the bytes is counted there.
+    if (auto accounted_byte_count = exchange(m_accounted_byte_count, 0))
+        heap().did_free_patient_external_memory(accounted_byte_count);
+    if (result.state.has<Engine::FetchByteChannel::Open>())
+        watch_for_full_buffer();
+
     // 1. Pull from bytes buffer into stream.
     if (!result.taken.is_empty()) {
         VERIFY(!m_on_resource_header);
         m_has_taken_bytes = true;
-        size_t byte_count = 0;
-        for (auto const& taken : result.taken)
-            byte_count += taken.size();
-        ByteBuffer bytes;
-        bytes.ensure_capacity(byte_count);
-        for (auto const& taken : result.taken)
-            bytes.append(taken.bytes());
+        // OPTIMIZATION: Slices that follow each other in one storage, as those of a body that arrives in a mapping do, are
+        //               one slice of it.
+        auto bytes = result.taken.first();
+        size_t joined = 1;
+        while (joined < result.taken.size() && bytes.append_if_adjacent(result.taken[joined]))
+            ++joined;
+        if (joined < result.taken.size()) {
+            size_t byte_count = 0;
+            for (auto const& taken : result.taken)
+                byte_count += taken.size();
+            ByteBuffer copied;
+            copied.ensure_capacity(byte_count);
+            for (auto const& taken : result.taken)
+                copied.append(taken.bytes());
+            bytes = Core::ImmutableBytes::adopt(move(copied));
+        }
         // A failed enqueue ends the whole body, erroring stream with the exception if it is readable.
         if (!m_stream->pull_from_bytes_or_error_if_readable(bytes)) {
             if (m_fetch_controller)

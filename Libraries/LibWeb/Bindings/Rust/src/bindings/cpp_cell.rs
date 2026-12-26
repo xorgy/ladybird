@@ -51,7 +51,7 @@ pub(crate) mod cpp_class {
     pub(crate) enum LocalNavigable {}
     /// A Fetch::Fetching::BodyStreamPullSource.
     pub(crate) enum BodyStreamPullSource {}
-    /// A GC::Function<void(ByteBuffer)>, a Streams::ReadableStreamDefaultReader::SuccessSteps.
+    /// A GC::Function<void(Core::ImmutableBytes)>, a Streams::ReadableStreamDefaultReader::SuccessSteps.
     pub(crate) enum BytesSteps {}
     /// A WebIDL::CallbackType, a cell of the bindings that C++ names as a GC::ForeignCell, see bindings::callback.
     pub(crate) enum CallbackType {}

@@ -40,10 +40,13 @@ GC::Ref<Body> Body::create_over_bytes(GC::Ref<Streams::ReadableStream> stream, C
     {
         HTML::TemporaryExecutionContext execution_context { stream->settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         stream->set_up_with_byte_reading_support();
+        // NB: These are the steps of extracting a byte sequence, without a copy of the bytes for the source of a body.
+        if (!bytes.is_empty())
+            MUST(stream->enqueue_bytes(bytes));
+        stream->close();
     }
-    auto extracted_body = byte_sequence_as_body(stream, bytes.bytes());
     auto resource_header = bytes.slice(0, min(bytes.size(), MAX_SNIFF_BYTES));
-    return GC::Heap::the().allocate<Body>(extracted_body->stream(), FetchBody {}, ReadResourceHeader { move(resource_header) });
+    return GC::Heap::the().allocate<Body>(stream, FetchBody {}, ReadResourceHeader { move(resource_header) });
 }
 
 GC::Ref<Body> Body::create_over_arriving_bytes(GC::Ref<Streams::ReadableStream> stream, ResourceHeaderReader reader)
@@ -133,8 +136,8 @@ void Body::fully_read(HTML::EnvironmentSettingsObject& settings_object, Web::Fet
         task_destination = HTML::ParallelQueue::create();
 
     // 2. Let successSteps given a byte sequence bytes be to queue a fetch task to run processBody given bytes, with taskDestination.
-    auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(process_body, task_destination), [](ProcessBodyCallback process_body, TaskDestination const& task_destination, ByteBuffer bytes) {
-        queue_fetch_task(task_destination, GC::create_function(GC::Heap::the(), GC::captures(process_body, move(bytes)), [](ProcessBodyCallback process_body, ByteBuffer& bytes) {
+    auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(process_body, task_destination), [](ProcessBodyCallback process_body, TaskDestination const& task_destination, Core::ImmutableBytes bytes) {
+        queue_fetch_task(task_destination, GC::create_function(GC::Heap::the(), GC::captures(process_body, move(bytes)), [](ProcessBodyCallback process_body, Core::ImmutableBytes& bytes) {
             process_body->function()(move(bytes));
         }));
     });

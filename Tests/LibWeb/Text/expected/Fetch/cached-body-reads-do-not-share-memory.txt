@@ -1,0 +1,10 @@
+first read: true
+chunks: true
+arrayBuffer: true
+tee, first branch: true
+tee, second branch: true
+clone: true
+cloned: true
+byob read, then the rest: true
+synchronous XHR: true
+last read: true

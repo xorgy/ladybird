@@ -101,7 +101,7 @@ private:
         Yes,
     };
 
-    void handle_successful_fetch(URL::URL const&, IsSVGImage, ByteBuffer data, bool image_data_is_cors_cross_origin);
+    void handle_successful_fetch(URL::URL const&, IsSVGImage, Core::ImmutableBytes const& data, bool image_data_is_cors_cross_origin);
     void handle_failed_fetch();
     void handle_stopped_fetch();
 

@@ -1,0 +1,7 @@
+short body: 0 of 5 responses left
+long body: 0 of 5 responses left
+long body with a signal: 0 of 5 responses left
+long body, read once: 0 of 5 responses left
+long body, cloned: 0 of 5 responses left
+transfers left: 0
+signal aborted: false

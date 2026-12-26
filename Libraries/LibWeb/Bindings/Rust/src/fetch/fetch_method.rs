@@ -71,14 +71,21 @@ pub(crate) fn give_request_origin_of_wrapper_world(vm: &Vm, request: &CppRequest
 
 /// The state of a call of fetch() that its processResponse and its abort steps share.
 #[derive(Trace)]
+///
+/// NB: The signal of the request keeps this for as long as it can abort, and the fetch controller for as long as the
+///     network works on the response, which is until its body is read if that is long. So this keeps neither the response
+///     nor its body, nor the promise once that is resolved with the response.
 struct FetchCall {
-    promise: StoredPromise,
+    /// None once it is resolved, after which rejecting it does nothing.
+    promise: RecordedCell<Option<StoredPromise>>,
     request_object: Ref<Request>,
     /// The request that LibFetch's C++ fetch engine fetches, which it changes as it fetches it.
     #[gc(untraced)]
     request: CppRequest,
     relevant_realm: Gc<Realm>,
-    response_object: RecordedCell<Option<Ref<Response>>>,
+    response_object: RecordedOnceCell<GcWeak<EmbedderCell<Wrapped<Response>>>>,
+    /// The stream of the response's body, which script can keep without the Response object.
+    response_body_stream: RecordedOnceCell<GcWeak<EmbedderCell<Wrapped<ReadableStream>>>>,
     controller: RecordedOnceCell<CppFetchController>,
     #[gc(untraced)]
     locally_aborted: Cell<bool>,
@@ -188,6 +195,18 @@ impl FetchCall {
         self.request_object.associated_body()
     }
 
+    /// The streams that an abort errors, of those that something can still reach: that of the body of responseObject, and
+    /// that of the body the network gave.
+    /// NB: They differ once the Response was cloned, which gives its body another stream. HTTP-network fetch errors the
+    ///     stream it made with the abort reason, which reaches the body of the clone too.
+    fn response_body_streams(&self) -> [Option<Ref<ReadableStream>>; 2] {
+        let response_object = self.response_object.get().and_then(GcWeak::get);
+        [
+            response_object.and_then(|response_object| response_object.associated_body().map(CppBody::stream)),
+            self.response_body_stream.get().and_then(GcWeak::get),
+        ]
+    }
+
     fn controller(&self) -> &CppFetchController {
         self.controller
             .get()
@@ -222,7 +241,7 @@ impl FetchCall {
         };
         let weak_stream_of =
             |body: Option<&CppBody>| body.map_or_else(GcWeak::null, |body| GcWeak::new(vm.heap(), body.stream()));
-        let response_object = self.response_object.get();
+        let response_object = self.response_object.get().and_then(GcWeak::get);
         let request_stream = weak_stream_of(request_body);
         let response_stream = weak_stream_of(
             response_object
@@ -259,9 +278,9 @@ pub(crate) fn fetch(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, request_o
         // 1. Abort the fetch() call with p, request, null, and requestObject’s signal’s abort reason.
         abort_the_fetch_call(
             vm,
-            promise,
+            Some(promise),
             request_object.associated_body(),
-            None,
+            [None, None],
             signal.reason().raw(),
         );
 
@@ -282,11 +301,12 @@ pub(crate) fn fetch(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, request_o
     // 10. Let controller be null.
     let request = materialize(request_object.request());
     let fetch_call = FETCH_CALL_CLASS.allocate(vm, |_| FetchCall {
-        promise,
+        promise: RecordedCell::new(Some(promise)),
         request_object,
         request,
         relevant_realm: realm,
-        response_object: RecordedCell::new(None),
+        response_object: RecordedOnceCell::new(),
+        response_body_stream: RecordedOnceCell::new(),
         controller: RecordedOnceCell::new(),
         locally_aborted: Cell::new(false),
         abort_algorithm_id: Cell::new(None),
@@ -334,9 +354,9 @@ pub(crate) fn fetch(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, request_o
             // 4. Abort the fetch() call with p, request, responseObject, and requestObject’s signal’s abort reason.
             abort_the_fetch_call(
                 vm,
-                fetch_call.promise,
+                fetch_call.promise.get(),
                 fetch_call.request_body(),
-                fetch_call.response_object.get(),
+                fetch_call.response_body_streams(),
                 reason,
             );
         });
@@ -373,7 +393,7 @@ pub unsafe extern "C" fn web_rust_fetch_method_process_response(
 
     let record = response.describe();
     let relevant_realm = fetch_call.relevant_realm;
-    let promise = fetch_call.promise;
+    let promise = fetch_call.promise.get().expect("the response is processed once");
 
     // AD-HOC: Promise reactions need an execution context and incumbent callback settings.
     with_temporary_execution_context_and_callbacks(relevant_realm, || {
@@ -393,9 +413,9 @@ pub unsafe extern "C" fn web_rust_fetch_method_process_response(
             // 2. Abort the fetch() call with p, request, responseObject, and deserializedError.
             abort_the_fetch_call(
                 vm,
-                promise,
+                Some(promise),
                 fetch_call.request_body(),
-                fetch_call.response_object.get(),
+                fetch_call.response_body_streams(),
                 deserialized_error.value(),
             );
             fetch_call.let_go_of_signal(vm);
@@ -418,7 +438,13 @@ pub unsafe extern "C" fn web_rust_fetch_method_process_response(
         // 4. Set responseObject to the result of creating a Response object, given response, "immutable", and
         //    relevantRealm.
         let response_object = Response::create_with_record(vm, record, Guard::Immutable);
-        fetch_call.response_object.set(Some(response_object));
+        let _ = fetch_call.response_object.set(GcWeak::new(vm.heap(), response_object));
+        if let Some(body) = response_object.associated_body() {
+            let _ = fetch_call
+                .response_body_stream
+                .set(GcWeak::new(vm.heap(), body.stream()));
+        }
+        fetch_call.promise.set(None);
 
         // 5. Resolve p with responseObject.
         let response_value = with_call_context(vm, relevant_realm, |cx| wrap(cx, response_object));
@@ -514,17 +540,19 @@ pub(crate) unsafe fn deserialize_a_serialized_abort_reason(
 }
 
 /// https://fetch.spec.whatwg.org/#abort-fetch
-/// NB: request is given as its body, with its stream.
+/// NB: request is given as its body, with its stream, and responseObject as the streams of its response's body.
 fn abort_the_fetch_call(
     vm: &Vm,
-    promise: StoredPromise,
+    promise: Option<StoredPromise>,
     request_body: Option<&CppBody>,
-    response_object: Option<Ref<Response>>,
+    response_body_streams: [Option<Ref<ReadableStream>>; 2],
     error: Value,
 ) {
     // 1. Reject promise with error.
     // NOTE: This is a no-op if promise has already fulfilled.
-    promise.reject(vm, error);
+    if let Some(promise) = promise {
+        promise.reject(vm, error);
+    }
 
     // 2. If request’s body is non-null and is readable, then cancel request’s body with error.
     if let Some(body) = request_body {
@@ -537,14 +565,9 @@ fn abort_the_fetch_call(
     }
 
     // 3. If responseObject is null, then return.
-    let Some(response_object) = response_object else {
-        return;
-    };
-
     // 4. Let response be responseObject’s response.
     // 5. If response’s body is non-null and is readable, then error response’s body with error.
-    if let Some(body) = response_object.associated_body() {
-        let stream = body.stream();
+    for stream in response_body_streams.into_iter().flatten() {
         if stream.is_readable() {
             ReadableStream::error(stream, vm, error);
         }

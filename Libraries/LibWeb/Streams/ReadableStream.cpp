@@ -25,8 +25,9 @@ bool web_rust_readable_stream_is_locked(void* stream);
 bool web_rust_readable_stream_is_disturbed(void* stream);
 bool web_rust_readable_stream_close_requested(void* stream);
 bool web_rust_readable_stream_enqueue_native_bytes(void* stream, ReadonlyBytes);
+bool web_rust_readable_stream_enqueue_shared_bytes(void* stream, Core::ImmutableBytes const&);
 bool web_rust_readable_stream_current_byob_request_view_byte_length(void* stream, u64* byte_length);
-bool web_rust_readable_stream_pull_from_bytes_or_error_if_readable(void* stream, ReadonlyBytes);
+bool web_rust_readable_stream_pull_from_bytes_or_error_if_readable(void* stream, Core::ImmutableBytes const&);
 void web_rust_readable_stream_close(void* stream);
 void web_rust_readable_stream_error_with_dom_exception(void* stream, WebIDL::DOMException* exception);
 void web_rust_readable_stream_error_with_type_error(void* stream, FlatPtr message);
@@ -43,7 +44,13 @@ ByteBuffer* web_streams_copy_bytes(ReadonlyBytes);
 void web_streams_read_request_chunk_steps(ReadRequest*, ByteBuffer* bytes);
 void web_streams_read_request_close_steps(ReadRequest*);
 void web_streams_read_request_error_steps(ReadRequest*, StreamError);
-void web_streams_call_bytes_steps(ReadableStreamDefaultReader::SuccessSteps*, ReadonlyBytes);
+void web_streams_call_bytes_steps(ReadableStreamDefaultReader::SuccessSteps*, Core::ImmutableBytes*);
+Core::ImmutableBytes* web_streams_shared_bytes_create(ReadonlyBytes);
+Core::ImmutableBytes* web_streams_shared_bytes_clone(Core::ImmutableBytes const*);
+void web_streams_shared_bytes_delete(Core::ImmutableBytes*);
+size_t web_streams_shared_bytes_view(Core::ImmutableBytes const*, u8 const** data);
+bool web_streams_shared_bytes_append_if_adjacent(Core::ImmutableBytes*, Core::ImmutableBytes const*);
+size_t web_streams_shared_bytes_holder_count(Core::ImmutableBytes const*);
 void web_streams_call_failure_steps(ReadableStreamDefaultReader::FailureSteps*, StreamError);
 void web_streams_call_steps(GC::Function<void()>*);
 void web_streams_complete_rendering_pending_stream(ReadableStream*);
@@ -112,6 +119,11 @@ WebIDL::ExceptionOr<void> ReadableStream::enqueue_bytes(ReadonlyBytes bytes)
     return exception_or_void(web_rust_readable_stream_enqueue_native_bytes(this, bytes));
 }
 
+WebIDL::ExceptionOr<void> ReadableStream::enqueue_bytes(Core::ImmutableBytes const& bytes)
+{
+    return exception_or_void(web_rust_readable_stream_enqueue_shared_bytes(this, bytes));
+}
+
 Optional<u64> ReadableStream::current_byob_request_view_byte_length()
 {
     u64 byte_length = 0;
@@ -120,7 +132,7 @@ Optional<u64> ReadableStream::current_byob_request_view_byte_length()
     return byte_length;
 }
 
-bool ReadableStream::pull_from_bytes_or_error_if_readable(ReadonlyBytes bytes)
+bool ReadableStream::pull_from_bytes_or_error_if_readable(Core::ImmutableBytes const& bytes)
 {
     return web_rust_readable_stream_pull_from_bytes_or_error_if_readable(this, bytes);
 }
@@ -205,9 +217,42 @@ void web_streams_read_request_error_steps(ReadRequest* read_request, StreamError
     read_request->on_error(error);
 }
 
-void web_streams_call_bytes_steps(ReadableStreamDefaultReader::SuccessSteps* steps, ReadonlyBytes bytes)
+void web_streams_call_bytes_steps(ReadableStreamDefaultReader::SuccessSteps* steps, Core::ImmutableBytes* bytes)
 {
-    steps->function()(MUST(ByteBuffer::copy(bytes)));
+    auto owned_bytes = adopt_own(*bytes);
+    steps->function()(move(*owned_bytes));
+}
+
+Core::ImmutableBytes* web_streams_shared_bytes_create(ReadonlyBytes bytes)
+{
+    return new Core::ImmutableBytes(MUST(Core::ImmutableBytes::copy(bytes)));
+}
+
+Core::ImmutableBytes* web_streams_shared_bytes_clone(Core::ImmutableBytes const* bytes)
+{
+    return new Core::ImmutableBytes(*bytes);
+}
+
+void web_streams_shared_bytes_delete(Core::ImmutableBytes* bytes)
+{
+    delete bytes;
+}
+
+size_t web_streams_shared_bytes_holder_count(Core::ImmutableBytes const* bytes)
+{
+    return bytes->holder_count();
+}
+
+size_t web_streams_shared_bytes_view(Core::ImmutableBytes const* bytes, u8 const** data)
+{
+    auto view = bytes->bytes();
+    *data = view.data();
+    return view.size();
+}
+
+bool web_streams_shared_bytes_append_if_adjacent(Core::ImmutableBytes* bytes, Core::ImmutableBytes const* other)
+{
+    return bytes->append_if_adjacent(*other);
 }
 
 void web_streams_call_failure_steps(ReadableStreamDefaultReader::FailureSteps* steps, StreamError error)

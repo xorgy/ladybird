@@ -200,7 +200,7 @@ static WebIDL::ExceptionOr<void> load_media_document(GC::Ref<DOM::Document> docu
     } else {
         navigation_params.response->body()->fully_read(
             document->relevant_settings_object(),
-            GC::create_function(GC::Heap::the(), GC::captures(stop_parsing), [](auto& stop_parsing, ByteBuffer) { stop_parsing->function()(); }),
+            GC::create_function(GC::Heap::the(), GC::captures(stop_parsing), [](auto& stop_parsing, Core::ImmutableBytes) { stop_parsing->function()(); }),
             GC::create_function(GC::Heap::the(), [](Streams::StreamError) { }),
             GC::Ref { document->relevant_settings_object() });
     }

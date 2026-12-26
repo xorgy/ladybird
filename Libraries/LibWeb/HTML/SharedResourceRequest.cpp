@@ -95,10 +95,10 @@ GC::Ref<SharedResourceRequest> SharedResourceRequest::create_from_image_response
     auto request = create(document, Key { url, Request::Mode::NoCORS, Request::CredentialsMode::Include, {}, ReferrerPolicy::ReferrerPolicy::EmptyString }, false);
 
     GC::Weak weak_request { *request };
-    auto process_body = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read, is_cors_cross_origin), [](auto& weak_request, auto& on_body_read, auto is_cors_cross_origin, ByteBuffer data) {
+    auto process_body = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read, is_cors_cross_origin), [](auto& weak_request, auto& on_body_read, auto is_cors_cross_origin, Core::ImmutableBytes data) {
         // NB: A document for an SVG image is an XML document, so this is never an SVG image.
         if (auto request = weak_request.ptr())
-            request->handle_successful_fetch(request->url(), IsSVGImage::No, move(data), is_cors_cross_origin);
+            request->handle_successful_fetch(request->url(), IsSVGImage::No, data, is_cors_cross_origin);
         if (on_body_read)
             on_body_read->function()();
     });
@@ -151,7 +151,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
         //        https://github.com/whatwg/html/issues/9355
         response = response->unsafe_response();
 
-        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(weak_this, request, response, image_data_is_cors_cross_origin), [](auto& weak_this, auto& request, auto& response, auto& image_data_is_cors_cross_origin, ByteBuffer data) {
+        auto process_body = GC::create_function(GC::Heap::the(), GC::captures(weak_this, request, response, image_data_is_cors_cross_origin), [](auto& weak_this, auto& request, auto& response, auto& image_data_is_cors_cross_origin, Core::ImmutableBytes data) {
             auto self = weak_this.ptr();
             if (!self)
                 return;
@@ -162,7 +162,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
                 : request->url().basename().ends_with(".svg"sv);
             if (extracted_mime_type.has_value())
                 self->facts().resource->image_mime_type = extracted_mime_type->essence();
-            self->handle_successful_fetch(response->url().value_or(request->url()), is_svg_image ? IsSVGImage::Yes : IsSVGImage::No, move(data), image_data_is_cors_cross_origin);
+            self->handle_successful_fetch(response->url().value_or(request->url()), is_svg_image ? IsSVGImage::Yes : IsSVGImage::No, data, image_data_is_cors_cross_origin);
         });
         auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, Streams::StreamError) {
             auto self = weak_this.ptr();
@@ -216,7 +216,7 @@ void SharedResourceRequest::remove_callbacks(u64 id)
     web_rust_shared_resource_request_remove_callbacks(this, id);
 }
 
-void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, IsSVGImage is_svg_image, ByteBuffer data, bool image_data_is_cors_cross_origin)
+void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, IsSVGImage is_svg_image, Core::ImmutableBytes const& data, bool image_data_is_cors_cross_origin)
 {
     begin_rendering_pending_operation(rendering_pending_operation_token(*this), document(), RenderingPendingReason::ImageDecodes);
     // AD-HOC: At this point, things gets very ad-hoc.
@@ -227,7 +227,7 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
 
         // NB: The decode waits for the image's document to load completely, which it may never do, and its promise keeps
         //     both handlers. So they hold this request weakly: its document keeps it alive for as long as it is needed.
-        SVG::decode_svg_image(document().page(), url_string, data)
+        SVG::decode_svg_image(document().page(), url_string, data.bytes())
             ->when_resolved([weak_this = GC::Weak { *this }, image_data_is_cors_cross_origin](auto& image_data) {
                 auto self = weak_this.ptr();
                 if (!self)
@@ -243,7 +243,7 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
 
     // NB: The image's own bytes are a better source than the server's claim, which is often missing or wrong. Formats
     //     that sniffing does not know keep the claimed type.
-    if (auto sniffed_type = MimeSniff::Resource::sniff(data, { .sniffing_context = MimeSniff::SniffingContext::Image }); sniffed_type.is_image())
+    if (auto sniffed_type = MimeSniff::Resource::sniff(data.bytes(), { .sniffing_context = MimeSniff::SniffingContext::Image }); sniffed_type.is_image())
         facts().resource->image_mime_type = sniffed_type.essence();
 
     web_rust_shared_resource_request_decode_image(this, data.bytes(), image_data_is_cors_cross_origin);
