@@ -406,7 +406,10 @@ impl SourceBufferDemuxer {
             state.frame_intervals_to_invalidate = Vec::new();
         }
 
-        state.buffered_ranges = Self::scan_state_while_locked(state).buffered_ranges();
+        // Whoever is told that an append is done may ask what is buffered at once, so this doesn't wait for the handler.
+        let scan_state = Self::scan_state_while_locked(state);
+        state.buffered_ranges = scan_state.buffered_ranges();
+        *self.scan_state.lock().unwrap() = Arc::new(scan_state);
         self.unblock_reads_that_can_progress_while_locked(state);
         self.data_changed.notify_all();
         self.queue_scan_state_change_dispatch_while_locked(state);
@@ -1491,15 +1494,11 @@ impl SourceBufferDemuxer {
         state.scan_state_change_dispatch_pending = true;
         let this = self.weak_self.upgrade().unwrap();
         event_loop.deferred_invoke(move || {
-            let scan_state;
-            let invalidated_ranges;
-            {
+            let invalidated_ranges = {
                 let mut state = this.lock();
                 state.scan_state_change_dispatch_pending = false;
-                scan_state = Self::scan_state_while_locked(&state);
-                invalidated_ranges = mem::take(&mut state.invalidated_ranges);
-            }
-            *this.scan_state.lock().unwrap() = Arc::new(scan_state);
+                mem::take(&mut state.invalidated_ranges)
+            };
             let scan_state_change_handler = this.scan_state_change_handler.lock().unwrap().clone();
             if let Some(scan_state_change_handler) = scan_state_change_handler {
                 scan_state_change_handler(&invalidated_ranges);

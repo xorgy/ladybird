@@ -8,6 +8,7 @@ use super::*;
 use crate::decoders::decoder_registrations::audio_decoders;
 use crate::decoders::registry::tests::lock_installed_decoders_for_test;
 use crate::decoders::registry::{install_audio_decoders, install_video_decoders};
+use crate::media_source_extensions::source_buffer_demuxer::SourceBufferDemuxer;
 use crate::tests::streams::{create_demuxer as create_test_demuxer, load_test_file};
 use crate::tests::*;
 use crate::video_presentation::video_presentation_server_connection::VideoPresentationServerConnection;
@@ -1513,6 +1514,41 @@ fn a_seek_with_nothing_seekable_is_skipped() {
     assert_eq!(manager.state(), PlaybackState::Starting);
     playback.pump();
     assert_eq!(manager.state(), PlaybackState::Starting);
+}
+
+// A page may seek as soon as it learns that its append is done, which can be before the event loop runs again.
+#[test]
+fn a_seek_right_after_an_append_finds_what_was_appended() {
+    let _installed_decoders = install_decoders();
+    let file = VideoPlayback::create();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let manager = create_manager(&event_loop, PlaybackMode::Default);
+    let source_buffer = SourceBufferDemuxer::new(std::slice::from_ref(&file.track));
+    let demuxer: Arc<dyn Demuxer> = source_buffer.clone();
+    let (added, promise) = resolution_flag();
+    manager.add_media_source_from_demuxer(&demuxer, promise);
+    assert!(event_loop.pump_until(|| added.get(), Duration::from_seconds(2)));
+    let _handle = manager.reserve_video_sink_handle(&file.track);
+    manager.set_duration(Duration::max());
+    event_loop.pump();
+
+    let decisions = RefCell::new(Vec::new());
+    let second = Duration::from_seconds(1);
+    manager.seek(second, SeekMode::Accurate, |decision| decisions.borrow_mut().push(decision));
+    source_buffer.add_coded_frame(
+        &file.track,
+        CodedFrame::new(
+            CodecID::VP9,
+            Duration::zero(),
+            Duration::zero(),
+            second + second,
+            FrameFlags::Keyframe,
+            Box::new([0]),
+            None,
+        ),
+    );
+    manager.seek(second, SeekMode::Accurate, |decision| decisions.borrow_mut().push(decision));
+    assert_eq!(*decisions.borrow(), [SeekDecision::Skip, SeekDecision::Seek]);
 }
 
 // Seeking while seeking starts the seek over at the new target with no state change, and a seek to where playback

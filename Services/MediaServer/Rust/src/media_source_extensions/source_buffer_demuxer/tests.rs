@@ -603,6 +603,22 @@ fn track_buffer_ranges_are_published_once_the_change_batch_ends() {
     assert_eq!(demuxer.buffered_ranges(), expected_ranges);
 }
 
+// The handler is told later, on its event loop, but the state is there for whoever asks before that.
+#[test]
+fn the_scan_state_is_up_to_date_before_its_handler_runs() {
+    let track = track_of_type(TrackType::Video, 1);
+    let demuxer = SourceBufferDemuxer::new(std::slice::from_ref(&track));
+    let event_loop = NEVER_DESTROYED_EVENT_LOOP.with(Arc::clone);
+    demuxer.set_scan_state_change_handler(event_loop.handle(), Some(Box::new(|_: &TimeRanges| {})));
+    event_loop.pump();
+
+    demuxer.add_coded_frame(&track, frame_at(0));
+    assert_eq!(demuxer.scan_state().buffered_ranges(), demuxer.buffered_ranges());
+    assert!(!demuxer.scan_state().buffered_ranges().is_empty());
+
+    demuxer.set_scan_state_change_handler(event_loop.handle(), None);
+}
+
 fn keyframe_at(seconds: u64, duration_in_seconds: u64) -> CodedFrame {
     let data: Box<[u8]> = Box::new([0]);
     let timestamp = Duration::from_seconds(seconds as i64);
