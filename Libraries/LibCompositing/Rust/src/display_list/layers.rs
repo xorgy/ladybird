@@ -18,7 +18,7 @@ use crate::display_list::placement::{
     space_and_ancestors_below_viewport,
 };
 use crate::display_list::plane_spaces::space_to_frame_of_plane;
-use crate::display_list::reach::Reach;
+use crate::display_list::reach::{Reach, ReachRects};
 use crate::display_list::storage::DisplayListStorage;
 use crate::display_list::summary::LiveContent;
 use crate::visual_context::world_transforms::{
@@ -169,6 +169,8 @@ impl VisualContextNodeNamer for NodeNamesFromIndices {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CompositingIdentity(pub u64);
 
+/// What names a layer from one stack to the next. A painted layer is named by its placement and, past the first node of
+/// its group, the node before it ([`identity_of_painted_node_after`]), with an ordinal among layers named alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LayerIdentity {
     Painted {
@@ -290,10 +292,17 @@ pub struct LayerPlacement {
     pub composite_clips: Arc<[CompositeClip]>,
 }
 
+/// The rects a painted layer tells its reach by: enough for the parts of a page that share a placement, as a header, a
+/// sidebar and buttons fixed at the edges of the viewport do.
+pub const REACH_RECTS_OF_LAYER: usize = 8;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintedLayer {
     pub placement: LayerPlacement,
     pub reach: IntRect,
+    /// Rects that together hold where each run reaches, apart as far as their number allows; `reach` is their bounds.
+    /// None for the base layer, which has what the page draws under everything else and is told by `reach` alone.
+    pub reach_rects: ReachRects<REACH_RECTS_OF_LAYER>,
     /// Disjoint ranges of runs in list order.
     pub runs: Vec<Range<usize>>,
 }
@@ -310,6 +319,10 @@ pub enum CompositingNode {
         effect: EffectNodeIndex,
         placement: LayerPlacement,
         reach: Reach<IntRect>,
+        /// The pixels it reads of what is composited below it, and draws over, where that is a rect that stays put in
+        /// its space: the region of a backdrop filter whose blurs mirror at its edge, or what a blend mode draws. None
+        /// for an effect that reads nothing, or past that.
+        backdrop: Option<IntRect>,
         children: GroupIndex,
     },
 }
@@ -343,6 +356,8 @@ struct NodeAddress {
 struct LeafLookup {
     address: NodeAddress,
     identity: LayerIdentity,
+    /// The identity of its placement, within the composited nodes around it: what it is composited with.
+    placement: CompositingIdentity,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -365,6 +380,8 @@ pub struct EffectGroup<'a> {
     pub identity: CompositingIdentity,
     pub first_layer: LayerIndex,
     pub reads_what_is_composited_below_it: bool,
+    /// All it reads of that, where a rect holds it (`CompositingNode::EffectGroup`).
+    pub backdrop: Option<IntRect>,
     pub filter_spreads_what_it_composites: bool,
 }
 
@@ -391,6 +408,8 @@ pub struct Layer<'a> {
     pub identity: LayerIdentity,
     pub group: Option<GroupIndex>,
     pub reach: IntRect,
+    /// Where within `reach` it can show: everything it shows is in one of these.
+    pub reach_rects: &'a [IntRect],
     pub content: LayerContent<'a>,
 }
 
@@ -667,6 +686,34 @@ fn identity_of_composited_node(parent_identity: CompositingIdentity, effect: Eff
     CompositingIdentity(hasher.finish())
 }
 
+// A painted layer that is not the first node of its group is named by its placement and the node before it, which split
+// it from the layer of its placement below: by what is near it in paint order, not by how many layers of its placement
+// come before it. WebContent records what shows in a window around the view, so a nested scroller, a scroll bar or a
+// composited effect that leaves the window above takes a layer of each placement with it; counted, every layer after it
+// in the page would be named anew, and a page store would find each of their tiles new (run 5797). The first painted
+// node of a group keeps the identity of its placement, as the layer of a list that is one layer does.
+//
+// The node before is named by its own placement or content, and no further back: a name that took in the name of the
+// node before that would chain along paint order, so that a node leaving the window renamed every layer after it, and
+// names that reach back a bounded number of nodes still repeat wherever two placements alternate (a page and an aside
+// interleaved with it). Neither tells apart the layers packing combines, whose runs differ from window to window. A
+// page store does not compare painted layers by these names at all, but by what each raster space composites in each
+// part of a tile (`LayerStack::placement_identity_of_layer`); the names serve what is rastered again from frame to frame.
+fn identity_of_painted_node_after(placement_identity: CompositingIdentity, sibling_before: u64) -> CompositingIdentity {
+    let mut hasher = foldhash::fast::FixedState::with_seed(0x6166_7465_725f_6e6f).build_hasher();
+    hasher.write_u64(placement_identity.0);
+    hasher.write_u64(sibling_before);
+    CompositingIdentity(hasher.finish())
+}
+
+// A media layer names the painted layer after it by its content, which outlives lists and windows.
+fn name_of_media(content: LiveContent, ordinal: u32) -> u64 {
+    let mut hasher = foldhash::fast::FixedState::with_seed(0x6d65_6469_615f_6e6d).build_hasher();
+    content.hash(&mut hasher);
+    hasher.write_u32(ordinal);
+    hasher.finish()
+}
+
 // A node of a space inside a composited node is named apart from the node of the same space and clips outside it.
 fn identity_of_node_inside_composited_node(
     composited_node_identity: CompositingIdentity,
@@ -704,6 +751,7 @@ impl LayerStack {
             tree: vec![GroupChildren(vec![CompositingNode::Painted(PaintedLayer {
                 placement,
                 reach: viewport_rect,
+                reach_rects: ReachRects::default(),
                 runs: std::iter::once(0..run_count).collect(),
             })])],
             leaves: vec![LeafLookup {
@@ -712,6 +760,7 @@ impl LayerStack {
                     placement: identity,
                     ordinal: 0,
                 },
+                placement: identity,
             }],
             group_lookup: vec![GroupLookup {
                 end_layer: 1,
@@ -771,6 +820,8 @@ impl LayerStack {
         effect_reads: &impl Fn(EffectNodeIndex) -> (bool, bool),
     ) {
         self.group_lookup[group.0].first_layer = self.leaves.len();
+        // What the sibling before names it by, which names a painted layer after it.
+        let mut name_of_sibling_before: Option<u64> = None;
         for position in 0..self.tree[group.0].0.len() {
             let address = NodeAddress { group, position };
             let node = &self.tree[group.0].0[position];
@@ -779,6 +830,7 @@ impl LayerStack {
             if group.0 != 0 {
                 identity = identity_of_node_inside_composited_node(self.group_lookup[group.0].identity, identity);
             }
+            let placement_identity = identity;
             let identity = match node {
                 CompositingNode::EffectGroup { effect, children, .. } => {
                     let child = *children;
@@ -792,23 +844,34 @@ impl LayerStack {
                         ..Default::default()
                     };
                     self.index_children(child, ordinals, effect_reads);
+                    name_of_sibling_before = Some(identity.0);
                     continue;
                 }
                 CompositingNode::Painted(_) => {
-                    let ordinal = ordinals.entry(identity).or_default();
+                    let named = name_of_sibling_before
+                        .map_or(identity, |before| identity_of_painted_node_after(identity, before));
+                    name_of_sibling_before = Some(identity.0);
+                    let ordinal = ordinals.entry(named).or_default();
                     let identity = LayerIdentity::Painted {
-                        placement: identity,
+                        placement: named,
                         ordinal: *ordinal,
                     };
                     *ordinal += 1;
                     identity
                 }
-                CompositingNode::Foreign { media, .. } => LayerIdentity::Media {
-                    content: media.content,
-                    ordinal: media.ordinal,
-                },
+                CompositingNode::Foreign { media, .. } => {
+                    name_of_sibling_before = Some(name_of_media(media.content, media.ordinal));
+                    LayerIdentity::Media {
+                        content: media.content,
+                        ordinal: media.ordinal,
+                    }
+                }
             };
-            self.leaves.push(LeafLookup { address, identity });
+            self.leaves.push(LeafLookup {
+                address,
+                identity,
+                placement: placement_identity,
+            });
         }
         self.group_lookup[group.0].end_layer = self.leaves.len();
     }
@@ -836,6 +899,7 @@ impl LayerStack {
             effect,
             placement,
             reach,
+            backdrop,
             ..
         } = &self.tree[address.group.0].0[address.position]
         else {
@@ -850,6 +914,7 @@ impl LayerStack {
             identity: info.identity,
             first_layer: LayerIndex(info.first_layer),
             reads_what_is_composited_below_it: info.reads_below,
+            backdrop: *backdrop,
             filter_spreads_what_it_composites: info.spreads,
         }
     }
@@ -859,17 +924,23 @@ impl LayerStack {
     }
 
     pub fn layer(&self, index: LayerIndex) -> Layer<'_> {
-        let LeafLookup { address, identity } = self.leaves[index.0];
+        let LeafLookup { address, identity, .. } = self.leaves[index.0];
         let node = &self.tree[address.group.0].0[address.position];
-        let (reach, content) = match node {
-            CompositingNode::Painted(layer) => (layer.reach, LayerContent::Painted(&layer.runs)),
+        let (reach, reach_rects, content) = match node {
+            CompositingNode::Painted(layer) => {
+                let rects = match layer.reach_rects.as_slice() {
+                    [] => std::slice::from_ref(&layer.reach),
+                    rects => rects,
+                };
+                (layer.reach, rects, LayerContent::Painted(&layer.runs))
+            }
             CompositingNode::Foreign { media, .. } => {
                 let content = if media.content.is_shown_from_surface_of_its_layer() {
                     LayerContent::OwnSurface(media)
                 } else {
                     LayerContent::Media(media)
                 };
-                (media.reach, content)
+                (media.reach, std::slice::from_ref(&media.reach), content)
             }
             CompositingNode::EffectGroup { .. } => unreachable!("a leaf index refers to a layer"),
         };
@@ -878,8 +949,17 @@ impl LayerStack {
             identity,
             group: (address.group.0 != 0).then_some(address.group),
             reach,
+            reach_rects,
             content,
         }
+    }
+
+    /// The identity of the placement of the layer at `index`, within the composited nodes around it: the layers of one
+    /// placement are composited alike, whatever they are named. Unlike a layer's name, it does not depend on the
+    /// layers beside it, so what a raster space composites in a part of a tile, folded over its layers in stack order by
+    /// this and each tile's content hash, is the same in every list that draws the same pixels there.
+    pub fn placement_identity_of_layer(&self, index: LayerIndex) -> CompositingIdentity {
+        self.leaves[index.0].placement
     }
 
     pub fn layers(&self) -> impl ExactSizeIterator<Item = Layer<'_>> + DoubleEndedIterator + '_ {
@@ -937,14 +1017,21 @@ impl LayerStack {
             let placement = match node {
                 CompositingNode::Painted(layer) => {
                     layer.reach = scaled(layer.reach);
+                    layer.reach_rects.map_in_place(scaled);
                     &mut layer.placement
                 }
                 CompositingNode::Foreign { placement, media } => {
                     media.reach = scaled(media.reach);
                     placement
                 }
-                CompositingNode::EffectGroup { reach, placement, .. } => {
+                CompositingNode::EffectGroup {
+                    reach,
+                    backdrop,
+                    placement,
+                    ..
+                } => {
                     *reach = scaled_reach(*reach);
+                    *backdrop = backdrop.map(scaled);
                     placement
                 }
             };

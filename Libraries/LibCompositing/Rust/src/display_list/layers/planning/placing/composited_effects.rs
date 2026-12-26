@@ -141,6 +141,41 @@ impl ListBeingPlaced<'_> {
         None
     }
 
+    /// The pixels of the space that the effect reads of what is below it and draws over, where they stay put in it and
+    /// it reads none past them (`CompositingNode::EffectGroup`).
+    pub(super) fn backdrop_in_space(
+        &self,
+        effect: EffectNodeIndex,
+        runs: std::ops::Range<usize>,
+        space: RasterSpaceIndex,
+        reach_of_reading_effect: IntRect,
+    ) -> Option<IntRect> {
+        let reader = self.facts_of(effect).backdrop_reader?;
+        let Some(filtering) = reader.effect_with_backdrop_filter else {
+            return Some(reach_of_reading_effect);
+        };
+        let effect_node = &self.tree.effect_nodes[filtering.0 as usize];
+        let EffectNodeData::Effects(effects) = &effect_node.data else {
+            return None;
+        };
+        let backdrop_filter = effects.backdrop_filter.as_ref()?;
+        if !backdrop_filter_reads_nothing_past_mirrored_edge(&backdrop_filter.filter)
+            || self
+                .tables
+                .animation_samples_move_spatial_within_space(effect_node.spatial, space)
+            || runs
+                .clone()
+                .any(|i| self.context_moves_within_space(self.list.run(i).context, space))
+        {
+            return None;
+        }
+        crate::display_list::effect_geometry::backdrop_filter_region(
+            self.tree,
+            &self.geometries[space.0].raster,
+            filtering,
+        )
+    }
+
     /// Where the effect reads the backdrop it filters or blends with, and whether its backdrop filter reads nothing
     /// past the edge it mirrors.
     pub(super) fn backdrop_read_reach(

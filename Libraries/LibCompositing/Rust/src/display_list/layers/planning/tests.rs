@@ -101,6 +101,114 @@ fn a_fixed_header_painted_after_a_scrolling_document_leaves_the_base_layer_in_th
     assert!(planned.stack.layer_of_run(1).is_some());
 }
 
+// Run 5818: a book's sidebar and the button at the other side of its viewport share a placement and are one layer, whose
+// bounds span the page's column between them. Its rects tell the two apart.
+#[test]
+fn a_layer_tells_the_rects_its_parts_reach_apart_within_the_bounds_of_all() {
+    let (mut tree, viewport, document) = tree_with_document_scroll();
+    let blurred = element_with_filter(
+        &mut tree,
+        viewport,
+        Some(Arc::new(libgfx_rust::filter::Filter::blur(4.0, 4.0, None).serialize())),
+    );
+    let sidebar = IntRect::new(0, 0, 100, 600);
+    let button = IntRect::new(740, 200, 40, 60);
+    let list = |parts: &[(IntRect, ContextRef)]| {
+        parts.iter().fold(
+            ListOfOneChunk::default().with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document),
+            |list, (rect, context)| list.with(fill(*rect, GREEN), *context),
+        )
+    };
+    let stack = list(&[(sidebar, viewport), (button, viewport)]).stack(&tree, &[]);
+    assert_eq!(layer_kinds(&stack), ["base document", "painted viewport"]);
+    let layer = stack.layer(LayerIndex(1));
+    let [first, second] = layer.reach_rects else {
+        panic!("the sidebar and the button are apart: {:?}", layer.reach_rects);
+    };
+    assert_eq!(first.united(*second), layer.reach);
+    assert!(first.right() <= 104 && second.x >= 736, "{first:?} {second:?}");
+    let doubled = stack.at_raster_scale(2);
+    let twice = |rect: &IntRect| IntRect::new(rect.x * 2, rect.y * 2, rect.width * 2, rect.height * 2);
+    assert_eq!(doubled.layer(LayerIndex(1)).reach_rects, [twice(first), twice(second)]);
+    let base = stack.layer(stack.base_layer);
+    assert_eq!(base.reach_rects, [base.reach], "the base layer is told by its bounds");
+
+    // What a filter spreads is in the rect of what it filters.
+    let stack = list(&[(sidebar, viewport), (button, blurred)]).stack(&tree, &[]);
+    let spread = stack
+        .layers()
+        .skip(1)
+        .flat_map(|layer| layer.reach_rects)
+        .find(|rect| rect.x > 400)
+        .expect("the button has a rect");
+    assert!(spread.x <= 740 - 8 && spread.bottom() >= 260 + 8, "{spread:?}");
+}
+
+// WebContent records the canvas of a top-level document first, outside the root isolation effect, and then the
+// document inside it. Whether the root element or the body gave the viewport its overflow, the viewport's scroll node
+// scrolls the document. The canvas is filled in that node over every offset it scrolls to, and a viewport past each end
+// for overscroll (LibWeb `canvas_rect_over_scroll_range`), so the base layer, the document and its root background
+// share the document's space, whose tiles have rows of the page. A canvas filled in the viewport's space made the base
+// layer the viewport's, and every refill of a page store kept on the compositor's side found each row it checked
+// damaged (run 5779: `ANYWHERE_BY=tile.viewport`).
+#[test]
+fn a_canvas_filled_in_the_document_scroller_puts_the_base_layer_in_the_document_space() {
+    let (tree, viewport, document) = tree_with_document_scroll();
+    let canvas_over_scroll_range = IntRect::new(-800, -600, 800 * 3, 2000 + 600 * 3);
+    let document_canvas = ContextRef {
+        spatial: document.spatial,
+        clip: ClipNodeIndex::NONE,
+        effect: EffectNodeIndex::NONE,
+    };
+    let viewport_canvas = ContextRef::default();
+    let white = Color::from_rgb(255, 255, 255);
+    let document_rect = IntRect::new(0, 0, 800, 2600);
+    // The root background, painted by the root element from its own style or from the body's.
+    let root_background_painters = [
+        ("the root element", fill(document_rect, GREEN)),
+        ("the body", fill(IntRect::new(8, 8, 784, 2584), GREEN)),
+    ];
+    for (scrolling_element, root_background) in root_background_painters {
+        let list_with_canvas_in = |canvas: ContextRef, canvas_rect: IntRect| {
+            ListOfOneChunk::default()
+                .with(fill(canvas_rect, white), canvas)
+                .with(root_background, document)
+                .with(fill(IntRect::new(100, 1500, 600, 40), GREEN), document)
+                .with(fill(IntRect::new(0, 0, 800, 50), GREEN), viewport)
+        };
+
+        let planned = list_with_canvas_in(document_canvas, canvas_over_scroll_range).planned(&tree, &[]);
+        let stack = &planned.stack;
+        assert_eq!(
+            layer_kinds(stack),
+            ["base document", "painted viewport"],
+            "{scrolling_element}"
+        );
+        let base_space = &stack.spaces[stack.layer(stack.base_layer).placement.raster_space_index.0];
+        assert_eq!(
+            base_space.anchor_kind,
+            RasterSpaceAnchorKind::ViewportScroller,
+            "{scrolling_element}"
+        );
+        // The canvas, then the document's two fills as one run of its context, then the fixed header.
+        for run in 0..2 {
+            assert_eq!(
+                stack.layer_of_run(run),
+                Some(stack.base_layer),
+                "{scrolling_element}: run {run}"
+            );
+        }
+        assert_eq!(stack.layer_of_run(2), Some(LayerIndex(1)), "{scrolling_element}");
+
+        let in_viewport = list_with_canvas_in(viewport_canvas, VIEWPORT).planned(&tree, &[]);
+        assert_eq!(
+            layer_kinds(&in_viewport.stack),
+            ["base viewport", "painted document", "painted viewport"],
+            "{scrolling_element}"
+        );
+    }
+}
+
 #[test]
 fn a_large_run_stays_above_an_overlapping_animated_layer() {
     let (mut tree, _, document) = tree_with_document_scroll();

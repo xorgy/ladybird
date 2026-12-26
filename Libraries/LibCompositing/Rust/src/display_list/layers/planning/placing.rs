@@ -51,12 +51,15 @@ mod animated_spaces;
 mod composited_effects;
 mod media;
 mod placement_tables;
+mod runs_carried_over;
 mod scene;
 mod scene_placement;
 
 pub use composited_effects::MAXIMUM_ANIMATED_NODES_WITH_LAYERS;
 
 use crate::display_list::layers::LayerPlacement;
+pub(super) use runs_carried_over::RunsPlaced;
+
 use placement_tables::{PlacementTables, lowest_common_ancestor_space};
 use scene::{Scene, SceneItem};
 use scene_placement::PlacedScene;
@@ -73,14 +76,20 @@ fn plan_holds_too_many_nodes_or_spans(plan: &LayeredPlan) -> bool {
         )
 }
 
-/// Choose raster spaces and pack the list. A reader moving with an animated transform can use that space
+/// Choose raster spaces and pack the list. `runs_before` are where the runs of the list before were placed, where a plan
+/// of the same inputs placed them. A reader moving with an animated transform can use that space
 /// only if its tiles replay the reader with its backdrop.
 pub(super) fn place_list(
     inputs: &LayerStackInputs<'_>,
     spaces: RasterSpacesForPlacing,
     geometries: &[RasterSpaceGeometryForPlacing],
     nesting_of_live_effects: &NestingOfLiveEffects<'_>,
-) -> (ListPlacement, Result<LayeredPlan, WhyListIsOneLayer>) {
+    runs_before: Option<&RunsPlaced>,
+) -> (
+    ListPlacement,
+    Option<RunsPlaced>,
+    Result<LayeredPlan, WhyListIsOneLayer>,
+) {
     let tree = inputs.tree;
     // Placing decides for the filter that the tree holds and for each filter that an animation can give the effect.
     let filters_at_some_sample = FiltersOfEffects::of(tree, None, true);
@@ -91,12 +100,12 @@ pub(super) fn place_list(
     let placing = ListBeingPlaced::new(inputs, spaces, geometries, nesting_of_live_effects, filters_and_clips);
     let scene = match Scene::new(&placing) {
         Ok(scene) => scene,
-        Err(why) => return (ListPlacement::default(), Err(why)),
+        Err(why) => return (ListPlacement::default(), None, Err(why)),
     };
-    let (placed, groups) = placing.place_scene(&scene);
+    let (placed, runs_placed, groups) = placing.place_scene(&scene, runs_before);
     let groups = match groups {
         Ok(groups) => groups,
-        Err(why) => return (placed.placement, Err(why)),
+        Err(why) => return (placed.placement, runs_placed, Err(why)),
     };
     let plan = LayeredPlan {
         groups,
@@ -105,9 +114,10 @@ pub(super) fn place_list(
         tiles_hold_content_moving_within_space_by_space_index: placed.moving_tiles,
     };
     if plan_holds_too_many_nodes_or_spans(&plan) {
-        return (placed.placement, Err(WhyListIsOneLayer::PlanHoldsTooManyNodesOrSpans));
+        let why = WhyListIsOneLayer::PlanHoldsTooManyNodesOrSpans;
+        return (placed.placement, runs_placed, Err(why));
     }
-    (placed.placement, Ok(plan))
+    (placed.placement, runs_placed, Ok(plan))
 }
 
 fn is_animated_space(space: &RasterSpace) -> bool {

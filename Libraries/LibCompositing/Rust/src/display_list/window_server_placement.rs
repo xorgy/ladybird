@@ -118,6 +118,34 @@ impl std::fmt::Display for WhyWindowServerCannotShowMedia {
 }
 
 impl WindowServerPlacement {
+    /// Where the content shows, if that is all of it, upright and at whole device pixels.
+    pub fn whole_rect(&self) -> Option<IntRect> {
+        let [a, b, c, d, ..] = self.content_to_viewport.values;
+        let rect = self.content_to_viewport.map_rect(self.content_rect.to_float());
+        let whole = IntRect::new(
+            rect.x.round() as i32,
+            rect.y.round() as i32,
+            rect.width.round() as i32,
+            rect.height.round() as i32,
+        );
+        let off = [
+            rect.x - whole.x as f32,
+            rect.y - whole.y as f32,
+            rect.width - whole.width as f32,
+            rect.height - whole.height as f32,
+        ];
+        (a > 0.0
+            && d > 0.0
+            && b == 0.0
+            && c == 0.0
+            && self.rounded_clip.is_none()
+            && self.path_clip.is_none()
+            && !whole.is_empty()
+            && off.iter().all(|off| off.abs() < 1.0 / 256.0)
+            && self.clip_rect.contains_rect(whole.to_float()))
+        .then_some(whole)
+    }
+
     /// The part of the viewport that the content reaches within the rects it is clipped to.
     pub fn visible_content(&self) -> FloatRect {
         self.content_to_viewport

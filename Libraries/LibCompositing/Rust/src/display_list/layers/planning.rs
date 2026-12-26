@@ -16,7 +16,7 @@ use crate::display_list::storage::DisplayListStorage;
 use crate::visual_context::queries::NestingOfLiveEffects;
 use crate::visual_context::{EffectNodeData, VisualContextTree};
 use libgfx_rust::{FloatPoint, IntRect};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 mod lines_of_plan;
 mod list_placement;
@@ -32,7 +32,7 @@ pub use list_placement::{
 };
 pub use placing::MAXIMUM_ANIMATED_NODES_WITH_LAYERS;
 
-use placing::place_list;
+use placing::{RunsPlaced, place_list};
 use raster_spaces_for_placing::{RasterSpaceAnchorsOfTree, spaces_with_geometries};
 
 /// The stack the compositor composites frames from and where the list's contents are placed among its spaces,
@@ -174,7 +174,9 @@ pub fn plan_layer_stack(inputs: &LayerStackInputs<'_>) -> PlannedLayers {
             ..*inputs
         },
         &anchors_of_tree,
+        None,
     )
+    .0
 }
 
 // `anchors_of_tree` are those of `inputs.tree` with `inputs.scrollers_in_use`, and `inputs.scroll_offsets` hold zero for each node whose offset
@@ -182,11 +184,13 @@ pub fn plan_layer_stack(inputs: &LayerStackInputs<'_>) -> PlannedLayers {
 fn plan_layer_stack_at_anchors(
     inputs: &LayerStackInputs<'_>,
     anchors_of_tree: &RasterSpaceAnchorsOfTree,
-) -> PlannedLayers {
+    runs_before: Option<&RunsPlaced>,
+) -> (PlannedLayers, Option<RunsPlaced>) {
     let nesting_of_live_effects = NestingOfLiveEffects::of(inputs.tree);
     let layering_obstacles = LayeringObstacles::of(inputs.tree);
     if let Some(why) = why_list_cannot_be_layered(inputs) {
-        return one_layer(inputs, why, layering_obstacles, ListPlacement::default());
+        let planned = one_layer(inputs, why, layering_obstacles, ListPlacement::default());
+        return (planned, None);
     }
     let (spaces, geometries) = spaces_with_geometries(
         inputs.tree,
@@ -195,8 +199,9 @@ fn plan_layer_stack_at_anchors(
         inputs.viewport_rect,
     );
     let spaces_of_stack = spaces.spaces().to_vec();
-    let (placement, plan) = place_list(inputs, spaces, &geometries, &nesting_of_live_effects);
-    build_layer_stack(inputs, placement, plan, spaces_of_stack, layering_obstacles)
+    let (placement, runs_placed, plan) = place_list(inputs, spaces, &geometries, &nesting_of_live_effects, runs_before);
+    let planned = build_layer_stack(inputs, placement, plan, spaces_of_stack, layering_obstacles);
+    (planned, runs_placed)
 }
 
 /// What a plan of the layers of a list is made from: the list, the tree, the viewport rect, and of the scroll offsets,
@@ -209,6 +214,10 @@ pub struct InputsOfLayerPlan {
     anchors_of_tree: Arc<RasterSpaceAnchorsOfTree>,
     scroll_offsets_plan_reads: Vec<FloatPoint>,
     still_canvases: Arc<[CanvasId]>,
+    /// Where the plan of earlier inputs that differ in the list alone placed its runs.
+    runs_placed_before: Option<Arc<RunsPlaced>>,
+    /// Where the plan of these placed them, once it is made.
+    runs_placed: OnceLock<Arc<RunsPlaced>>,
 }
 
 impl InputsOfLayerPlan {
@@ -245,11 +254,20 @@ impl InputsOfLayerPlan {
                 earlier.map(|earlier| &*earlier.anchors_of_tree),
             )),
         };
+        let scroll_offsets_plan_reads =
+            scroll_offsets_layer_plans_read(scroll_offsets, &anchors_of_tree.leaves_out_scroll_offset_of_node);
+        let runs_placed_before = earlier
+            .filter(|earlier| {
+                Arc::ptr_eq(&earlier.tree, &tree)
+                    && Arc::ptr_eq(&earlier.anchors_of_tree, &anchors_of_tree)
+                    && earlier.viewport_rect == viewport_rect
+                    && earlier.scroll_offsets_plan_reads == scroll_offsets_plan_reads
+            })
+            .and_then(|earlier| earlier.runs_placed.get().cloned());
         Self {
-            scroll_offsets_plan_reads: scroll_offsets_layer_plans_read(
-                scroll_offsets,
-                &anchors_of_tree.leaves_out_scroll_offset_of_node,
-            ),
+            scroll_offsets_plan_reads,
+            runs_placed_before,
+            runs_placed: OnceLock::new(),
             list,
             tree,
             viewport_rect,
@@ -334,7 +352,7 @@ impl InputsOfLayerPlan {
 
     /// Plans the layers of the list under these inputs.
     pub fn plan(&self) -> PlannedLayers {
-        plan_layer_stack_at_anchors(
+        let (planned, runs_placed) = plan_layer_stack_at_anchors(
             &LayerStackInputs {
                 list: &self.list,
                 tree: &self.tree,
@@ -344,6 +362,11 @@ impl InputsOfLayerPlan {
                 still_canvases: &self.still_canvases,
             },
             &self.anchors_of_tree,
-        )
+            self.runs_placed_before.as_deref(),
+        );
+        if let Some(runs_placed) = runs_placed {
+            let _ = self.runs_placed.set(Arc::new(runs_placed));
+        }
+        planned
     }
 }

@@ -99,6 +99,23 @@ pub fn backdrop_filter_read_reach(
     ))
 }
 
+/// The whole pixels the region of a backdrop filter touches, in the raster coordinates of the space, which its blurs
+/// mirror at; none where no rect bounds it there.
+pub fn backdrop_filter_region(
+    tree: &VisualContextTree,
+    geometry: &RasterSpaceGeometry,
+    effect: EffectNodeIndex,
+) -> Option<IntRect> {
+    let effect_node = &tree.effect_nodes[effect.0 as usize];
+    let EffectNodeData::Effects(effects) = &effect_node.data else {
+        return None;
+    };
+    let region = geometry
+        .world
+        .map_rect_to_root(effect_node.spatial, effects.backdrop_filter.as_ref()?.region.to_float());
+    is_finite_rect(region).then(|| enclosing_int_rect_within_extent_limit(region))
+}
+
 /// The rect a mask lets what it masks show within, in the raster coordinates of the space. None for an effect that is
 /// no mask, or for a mask whose rect does not bound it there.
 pub fn mask_rect_in_raster_space(

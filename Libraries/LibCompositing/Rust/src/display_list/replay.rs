@@ -608,12 +608,131 @@ pub struct RecordsContext<'c, 't> {
 
 const CARET_BLINK_INTERVAL_NS: i64 = 500_000_000;
 
-pub(crate) fn caret_is_visible_at_time(caret: &PaintCaret, time_ns: i64) -> bool {
-    if !caret.should_blink {
-        return true;
+/// When blinking carets stood still, visible, since nobody used the browser. It answers the same of a time before and after
+/// it is told of a later rest: the key of a tile and its raster, on another thread, both ask about the time of one frame.
+#[derive(Clone, Copy, Debug)]
+pub struct CaretRest {
+    /// When the rest before this one ended.
+    blinks_since_ns: i64,
+    began_ns: i64,
+    ended_ns: i64,
+}
+
+static CARET_REST: std::sync::RwLock<CaretRest> = std::sync::RwLock::new(CaretRest::NONE);
+
+impl CaretRest {
+    pub const NONE: Self = Self {
+        blinks_since_ns: i64::MIN,
+        began_ns: i64::MAX,
+        ended_ns: i64::MAX,
+    };
+
+    /// That of this process.
+    pub fn current() -> Self {
+        *CARET_REST.read().unwrap()
     }
-    let elapsed_ns = time_ns.saturating_sub(caret.blink_cycle_start_time_ns).max(0);
-    (elapsed_ns / CARET_BLINK_INTERVAL_NS) % 2 == 0
+
+    pub fn make_current(self) {
+        *CARET_REST.write().unwrap() = self;
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.began_ns != i64::MAX && self.ended_ns == i64::MAX
+    }
+
+    #[must_use]
+    pub fn begun_at(self, now_ns: i64) -> Self {
+        let blinks_since_ns = if self.ended_ns == i64::MAX {
+            self.blinks_since_ns
+        } else {
+            self.ended_ns
+        };
+        Self {
+            blinks_since_ns,
+            began_ns: now_ns,
+            ended_ns: i64::MAX,
+        }
+    }
+
+    #[must_use]
+    pub fn ended_at(self, now_ns: i64) -> Self {
+        Self {
+            ended_ns: now_ns,
+            ..self
+        }
+    }
+
+    /// Where the blinking that shows at `time_ns` starts from, visible, or none while carets stand still.
+    pub fn blink_cycle_start_at(&self, blink_cycle_start_time_ns: i64, time_ns: i64) -> Option<i64> {
+        if time_ns < self.began_ns {
+            Some(blink_cycle_start_time_ns.max(self.blinks_since_ns))
+        } else if time_ns < self.ended_ns {
+            None
+        } else {
+            Some(blink_cycle_start_time_ns.max(self.ended_ns))
+        }
+    }
+
+    fn shows_caret_at(&self, blink_cycle_start_time_ns: i64, time_ns: i64) -> bool {
+        self.blink_cycle_start_at(blink_cycle_start_time_ns, time_ns)
+            .is_none_or(|start| (time_ns.saturating_sub(start).max(0) / CARET_BLINK_INTERVAL_NS) % 2 == 0)
+    }
+}
+
+/// Whether a blinking caret shows at `time_ns`.
+pub fn caret_is_visible_at_time(caret: &PaintCaret, time_ns: i64) -> bool {
+    !caret.should_blink || CaretRest::current().shows_caret_at(caret.blink_cycle_start_time_ns, time_ns)
+}
+
+#[cfg(test)]
+mod caret_rest_tests {
+    use super::*;
+    const MS: i64 = 1_000_000;
+
+    #[test]
+    fn a_caret_blinks_twice_a_second_stands_visible_through_a_rest_and_begins_visible_after_it() {
+        let shows = |rest: CaretRest, ms: i64| rest.shows_caret_at(100 * MS, ms * MS);
+        let none = CaretRest::NONE;
+        assert_eq!(
+            [100, 599, 600, 1099, 1100].map(|ms| shows(none, ms)),
+            [true, true, false, false, true]
+        );
+        let resting = none.begun_at(10_700 * MS);
+        assert!(resting.is_on() && !none.is_on());
+        assert!((10_700..20_000).step_by(10).all(|ms| shows(resting, ms)));
+        let ended = resting.ended_at(20_730 * MS);
+        assert!(!ended.is_on());
+        assert_eq!(
+            [20_730, 21_229, 21_230, 21_729, 21_730].map(|ms| shows(ended, ms)),
+            [true, true, false, false, true]
+        );
+        // Typing starts the cycle of the page's own caret later than the rest ended.
+        assert_eq!(
+            [20_740, 21_239, 21_240].map(|ms| ended.shows_caret_at(20_740 * MS, ms * MS)),
+            [true, true, false]
+        );
+    }
+
+    // A frame that is drawn while a rest begins or ends is of its own time, by whichever thread asks when.
+    #[test]
+    fn what_a_caret_showed_at_a_time_stays_so_when_a_later_rest_begins_or_ends() {
+        let shows = |rest: CaretRest, ms: i64| rest.shows_caret_at(100 * MS, ms * MS);
+        let none = CaretRest::NONE;
+        let resting = none.begun_at(10_700 * MS);
+        let ended = resting.ended_at(20_730 * MS);
+        let again = ended.begun_at(31_300 * MS);
+        for ms in 10_100..10_700 {
+            assert_eq!(
+                [resting, ended].map(|rest| shows(rest, ms)),
+                [shows(none, ms); 2],
+                "{ms}"
+            );
+        }
+        for ms in 20_730..31_300 {
+            assert_eq!(shows(again, ms), shows(ended, ms), "{ms}");
+        }
+        assert!(shows(again, 31_300) && shows(again.ended_at(31_301 * MS), 31_300));
+    }
 }
 
 /// A scroll offset outside the scroll range moves the thumb past an end of its track, where it is cut short instead.

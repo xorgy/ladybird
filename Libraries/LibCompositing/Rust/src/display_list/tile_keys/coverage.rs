@@ -6,13 +6,18 @@
 
 //! Works out what a tile holds over a part of its cell from its records, without rastering it.
 
-use super::{KeyedTile, LayerTileKeys, PlacedRecordRange, TileKeyingOfList, TileKeyingOfRasterSpace, TileReplayItem};
+use super::{
+    HeldChunkIndex, KeyedTile, LayerBoundToListAndGeometry, LayerTileKeys, PlacedRecordRange, TileKeyingOfList,
+    TileKeyingOfRasterSpace, TileReplayItem,
+};
 use crate::display_list::commands::{ClipMode, ClipNodeIndex, ContextRef, EffectNodeIndex};
 use crate::display_list::effect_geometry::nearest_effects_at_or_above_where;
+use crate::display_list::layers::{LayerIndex, LayerStack};
 use crate::display_list::window_server_placement::RoundedRect;
 use crate::visual_context::{ClipData, ClipNode, ClipNodeData, EffectNodeData, SpatialNodeTransforms};
 use libgfx_rust::{Color, CompositingAndBlendingOperator, FloatRect, IntRect};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// What a tile holds over a part of its cell, as its records tell without rastering it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +55,19 @@ impl TileCoverage {
         }
     }
 }
+
+/// The coverage of a tile over the part of its cell asked for first, with the clear color it was told for: what the
+/// records of the tile tell, so it is not part of what tells tiles apart.
+#[derive(Clone, Debug, Default)]
+pub(super) struct KnownCoverage(OnceLock<(IntRect, Color, TileCoverage)>);
+
+impl PartialEq for KnownCoverage {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for KnownCoverage {}
 
 /// The clips, and the effects whose output clips, a walk for the coverage of a tile found to leave its area unclipped,
 /// so that walks of chains that share nodes stop where they meet.
@@ -238,14 +256,78 @@ impl TileKeyingOfRasterSpace<'_> {
         area: IntRect,
         clear_color: Color,
     ) -> TileCoverage {
+        if let Some(&(known_area, known_clear_color, coverage)) = tile.known_coverage.0.get()
+            && (known_area, known_clear_color) == (area, clear_color)
+        {
+            return coverage;
+        }
+        let coverage = self.work_out_coverage_of_tile(tile_keys, tile, area, clear_color);
+        let _ = tile.known_coverage.0.set((area, clear_color, coverage));
+        coverage
+    }
+
+    fn work_out_coverage_of_tile(
+        &self,
+        tile_keys: &LayerTileKeys,
+        tile: &KeyedTile,
+        area: IntRect,
+        clear_color: Color,
+    ) -> TileCoverage {
         let bound_layer = &tile_keys.bound_layer;
         if bound_layer.replays_every_record_into_every_tile || area.is_empty() {
             return TileCoverage::Unknown;
         }
+        self.coverage_of_items(
+            bound_layer,
+            tile.replay_items_in_paint_order.iter().copied(),
+            area,
+            clear_color,
+        )
+    }
+
+    /// What a layer of `stack` holds over `area`, in the device pixels of the space it is rastered in, from
+    /// `clear_color`: as [`Self::coverage_of_tile`] tells of a tile, but for an area of any size and with no tile
+    /// keyed. Reads every record of the layer.
+    pub fn coverage_of_layer(
+        &self,
+        stack: &LayerStack,
+        layer_index: LayerIndex,
+        area: IntRect,
+        clear_color: Color,
+    ) -> TileCoverage {
+        let bound_layer = &self.bind_layer_to_list_and_geometry(stack, layer_index, None);
+        if bound_layer.replays_every_record_into_every_tile || area.is_empty() {
+            return TileCoverage::Unknown;
+        }
+        let mut items = Vec::new();
+        for slot in 0..bound_layer.held_chunks.len() {
+            if bound_layer.held_chunks[slot]
+                .reach_of_held_records
+                .part_of(area)
+                .is_empty()
+            {
+                continue;
+            }
+            bound_layer.for_each_held_item(HeldChunkIndex(slot as u32), |item, reach| {
+                if !reach.part_of(area).is_empty() {
+                    items.push(item);
+                }
+            });
+        }
+        self.coverage_of_items(bound_layer, items.into_iter(), area, clear_color)
+    }
+
+    fn coverage_of_items(
+        &self,
+        bound_layer: &LayerBoundToListAndGeometry,
+        items_in_paint_order: impl Iterator<Item = TileReplayItem>,
+        area: IntRect,
+        clear_color: Color,
+    ) -> TileCoverage {
         let area_in_device_pixels = area.to_float();
         let mut known_to_leave_area_unclipped = WhatLeavesAreaOfTileUnclipped::default();
         let mut coverage = TileCoverage::OneColor(clear_color);
-        for &TileReplayItem { slot, range_index } in &tile.replay_items_in_paint_order {
+        for TileReplayItem { slot, range_index } in items_in_paint_order {
             let (range, reach) = bound_layer.placed_range_and_reach(slot, range_index);
             // Fills are walked in list order, which depth-sorted planes are not replayed in.
             if self.depth_sorting_root(range.context.spatial).is_some() {

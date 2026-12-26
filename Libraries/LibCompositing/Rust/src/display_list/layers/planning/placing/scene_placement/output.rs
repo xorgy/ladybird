@@ -19,12 +19,22 @@ fn empty_painted_layer(placement: LayerPlacement) -> CompositingNode {
     CompositingNode::Painted(PaintedLayer {
         placement,
         reach: IntRect::default(),
+        reach_rects: Default::default(),
         runs: Vec::new(),
     })
 }
 
 impl GroupChildren {
-    fn paint(&mut self, slot: usize, location: LayerPlacement, reach: IntRect, runs: Range<usize>) {
+    /// Adds `runs`, which reach `reach` together, to the layer at `slot`. `placed` is every run of the list as placed, or
+    /// none for a layer whose reach is told by its bounds alone.
+    fn paint(
+        &mut self,
+        slot: usize,
+        location: LayerPlacement,
+        reach: IntRect,
+        runs: Range<usize>,
+        placed: Option<&[PlacedRun]>,
+    ) {
         if slot == self.0.len() {
             self.0.push(empty_painted_layer(location));
         } else {
@@ -37,6 +47,9 @@ impl GroupChildren {
             return;
         }
         layer.reach = layer.reach.united(reach);
+        for run in placed.into_iter().flat_map(|placed| &placed[runs.clone()]) {
+            layer.reach_rects.add(run.reach);
+        }
         if let Some(last) = layer.runs.last_mut()
             && last.end == runs.start
         {
@@ -94,12 +107,19 @@ impl ScenePlacement<'_, '_> {
                     && let Some(why) = child.group
                 {
                     let group = GroupIndex(groups.len());
+                    let backdrop = self.placing.backdrop_in_space(
+                        *effect,
+                        item.runs.clone(),
+                        child.location.raster_space_index,
+                        child.reach,
+                    );
                     let siblings = &mut groups[parent.index.0].0;
                     debug_assert_eq!(slot, siblings.len());
                     siblings.push(CompositingNode::EffectGroup {
                         effect: *effect,
                         placement: child.location.clone(),
                         reach: Reach::Within(child.reach).united(child.read),
+                        backdrop,
                         children: group,
                     });
                     groups.push(GroupChildren::default());
@@ -157,14 +177,37 @@ impl ScenePlacement<'_, '_> {
                 {
                     self.result.moving_tiles[location.raster_space_index.0] = true;
                 }
-                siblings.paint(slot, location, reach, runs);
+                let is_base_layer = (parent.index, slot) == (GroupIndex(0), 0);
+                let placed = (!is_base_layer).then_some(&self.result.placement.runs[..]);
+                siblings.paint(slot, location, reach, runs, placed);
             }
         }
 
         if deepest > MAXIMUM_NESTING_OF_COMPOSITED_EFFECTS {
             return Err(WhyListIsOneLayer::CompositedEffectsNestTooDeep);
         }
+        debug_assert!(self.reach_rects_hold_what_runs_reach(&groups));
         Ok(groups)
+    }
+
+    fn reach_rects_hold_what_runs_reach(&self, groups: &[GroupChildren]) -> bool {
+        let layers = groups.iter().flat_map(|group| &group.0).skip(1);
+        layers
+            .filter_map(|node| match node {
+                CompositingNode::Painted(layer) => Some(layer),
+                _ => None,
+            })
+            .all(|layer| {
+                let rects = layer.reach_rects.as_slice();
+                let bounds = rects
+                    .iter()
+                    .fold(IntRect::default(), |bounds, rect| bounds.united(*rect));
+                bounds == layer.reach
+                    && layer.runs.iter().cloned().flatten().all(|run| {
+                        let reach = self.result.placement.runs[run].reach;
+                        reach.is_empty() || rects.iter().any(|rect| rect.united(reach) == *rect)
+                    })
+            })
     }
 
     // Emits the layers of the planes of a 3D rendering context into `container`, inside groups for the effects composited
@@ -187,6 +230,7 @@ impl ScenePlacement<'_, '_> {
                     effect,
                     placement: location,
                     reach: Reach::Within(reach),
+                    backdrop: None,
                     children: group,
                 });
                 groups.push(GroupChildren::default());
@@ -207,7 +251,8 @@ impl ScenePlacement<'_, '_> {
                 self.result.moving_tiles[location.raster_space_index.0] = true;
             }
             let slot = groups[container.0].0.len();
-            groups[container.0].paint(slot, location, reach, plane.runs.clone());
+            let placed = Some(&self.result.placement.runs[..]);
+            groups[container.0].paint(slot, location, reach, plane.runs.clone(), placed);
         }
         nesting
     }

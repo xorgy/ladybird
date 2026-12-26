@@ -130,7 +130,12 @@ impl ListBeingPlaced<'_> {
         }
     }
 
-    fn place_run_at_or_above(&self, index: usize, run: &DisplayListCommandRun, space: RasterSpaceIndex) -> PlacedRun {
+    pub(super) fn place_run_at_or_above(
+        &self,
+        index: usize,
+        run: &DisplayListCommandRun,
+        space: RasterSpaceIndex,
+    ) -> PlacedRun {
         let location = self.location_for_contexts(std::iter::once((index, run.context)), space);
         self.placed_run(run, location)
     }
@@ -193,20 +198,20 @@ impl ListBeingPlaced<'_> {
         reach
     }
 
-    pub(super) fn place_scene(&self, scene: &Scene) -> (PlacedScene, Result<Vec<GroupChildren>, WhyListIsOneLayer>) {
+    pub(super) fn place_scene(
+        &self,
+        scene: &Scene,
+        runs_before: Option<&RunsPlaced>,
+    ) -> (
+        PlacedScene,
+        Option<RunsPlaced>,
+        Result<Vec<GroupChildren>, WhyListIsOneLayer>,
+    ) {
         let spaces = self.tables.spaces();
-        let mut placement = ListPlacement {
-            runs: Vec::with_capacity(self.list.run_count()),
-            ..Default::default()
-        };
+        let mut placement = ListPlacement::default();
         let (swept, runs_of_space) = self.animated_spaces(&mut placement.animations_without_layers);
-        for (i, run) in self.list.runs().enumerate() {
-            let mut space = self.tables.deepest_space_of(run.context.spatial);
-            if is_animated_space(&spaces[space.0]) && swept[space.0].is_none() {
-                space = spaces[space.0].parent_index;
-            }
-            placement.runs.push(self.place_run_at_or_above(i, run, space));
-        }
+        let runs_placed;
+        (placement.runs, runs_placed) = self.place_runs(&swept, runs_before);
         (placement.placed_media, placement.media_without_layers) = self.place_media(&placement.runs);
         let animated_effect = self.animated_effects_with_layers(scene, &mut placement.animations_without_layers);
         let mut state = ScenePlacement {
@@ -256,7 +261,7 @@ impl ListBeingPlaced<'_> {
         let groups = state.emit(&roots, prefix, &mut composited_reader_bounds);
         state.finish_placement();
         self.collect_backdrop_reads(&mut state.result, &composited_reader_bounds);
-        (state.result, groups)
+        (state.result, runs_placed, groups)
     }
 }
 
