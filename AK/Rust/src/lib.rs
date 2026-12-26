@@ -412,6 +412,18 @@ impl Utf16String {
 }
 
 impl Utf16String {
+    /// Whether the string has a long allocation that no other string refers to. Another thread may take a reference right
+    /// after, if it can reach the string.
+    pub fn owns_its_storage_alone(&self) -> bool {
+        let raw = self.raw_identity();
+        // SAFETY: The string keeps its allocation, which starts with this header, alive.
+        has_long_storage(raw)
+            && unsafe { &*std::ptr::with_exposed_provenance::<Utf16StringDataHeader>(raw) }
+                .reference_count
+                .load(Ordering::Relaxed)
+                == 1
+    }
+
     /// Creates a string in AK's native representation and initializes its storage from UTF-8.
     pub fn from_utf8(string: &str) -> Self {
         if let Some(string) = Self::try_from_ascii(string.as_bytes()) {

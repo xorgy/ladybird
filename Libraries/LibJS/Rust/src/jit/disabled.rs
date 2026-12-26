@@ -117,6 +117,8 @@ pub mod code {
 
         pub fn drop_jit_code_that_lost_embedded_cells(&self, _vm: &Vm, _sweep: &Sweep<'_>) {}
 
+        pub fn note_that_inlined_executables_ran(&self, _vm: &Vm) {}
+
         pub fn jit_compile_state(&self) -> CompileState {
             CompileState::None
         }

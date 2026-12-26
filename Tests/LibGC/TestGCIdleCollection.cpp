@@ -6,6 +6,7 @@
 
 #include <AK/JsonObject.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
 #include <LibGC/Heap.h>
@@ -137,4 +138,80 @@ TEST_CASE(a_gap_of_the_event_loop_collects_once_a_share_of_the_budget_is_used)
     heap.add_stats(stats);
     EXPECT_EQ(stats.get_u64("gc.collections"sv), 1u);
     EXPECT_EQ(stats.get_string("gc.last_trigger"sv), "event loop gap"sv);
+}
+
+static u64 collections_of(GC::Heap& heap)
+{
+    AK::JsonObject stats;
+    heap.add_stats(stats);
+    return stats.get_u64("gc.collections"sv).value();
+}
+
+TEST_CASE(patient_external_memory_does_not_bring_the_next_collection_forward)
+{
+    Core::EventLoop event_loop;
+    GC::Heap heap([](auto&) { }, GC::Heap::BecomeThreadDefault::No);
+    heap.enable_stats();
+
+    // As much as a page full of pictures, which would be over the threshold for cells.
+    for (size_t i = 0; i < 60; ++i)
+        heap.did_allocate_patient_external_memory(MiB);
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(100), [] { });
+    timer->start();
+    event_loop.spin_until([&] { return !timer->is_active(); });
+    EXPECT_EQ(collections_of(heap), 0u);
+}
+
+TEST_CASE(patient_external_memory_over_its_limit_is_collected_in_a_gap)
+{
+    Core::EventLoop event_loop;
+    GC::Heap heap([](auto&) { }, GC::Heap::BecomeThreadDefault::No);
+    heap.enable_stats();
+
+    s_abandoned_cell_was_destroyed = false;
+    allocate_abandoned_cell(heap);
+    GC::scrub_stack_for_testing();
+
+    heap.did_allocate_patient_external_memory(65 * MiB);
+    EXPECT_EQ(collections_of(heap), 0u);
+    event_loop.spin_until([] { return s_abandoned_cell_was_destroyed; });
+    EXPECT_EQ(collections_of(heap), 1u);
+}
+
+TEST_CASE(patient_external_memory_far_over_its_limit_is_collected_at_once)
+{
+    Core::EventLoop event_loop;
+    GC::Heap heap([](auto&) { }, GC::Heap::BecomeThreadDefault::No);
+    heap.enable_stats();
+
+    heap.did_allocate_patient_external_memory(81 * MiB, GC::Heap::MayCollectNow::No);
+    EXPECT_EQ(collections_of(heap), 0u);
+    heap.did_allocate_patient_external_memory(1);
+    EXPECT_EQ(collections_of(heap), 1u);
+
+    // What was let go of does not count.
+    heap.did_allocate_patient_external_memory(60 * MiB);
+    heap.did_free_patient_external_memory(60 * MiB);
+    heap.did_allocate_patient_external_memory(60 * MiB);
+    EXPECT_EQ(collections_of(heap), 1u);
+}
+
+TEST_CASE(patient_external_memory_waits_for_the_collection_of_an_abandoned_object_graph)
+{
+    Core::EventLoop event_loop;
+    GC::Heap heap([](auto&) { }, GC::Heap::BecomeThreadDefault::No);
+    heap.enable_stats();
+
+    // What the graph leaves behind does not count against what replaces it.
+    heap.did_allocate_patient_external_memory(60 * MiB);
+    heap.did_abandon_object_graph();
+    heap.did_allocate_patient_external_memory(65 * MiB);
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(100), [] { });
+    timer->start();
+    event_loop.spin_until([&] { return !timer->is_active(); });
+    EXPECT_EQ(collections_of(heap), 0u);
+
+    // It does not wait for it without a bound.
+    heap.did_allocate_patient_external_memory(16 * MiB);
+    EXPECT_EQ(collections_of(heap), 1u);
 }

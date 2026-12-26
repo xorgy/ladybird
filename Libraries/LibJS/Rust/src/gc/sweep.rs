@@ -7,6 +7,8 @@
 //! The sweep callback of a collection, which runs once the marks are final and before the cells that died are swept,
 //! and has what holds cells without keeping them alive forget the ones that died.
 
+use core::cell::Cell;
+
 use libgc_api::capi;
 
 use crate::interpreter::vm::Vm;
@@ -19,6 +21,8 @@ use crate::runtime::finalization_registry::FinalizationRegistry;
 pub struct Sweep<'vm> {
     vm: &'vm Vm,
     moves_cells: bool,
+    frees_only_young_cells: bool,
+    dead_cells_found: Cell<usize>,
 }
 
 impl<'vm> Sweep<'vm> {
@@ -31,14 +35,37 @@ impl<'vm> Sweep<'vm> {
         let moves_cells = vm
             .heap_if_held()
             .is_some_and(|heap| capi::gc_heap_is_moving_cells(heap.handle()));
-        Self { vm, moves_cells }
+        let frees_only_young_cells = vm
+            .heap_if_held()
+            .is_some_and(|heap| capi::gc_heap_frees_only_young_cells(heap.handle()));
+        Self {
+            vm,
+            moves_cells,
+            frees_only_young_cells,
+            dead_cells_found: Cell::new(0),
+        }
     }
 
     /// Whether `cell`, which something held without keeping it alive, did not survive the collection.
     pub fn is_dead<T>(&self, cell: Gc<T>) -> bool {
         // SAFETY: The marks are final and no cell has been swept yet. Even a cell that died still has a live
         //         header until the allocator frees it, so only its mark bit tells us whether it survived.
-        !unsafe { capi::gc_cell_is_marked(cell.as_ptr().cast()) }
+        let is_dead = !unsafe { capi::gc_cell_is_marked(cell.as_ptr().cast()) };
+        if is_dead {
+            self.dead_cells_found.set(self.dead_cells_found.get() + 1);
+        }
+        is_dead
+    }
+
+    /// How many cells this found dead so far, one held in several places each time.
+    pub fn dead_cells_found(&self) -> usize {
+        self.dead_cells_found.get()
+    }
+
+    /// Whether every cell that survived the last collection survives this one too, and stays where it is. What holds
+    /// only such cells has none to forget.
+    pub fn keeps_all_old_cells(&self) -> bool {
+        self.frees_only_young_cells && !self.moves_cells
     }
 
     /// Whether `cell`, which a cache held without keeping it alive, did not survive the collection, or moves in it. A

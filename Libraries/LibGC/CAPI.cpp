@@ -374,9 +374,24 @@ void gc_heap_did_allocate_external_memory(GCHeap* heap, size_t size)
     as_heap(heap).did_allocate_external_memory(size);
 }
 
+void gc_heap_did_allocate_external_memory_without_collecting(GCHeap* heap, size_t size)
+{
+    as_heap(heap).did_allocate_external_memory_without_collecting(size);
+}
+
 void gc_heap_did_free_external_memory(GCHeap* heap, size_t size)
 {
     as_heap(heap).did_free_external_memory(size);
+}
+
+void gc_heap_did_allocate_patient_external_memory(GCHeap* heap, size_t size)
+{
+    as_heap(heap).did_allocate_patient_external_memory(size);
+}
+
+void gc_heap_did_free_patient_external_memory(GCHeap* heap, size_t size)
+{
+    as_heap(heap).did_free_patient_external_memory(size);
 }
 
 GCAllocator* gc_allocator_create(GCCellTypeInfo const* type_info, char const* name, size_t name_length, void const* foreign_type)
@@ -496,6 +511,11 @@ bool gc_cell_will_move(GCCell const* cell)
 bool gc_heap_is_moving_cells(GCHeap const* heap)
 {
     return as_heap(heap).is_moving_cells();
+}
+
+bool gc_heap_frees_only_young_cells(GCHeap const* heap)
+{
+    return as_heap(heap).frees_only_young_cells();
 }
 
 void gc_heap_record_slot(GCHeap* heap, void const* slot, int kind)

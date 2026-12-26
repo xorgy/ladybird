@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering,
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use ak::waiter_list::AgentWaiter;
 use ak::{Utf16FlyString, Utf16String};
@@ -2151,15 +2151,40 @@ impl Vm {
     }
 
     /// Forgets the cells that died in this collection from the inline caches of executables and static call sites.
+    ///
+    /// OPTIMIZATION: Nothing but running an executable gives its caches, its feedback and its JIT code cells to hold. So
+    ///               when a collection keeps all old cells, an executable that did not run since the last one has none
+    ///               to forget. On a page with thousands of functions, looking anyway took longer than marking did.
     fn remove_dead_cells_from_property_lookup_caches(&self, sweep: &Sweep<'_>) {
+        // Checks that the executables skipped have no dead cells.
+        static VERIFIES_SKIPPED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("LIBGC_VERIFY_MINOR_GC").is_some_and(|value| value != "0"));
+        let skips_idle = sweep.keeps_all_old_cells();
+        if skips_idle {
+            // NB: Inlined functions run in the frames of the code that inlined them, and may fill their own caches there.
+            //     They outlive the inlining function sometimes, which is intact until the sweep if it died.
+            for executable in self.executables.borrow().iter() {
+                if executable.head.idle_collection_count.get() == 0 {
+                    executable.note_that_inlined_executables_ran(self);
+                }
+            }
+        }
         self.executables.borrow_mut().retain(|executable| {
             if sweep.is_dead(*executable) {
                 executable.free_jit_entry_slot(self, sweep);
                 return false;
             }
-            executable.remove_dead_cells(sweep);
-            executable.drop_jit_code_that_lost_embedded_cells(self, sweep);
             let idle_collection_count = &executable.head.idle_collection_count;
+            let has_run = idle_collection_count.get() == 0;
+            if !skips_idle || has_run || *VERIFIES_SKIPPED {
+                let dead_cells_found = sweep.dead_cells_found();
+                executable.remove_dead_cells(sweep);
+                executable.drop_jit_code_that_lost_embedded_cells(self, sweep);
+                assert!(
+                    !skips_idle || has_run || sweep.dead_cells_found() == dead_cells_found,
+                    "an executable that did not run holds a cell made since the last collection"
+                );
+            }
             idle_collection_count.set(idle_collection_count.get().saturating_add(1));
             true
         });

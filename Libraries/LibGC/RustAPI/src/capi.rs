@@ -155,7 +155,10 @@ unsafe extern "C" {
         context: *mut c_void,
     );
     pub safe fn gc_heap_did_allocate_external_memory(heap: &GCHeap, size: usize);
+    pub safe fn gc_heap_did_allocate_external_memory_without_collecting(heap: &GCHeap, size: usize);
     pub safe fn gc_heap_did_free_external_memory(heap: &GCHeap, size: usize);
+    pub safe fn gc_heap_did_allocate_patient_external_memory(heap: &GCHeap, size: usize);
+    pub safe fn gc_heap_did_free_patient_external_memory(heap: &GCHeap, size: usize);
 
     pub fn gc_allocator_create(
         type_info: *const CellTypeInfo,
@@ -185,6 +188,7 @@ unsafe extern "C" {
     pub fn gc_cell_is_marked(cell: *const c_void) -> bool;
     pub fn gc_cell_will_move(cell: *const c_void) -> bool;
     pub safe fn gc_heap_is_moving_cells(heap: &GCHeap) -> bool;
+    pub safe fn gc_heap_frees_only_young_cells(heap: &GCHeap) -> bool;
     pub fn gc_heap_record_slot(heap: *mut GCHeap, slot: *const c_void, kind: c_int);
     pub fn gc_cell_identity_hash(cell: *const c_void) -> u32;
     pub fn gc_marker_visit_cell(marker: *mut GCMarker, cell: *mut c_void);

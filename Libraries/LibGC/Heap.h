@@ -168,6 +168,10 @@ public:
     // Whether the collection in progress may move cells, which only a collection that does not scan the stack does.
     bool is_moving_cells() const { return m_evacuation; }
 
+    // Whether the collection in progress frees only cells made since the last one. What survived that one, whether or
+    // not anything still refers to it, survives this one.
+    bool frees_only_young_cells() const { return is_minor_collection(); }
+
     // Whether LIBGC_MOVE_EVERYTHING has every collection that does not scan the stack move every cell it can, which
     // test runners use to collect without scanning the stack where they safely can.
     static bool moves_everything();
@@ -250,7 +254,19 @@ public:
     WeakImpl* create_weak_impl(void*);
 
     void did_allocate_external_memory(size_t);
+    // The same from a place that must not collect: the next allocation of a cell does, if it is due.
+    void did_allocate_external_memory_without_collecting(size_t);
     void did_free_external_memory(size_t);
+
+    // The same for bytes that came from elsewhere and are kept as they are, like those of a response body or an image,
+    // of which a page can load many times what it allocates otherwise. They do not bring the next collection of cells
+    // forward, and get a collection of their own, in a gap of the event loop, once enough of them piled up.
+    enum class MayCollectNow : u8 {
+        No,
+        Yes,
+    };
+    void did_allocate_patient_external_memory(size_t, MayCollectNow = MayCollectNow::Yes);
+    void did_free_patient_external_memory(size_t);
 
     // Tells the heap that a large graph of objects, such as a page that went away, has likely just become garbage.
     // Nothing about allocation shows that, so this brings the next collection forward, and hands what that collection
@@ -397,6 +413,8 @@ private:
     void stop_incremental_sweep_timer();
     void sweep_on_timer();
 
+    size_t patient_external_bytes_limit() const;
+    bool gap_collection_is_due() const;
     void start_idle_gc_timer();
     void idle_gc_on_timer();
     void start_gap_collection_timer();
@@ -426,6 +444,8 @@ private:
 
     size_t m_gc_bytes_threshold { 0 };
     size_t m_allocated_bytes_since_last_gc { 0 };
+    // What did_allocate_patient_external_memory() counted since the last full collection.
+    size_t m_patient_external_bytes { 0 };
 
     bool m_should_collect_on_every_allocation { false };
 

@@ -891,8 +891,23 @@ impl Heap {
         capi::gc_heap_did_allocate_external_memory(self.handle(), size);
     }
 
+    /// The same from a place that must not collect: the next allocation of a cell does, if a collection is due.
+    pub fn did_allocate_external_memory_without_collecting(&self, size: usize) {
+        capi::gc_heap_did_allocate_external_memory_without_collecting(self.handle(), size);
+    }
+
     pub fn did_free_external_memory(&self, size: usize) {
         capi::gc_heap_did_free_external_memory(self.handle(), size);
+    }
+
+    /// Counts bytes that came from elsewhere and are kept as they are, like those of a response body or an image. They
+    /// wait for a collection of their own, which this may start if there are far too many.
+    pub fn did_allocate_patient_external_memory(&self, size: usize) {
+        capi::gc_heap_did_allocate_patient_external_memory(self.handle(), size);
+    }
+
+    pub fn did_free_patient_external_memory(&self, size: usize) {
+        capi::gc_heap_did_free_patient_external_memory(self.handle(), size);
     }
 
     pub fn account_external_memory_change(&self, old_size: usize, new_size: usize) {

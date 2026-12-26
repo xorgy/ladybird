@@ -27,6 +27,7 @@
 #include <AK/Time.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/File.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/ThreadEventQueue.h>
@@ -130,6 +131,14 @@ static constexpr size_t GC_GAP_COLLECTION_BUDGET_SHARE_DENOMINATOR { 4 };
 static constexpr int GC_GAP_QUIET_MS = 2;
 static constexpr u64 GC_GAP_QUIET_BYTES { 64 * KiB };
 static constexpr double GC_GAP_TIME_FRACTION { 0.05 };
+
+// Patient external bytes are collected in a gap of the event loop once they reach this much, or this share of all the
+// external memory that was alive, whichever is more. A page that keeps what it loads is then marked a number of times that
+// only grows with the logarithm of its size. A page that leaves no gap, or whose gaps wait for the collection of an
+// abandoned object graph, is collected from an allocation once the bytes are this share over that limit.
+static constexpr size_t GC_MIN_PATIENT_EXTERNAL_BYTES { 64 * MiB };
+static constexpr size_t GC_PATIENT_EXTERNAL_LIVE_SHARE_DENOMINATOR { 2 };
+static constexpr size_t GC_PATIENT_EXTERNAL_OVERRUN_DENOMINATOR { 4 };
 
 // The shortest time from hearing of an abandoned object graph to collecting it. Whatever replaces the graph, like the
 // next page, gets this long to settle, and a burst of abandoned graphs, like closing a window of tabs, shares one
@@ -638,6 +647,7 @@ void Heap::add_stats(AK::JsonObject& values) const
     VERIFY(m_stats);
     values.set("gc.allocated_bytes_total"sv, total_allocated_bytes());
     values.set("gc.allocated_bytes_since_gc"sv, m_allocated_bytes_since_last_gc);
+    values.set("gc.patient_external_bytes"sv, m_patient_external_bytes);
     values.set("gc.heap_blocks"sv, block_count());
     values.set("gc.heap_block_bytes"sv, block_bytes());
     values.set("gc.cell_allocators"sv, m_all_cell_allocators.size_slow());
@@ -792,6 +802,11 @@ void Heap::did_allocate_external_memory(size_t size)
     will_allocate(size);
 }
 
+void Heap::did_allocate_external_memory_without_collecting(size_t size)
+{
+    will_allocate(size, TriggersCollection::No);
+}
+
 void Heap::did_free_external_memory(size_t size)
 {
     if (size > m_allocated_bytes_since_last_gc) {
@@ -800,6 +815,46 @@ void Heap::did_free_external_memory(size_t size)
     }
 
     set_allocated_bytes_since_last_gc(m_allocated_bytes_since_last_gc - size);
+}
+
+size_t Heap::patient_external_bytes_limit() const
+{
+    return max(GC_MIN_PATIENT_EXTERNAL_BYTES, m_marked_external_bytes / GC_PATIENT_EXTERNAL_LIVE_SHARE_DENOMINATOR);
+}
+
+void Heap::did_allocate_patient_external_memory(size_t size, MayCollectNow may_collect_now)
+{
+    ASSERT(!heap_access_is_forbidden_on_this_thread());
+    ASSERT(is_on_owner_thread());
+    m_patient_external_bytes = AK::saturating_add(m_patient_external_bytes, size);
+
+    // NB: A page that goes quiet below the limit is collected by the idle timer.
+    if (!m_idle_gc_timer || !m_idle_gc_timer->is_active())
+        start_idle_gc_timer();
+
+    auto limit = patient_external_bytes_limit();
+    if (m_patient_external_bytes <= limit)
+        return;
+
+    auto hard_limit = AK::saturating_add(limit, limit / GC_PATIENT_EXTERNAL_OVERRUN_DENOMINATOR);
+    // NB: See will_allocate() for why a sweep in progress keeps this from collecting.
+    if (m_patient_external_bytes > hard_limit && may_collect_now == MayCollectNow::Yes && m_block_sweeps_in_progress == 0) {
+        m_reducing_memory = false;
+        m_compacted_since_activity = false;
+        m_should_compact = false;
+        TemporaryChange trigger { g_collection_trigger, CollectionTrigger::Allocation };
+        finish_pending_incremental_sweep();
+        collect_garbage(CollectionType::CollectGarbage);
+        return;
+    }
+
+    if (!m_gap_collection_timer || !m_gap_collection_timer->is_active())
+        start_gap_collection_timer();
+}
+
+void Heap::did_free_patient_external_memory(size_t size)
+{
+    m_patient_external_bytes = AK::saturating_sub(m_patient_external_bytes, size);
 }
 
 static double allocation_budget_for_gc_cost(double allocation_bytes_per_second, i64 collection_duration_ns)
@@ -1319,6 +1374,7 @@ void Heap::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, Collecti
     };
 
     VERIFY(!m_collecting_garbage);
+    Core::LoopSite site { "garbage-collection"sv, static_cast<i32>(to_underlying(collection_type)) };
 
     if (collection_type == CollectionType::CollectYoungGarbage && !can_collect_only_young_garbage())
         collection_type = CollectionType::CollectGarbage;
@@ -1434,6 +1490,9 @@ void Heap::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, Collecti
     // NB: Whatever started this collection, what was allocated before it is no longer garbage that the idle timer or
     //     the allocation threshold should count.
     set_allocated_bytes_since_last_gc(0);
+    // NB: A minor collection leaves the old cells that may own these bytes.
+    if (!is_minor_collection())
+        m_patient_external_bytes = 0;
 
     if (m_stats) {
         m_stats->pause_duration_ns = m_last_collection_end_ns - mark_start_ns;
@@ -2800,7 +2859,7 @@ void Heap::idle_gc_on_timer()
     };
     // Promoted cells can become garbage as soon as the mutator resumes. Even if it makes no more allocations,
     // the idle timer should still get to do a full collection.
-    auto garbage = m_allocated_bytes_since_last_gc;
+    auto garbage = AK::saturating_add(m_allocated_bytes_since_last_gc, m_patient_external_bytes);
     if (m_minor_collections_since_full)
         garbage = max(AK::saturating_add(garbage, old_generation_growth()), static_cast<size_t>(1));
     auto decision = m_idle_collection_policy.evaluate(total_allocated_bytes(), garbage, m_gc_bytes_threshold, steady_budget);
@@ -2854,10 +2913,16 @@ void Heap::start_gap_collection_timer()
     m_gap_collection_timer->restart(AK::Duration::from_milliseconds(GC_GAP_QUIET_MS));
 }
 
+bool Heap::gap_collection_is_due() const
+{
+    return m_allocated_bytes_since_last_gc > m_gc_bytes_threshold / GC_GAP_COLLECTION_BUDGET_SHARE_DENOMINATOR
+        || m_patient_external_bytes > patient_external_bytes_limit();
+}
+
 void Heap::gap_collection_on_timer()
 {
     // NB: Another collection may have come first. The timer starts again once enough is allocated, see will_allocate().
-    if (m_allocated_bytes_since_last_gc <= m_gc_bytes_threshold / GC_GAP_COLLECTION_BUDGET_SHARE_DENOMINATOR)
+    if (!gap_collection_is_due())
         return;
 
     // A deferral means now is not a safe time to collect, and a nested event loop runs in the middle of a task. Both
@@ -2865,8 +2930,12 @@ void Heap::gap_collection_on_timer()
     if (is_gc_deferred() || Core::ThreadEventQueue::current().is_processing_nested())
         return;
 
+    // Near the hard limit, use the first safe timer callback. Waiting another turn can force an in-script
+    // collection while the current job still keeps every dereferenced WeakRef target alive.
+    auto limit = patient_external_bytes_limit();
+    bool under_pressure = m_patient_external_bytes > AK::saturating_add(limit, limit / (2 * GC_PATIENT_EXTERNAL_OVERRUN_DENOMINATOR));
     // NB: An abandoned object graph gets time to settle before its collection, which also does what this one would.
-    if (m_abandoned_object_graph_state == AbandonedObjectGraphState::WaitingToCollect)
+    if (!under_pressure && m_abandoned_object_graph_state == AbandonedObjectGraphState::WaitingToCollect)
         return;
 
     auto wait_for_quiet = [&] {
@@ -2881,7 +2950,7 @@ void Heap::gap_collection_on_timer()
     auto allocated_since_last_check = total_allocated_bytes() - m_total_allocated_bytes_at_last_gap_check;
     m_total_allocated_bytes_at_last_gap_check = total_allocated_bytes();
     bool was_quiet = exchange(m_last_gap_check_was_quiet, is_quiet);
-    if (!was_quiet || !is_quiet || allocated_since_last_check > GC_GAP_QUIET_BYTES) {
+    if (!under_pressure && (!is_quiet || !was_quiet || allocated_since_last_check > GC_GAP_QUIET_BYTES)) {
         wait_for_quiet();
         return;
     }
@@ -2889,10 +2958,10 @@ void Heap::gap_collection_on_timer()
     // NB: The sweep of the last collection sets the budget and decides whether minor collections still pay, so it ends
     //     before the choice.
     finish_pending_incremental_sweep();
-    if (m_allocated_bytes_since_last_gc <= m_gc_bytes_threshold / GC_GAP_COLLECTION_BUDGET_SHARE_DENOMINATOR)
+    if (!gap_collection_is_due())
         return;
     auto collection_type = collection_type_for_allocation();
-    if (!can_collect_only_young_garbage())
+    if (!can_collect_only_young_garbage() || m_patient_external_bytes > patient_external_bytes_limit())
         collection_type = CollectionType::CollectGarbage;
     auto mark_duration_ns = collection_type == CollectionType::CollectYoungGarbage ? m_last_minor_mark_duration_ns : m_last_full_mark_duration_ns;
     auto min_ns_between_collections = static_cast<i64>(static_cast<double>(mark_duration_ns) * (1 - GC_GAP_TIME_FRACTION) / GC_GAP_TIME_FRACTION);
@@ -2942,6 +3011,9 @@ void Heap::did_abandon_object_graph()
     if (m_abandoned_object_graph_state == AbandonedObjectGraphState::WaitingToCollect)
         return;
     m_abandoned_object_graph_state = AbandonedObjectGraphState::WaitingToCollect;
+    // NB: This collection is certain to come, and takes what the graph leaves behind. Whatever replaces the graph, like the
+    //     next page, starts to count anew, or the bytes of both would soon have another collection interrupt it.
+    m_patient_external_bytes = 0;
 
     if (!m_abandoned_object_graph_timer) {
         m_abandoned_object_graph_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(GC_ABANDONED_OBJECT_GRAPH_MIN_DELAY_MS), [this] {

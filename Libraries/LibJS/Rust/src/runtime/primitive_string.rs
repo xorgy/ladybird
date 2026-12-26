@@ -267,7 +267,24 @@ impl PrimitiveString {
             return Self::create_from_nontrivial_fly_string(vm, &to_utf16_fly_string(&string));
         }
 
+        Self::account_for_new_storage(vm, &string);
         vm.heap().allocate(|_| Self::new(string))
+    }
+
+    /// Counts the storage of a string towards the next collection, where it is large and was made for the string.
+    ///
+    /// A few cells of strings can hold gigabytes that way: script that appends to a string and looks at it each time makes
+    /// a whole one at each step, and ran out of memory before the cells alone were worth a collection.
+    fn account_for_new_storage(vm: &Vm, string: &Utf16String) {
+        /// Smaller strings come with enough cells to have them collected.
+        const LARGE: usize = 1024;
+
+        // NB: Many cells can share one storage, such as those for the text of a node that script reads again and again.
+        //     Counting it for each would have the heap collect without need.
+        let size = utf16_string_external_memory_size(string);
+        if size >= LARGE && string.owns_its_storage_alone() {
+            vm.heap().did_allocate_external_memory_without_collecting(size);
+        }
     }
 
     /// The string, or a RangeError if it is longer than a string can be.
@@ -803,6 +820,7 @@ impl PrimitiveString {
 
     fn set_resolved_utf16_string(&self, string: Utf16String) {
         assert!(self.deferred_kind() != DeferredKind::None);
+        Self::account_for_new_storage(Vm::of_cell(self), &string);
         // SAFETY: No reference to the parts escapes a read of a deferred string. They need no destructor.
         //         This is the only change to a string's external memory. Remember it for the next collection.
         unsafe {

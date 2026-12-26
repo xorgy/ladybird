@@ -487,6 +487,14 @@ impl JitCode {
         }
     }
 
+    /// The executables of the functions the code inlined.
+    pub fn inlined_executables(&self) -> impl Iterator<Item = Gc<Executable>> {
+        self.snapshot_executables
+            .iter()
+            .skip(1)
+            .map(|snapshot| snapshot.executable)
+    }
+
     /// Whether a cell the code embeds or an inlined function died in the collection.
     fn lost_embedded_cell(&self, sweep: &Sweep<'_>) -> bool {
         self.cells_held_by_realm().any(|cell| sweep.is_dead(cell))
@@ -1113,6 +1121,19 @@ impl Executable {
         table.attach_code(slot, code, defer_gc);
         self.set_jit_compile_state(CompileState::Installed);
         self.head.tier_up_budget.set(tier_up_budget);
+        // NB: The code can hold cells made since the last collection, which the next one has to look at.
+        self.head.idle_collection_count.set(0);
+    }
+
+    /// Has the executables that this one's code inlined count as entered like this one, for a collection that skips
+    /// those that were not (see `Vm::remove_dead_cells_from_property_lookup_caches()`).
+    pub fn note_that_inlined_executables_ran(&self, vm: &Vm) {
+        let Some(code) = self.jit_code(vm) else {
+            return;
+        };
+        for executable in code.inlined_executables() {
+            executable.head.idle_collection_count.set(0);
+        }
     }
 
     /// Stops entering the executable's JIT code and drops it once no live frame of the executable is run by JIT code
@@ -1219,6 +1240,8 @@ impl Executable {
 
     /// Drops the executable's discarded code, which no frame runs anymore.
     fn detach_jit_code(&self, vm: &Vm) {
+        // NB: The next collection cannot ask the code anymore.
+        self.note_that_inlined_executables_ran(vm);
         let state = self.jit_state();
         let (table, slot) = self.jit_entry_table_slot(vm).expect("the code is attached");
         table.detach_code(slot, vm.jit.parking_for_detached_code());

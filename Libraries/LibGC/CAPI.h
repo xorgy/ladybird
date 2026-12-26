@@ -157,7 +157,10 @@ GC_API void gc_heap_register_sweep_callback(GCHeap*, GCCallback, void* context);
 // Runs before every collection that a timer starts, when it is still safe to allocate. There is no way to unregister it.
 GC_API void gc_heap_register_before_timer_collection_callback(GCHeap*, GCCallback, void* context);
 GC_API void gc_heap_did_allocate_external_memory(GCHeap*, size_t);
+GC_API void gc_heap_did_allocate_external_memory_without_collecting(GCHeap*, size_t);
 GC_API void gc_heap_did_free_external_memory(GCHeap*, size_t);
+GC_API void gc_heap_did_allocate_patient_external_memory(GCHeap*, size_t);
+GC_API void gc_heap_did_free_patient_external_memory(GCHeap*, size_t);
 
 // The type info and the name must outlive the allocator, and the allocator must outlive every heap it allocated from.
 // The blocks of the allocator hold foreign_type, which also names the type of the cells for the whole process:
@@ -244,6 +247,8 @@ GC_API bool gc_cell_is_marked(GCCell const*);
 GC_API bool gc_cell_will_move(GCCell const*);
 // Whether the collection in progress may move cells.
 GC_API bool gc_heap_is_moving_cells(GCHeap const*);
+// Whether the collection in progress frees only cells made since the last one: every other cell survives it.
+GC_API bool gc_heap_frees_only_young_cells(GCHeap const*);
 // What a slot handed to gc_heap_record_slot() holds.
 enum {
     // A NaN-boxed value, which may hold a cell.
