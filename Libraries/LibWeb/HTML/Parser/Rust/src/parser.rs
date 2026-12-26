@@ -30,6 +30,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::ptr::NonNull;
 use std::ptr::addr_of_mut;
+use std::time::Instant;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -494,6 +495,9 @@ struct ParserState {
     // NB: The parser stops parsing once this run returns, see TreeConstruction::take_stop_parsing_request().
     stop_parsing_requested: bool,
     parser_pause_requested: bool,
+    /// When this run should stop between two tokens although it has more input, see RunResult::Yield.
+    yield_at: Option<Instant>,
+    yielded: bool,
     foster_parenting_enabled: bool,
     frameset_ok: bool,
     // https://html.spec.whatwg.org/multipage/parsing.html#parser-sanitizer-configuration
@@ -532,6 +536,8 @@ impl ParserState {
             pending_meta_element: None,
             stop_parsing_requested: false,
             parser_pause_requested: false,
+            yield_at: None,
+            yielded: false,
             foster_parenting_enabled: false,
             frameset_ok: true,
             sanitizing: false,
@@ -770,6 +776,7 @@ impl<'run> TreeBuilder<'run> {
     fn run(&mut self, stop_at_insertion_point: bool) {
         // NB: The tokenizer puts every token here, and the rules below read it where it is.
         let mut token = Token::default();
+        let mut tokens_until_clock_read = TOKENS_PER_CLOCK_READ;
         loop {
             if !stop_at_insertion_point
                 && !self.next_line_feed_can_be_ignored
@@ -847,6 +854,16 @@ impl<'run> TreeBuilder<'run> {
             }
             if is_eof {
                 break;
+            }
+            if let Some(yield_at) = self.yield_at {
+                tokens_until_clock_read -= 1;
+                if tokens_until_clock_read == 0 {
+                    tokens_until_clock_read = TOKENS_PER_CLOCK_READ;
+                    if Instant::now() >= yield_at {
+                        self.yielded = true;
+                        break;
+                    }
+                }
             }
         }
         self.flush_character_insertions();
@@ -5894,7 +5911,12 @@ pub enum RunResult {
     /// Tree construction inserted a meta element whose encoding declaration the parser has to look at before
     /// tokenization can go on, see TreeConstruction::take_pending_meta_element().
     ProcessMetaElement,
+    /// The time the run was given is over, and there may be more input.
+    Yield,
 }
+
+/// How many tokens a run with a time limit processes between two looks at the clock.
+const TOKENS_PER_CLOCK_READ: u32 = 32;
 
 /// What the HTML fragment parsing algorithm gives the tree construction stage.
 pub struct FragmentToParse<'a> {
@@ -6011,7 +6033,7 @@ impl TreeConstruction {
     }
 
     /// Runs the tree builder on the tokens of `tokenizer`, until it runs out of input or something has to happen
-    /// before it can go on, which the result says.
+    /// before it can go on, which the result says. With `yield_at`, it also stops soon after that time.
     ///
     /// # Safety
     ///
@@ -6025,12 +6047,15 @@ impl TreeConstruction {
         scripting_enabled: bool,
         allow_declarative_shadow_roots: bool,
         stop_at_insertion_point: bool,
+        yield_at: Option<Instant>,
     ) -> RunResult {
         // SAFETY: Guaranteed by the caller. The writes end before anything calls into the host.
         unsafe {
             (*this).state.scripting_enabled = scripting_enabled;
             (*this).state.allow_declarative_shadow_roots = allow_declarative_shadow_roots;
             (*this).state.parser_pause_requested = false;
+            (*this).state.yield_at = yield_at;
+            (*this).state.yielded = false;
         }
         let tokenizer = NonNull::new(tokenizer).unwrap();
         // SAFETY: Guaranteed by the caller.
@@ -6047,6 +6072,9 @@ impl TreeConstruction {
         }
         if state.pending_meta_element.is_some() {
             return RunResult::ProcessMetaElement;
+        }
+        if state.yielded {
+            return RunResult::Yield;
         }
         RunResult::Ok
     }

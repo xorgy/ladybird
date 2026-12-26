@@ -1,0 +1,4 @@
+A timer ran while the document was parsed: true
+Scripts, parsed and written elements in order: true
+Paragraphs: 80
+Last element: end

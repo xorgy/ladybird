@@ -14,6 +14,7 @@ use super::test_host::FakeNodeKind;
 use super::test_host::TEST_HOST;
 use crate::tokenizer::HtmlTokenizer;
 use ak::Utf16View;
+use std::time::Instant;
 
 const HTML_ELEMENT: FakeNodeKind = FakeNodeKind::Element(RustFfiHtmlNamespace::Html);
 
@@ -48,6 +49,7 @@ impl ScriptCreatedParser {
                 true,
                 false,
                 stop_at_insertion_point,
+                None,
             )
         };
         assert_eq!(result, RunResult::Ok);
@@ -212,5 +214,42 @@ fn text_is_inserted_as_one_node_however_the_tokenizer_emits_it() {
     assert_eq!(
         kinds_of(&test_host::children(paragraph)),
         [FakeNodeKind::Text("a\u{fffd}b".to_string())]
+    );
+}
+
+#[test]
+fn run_with_a_time_limit_stops_between_tokens_and_goes_on_there() {
+    const ROW_COUNT: usize = 200;
+    let markup = "<table><tr><td>cell</td></tr></table>".repeat(ROW_COUNT);
+    let mut parser = ScriptCreatedParser::open();
+    parser.tokenizer().append_input(Utf16View::Latin1(markup.as_bytes()));
+    parser.tokenizer().insert_eof();
+
+    let mut yields = 0;
+    loop {
+        // SAFETY: The state and the tokenizer are live, and the nodes are for the test host.
+        let result = unsafe {
+            TreeConstruction::run(
+                &raw mut parser.parser,
+                &TEST_HOST,
+                &raw mut parser.tokenizer,
+                test_host::fake_parser_host(),
+                true,
+                false,
+                false,
+                Some(Instant::now()),
+            )
+        };
+        match result {
+            RunResult::Yield => yields += 1,
+            RunResult::Ok => break,
+            other => panic!("the run stopped with {other:?}"),
+        }
+    }
+
+    assert!(yields >= ROW_COUNT / 32, "{yields} yields");
+    assert_eq!(
+        kinds_of(&test_host::children(body_element())),
+        vec![HTML_ELEMENT; ROW_COUNT]
     );
 }

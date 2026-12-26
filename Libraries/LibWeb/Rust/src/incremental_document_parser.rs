@@ -18,6 +18,7 @@ use core::cell::Cell;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -86,12 +87,35 @@ unsafe extern "C" {
 }
 
 // NB: A document that arrives faster than we can parse it would otherwise keep the event loop for as long as that
-//     takes. The first slices are short, so that the first rendering update has little to lay out. After those,
-//     longer slices spare us laying out a document over and over while it is still growing.
+//     takes, and so would one that arrived while the parser waited for a script. The first slices are short, so that
+//     the first rendering update has little to lay out. After those, a slice is as long as it takes to spend twice as
+//     much time on parsing as on what the event loop does in between, which spares us laying out a document over and
+//     over while it is still growing, within limits that keep the page answering input.
 const MAXIMUM_BYTES_TO_PROCESS_AT_ONCE: usize = 16 * 1024;
 const FIRST_SLICES_TIME_BUDGET: Duration = Duration::from_millis(10);
-const LATER_SLICES_TIME_BUDGET: Duration = Duration::from_millis(500);
+const LATER_SLICES_MINIMUM_TIME_BUDGET: Duration = Duration::from_millis(30);
+const LATER_SLICES_MAXIMUM_TIME_BUDGET: Duration = Duration::from_millis(120);
 const NUMBER_OF_FIRST_SLICES: u32 = 6;
+
+/// Whether the parser yields to the event loop with input left. `LIBWEB_PARSER_YIELDS=0` has it run through all the input
+/// it holds, for a comparison: only what it does not hold yet is then left to later tasks, after half a second.
+fn parser_yields() -> bool {
+    static YIELDS: OnceLock<bool> = OnceLock::new();
+    *YIELDS.get_or_init(|| std::env::var("LIBWEB_PARSER_YIELDS").as_deref() != Ok("0"))
+}
+
+/// The longest that a later slice may take. `LIBWEB_PARSER_SLICE_MS` sets another limit, for a comparison: a page answers
+/// input sooner with a shorter one, and each yield costs a trip through the event loop.
+fn later_slices_maximum_time_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LIBWEB_PARSER_SLICE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .filter(|&ms| ms > 0)
+            .map_or(LATER_SLICES_MAXIMUM_TIME_BUDGET, Duration::from_millis)
+    })
+}
 
 /// NB: C++ sees it as an HTML::IncrementalDocumentParser.
 #[repr(C)]
@@ -119,6 +143,9 @@ pub struct IncrementalDocumentParser {
     body_is_exhausted: Cell<bool>,
     has_queued_task_to_feed_parser: Cell<bool>,
     times_yielded_to_event_loop: Cell<u32>,
+    yielded_to_event_loop_at: Cell<Option<Instant>>,
+    /// When the parser should yield to the event loop, see begin_slice().
+    slice_ends_at: Cell<Option<Instant>>,
     processed_implied_eof: Cell<bool>,
     processed_link_headers: Cell<bool>,
 
@@ -193,6 +220,8 @@ impl IncrementalDocumentParser {
             body_is_exhausted: Cell::new(false),
             has_queued_task_to_feed_parser: Cell::new(false),
             times_yielded_to_event_loop: Cell::new(0),
+            yielded_to_event_loop_at: Cell::new(None),
+            slice_ends_at: Cell::new(None),
             processed_implied_eof: Cell::new(false),
             processed_link_headers: Cell::new(false),
             prescan: RefCell::new(None),
@@ -367,6 +396,7 @@ impl IncrementalDocumentParser {
         // processing of the input stream.
         self.input_bytes.borrow_mut().extend_from_slice(bytes);
 
+        self.begin_slice();
         self.continue_prescan(false);
         if !self.has_queued_task_to_feed_parser.get() {
             self.feed_parser();
@@ -395,9 +425,36 @@ impl IncrementalDocumentParser {
         }
         self.times_yielded_to_event_loop
             .set(self.times_yielded_to_event_loop.get() + 1);
+        self.yielded_to_event_loop_at.set(Some(Instant::now()));
         self.has_queued_task_to_feed_parser.set(true);
         // SAFETY: The document is live.
         unsafe { web_html_incremental_document_parser_queue_task_to_feed_parser(self, self.document.cell()) };
+    }
+
+    /// Queues a task to go on with a parser that yielded to the event loop with input left.
+    pub(crate) fn queue_task_to_continue_parser(&self) {
+        self.queue_task_to_feed_parser();
+    }
+
+    /// Starts the time that a task may spend on the parser.
+    pub(crate) fn begin_slice(&self) {
+        let now = Instant::now();
+        let time_in_between = self
+            .yielded_to_event_loop_at
+            .take()
+            .map_or(Duration::ZERO, |yielded_at| now - yielded_at);
+        let time_budget = if self.times_yielded_to_event_loop.get() < NUMBER_OF_FIRST_SLICES {
+            FIRST_SLICES_TIME_BUDGET
+        } else {
+            let maximum = later_slices_maximum_time_budget();
+            (time_in_between * 2).clamp(LATER_SLICES_MINIMUM_TIME_BUDGET.min(maximum), maximum)
+        };
+        self.slice_ends_at.set(Some(now + time_budget));
+    }
+
+    /// When the parser should yield, if it does so with input left.
+    pub(crate) fn slice_ends_at(&self) -> Option<Instant> {
+        self.slice_ends_at.get().filter(|_| parser_yields())
     }
 
     /// Hands the parser the bytes withheld while its tokenizer could not consume them, for when it can again.
@@ -407,12 +464,15 @@ impl IncrementalDocumentParser {
             return;
         }
 
-        let time_budget = if self.times_yielded_to_event_loop.get() < NUMBER_OF_FIRST_SLICES {
-            FIRST_SLICES_TIME_BUDGET
-        } else {
-            LATER_SLICES_TIME_BUDGET
-        };
-        let deadline = Instant::now() + time_budget;
+        let deadline = self.slice_ends_at().unwrap_or_else(|| {
+            let is_first = self.times_yielded_to_event_loop.get() < NUMBER_OF_FIRST_SLICES;
+            let budget = if is_first {
+                FIRST_SLICES_TIME_BUDGET
+            } else {
+                Duration::from_millis(500)
+            };
+            Instant::now() + budget
+        });
 
         while self.undecoded_input_length() > 0 {
             if !self.should_continue() {
@@ -464,6 +524,10 @@ impl IncrementalDocumentParser {
 
             self.decode_and_process(length_to_decode.min(MAXIMUM_BYTES_TO_PROCESS_AT_ONCE));
 
+            // The parser may have yielded by itself, and then goes on in the task it queued.
+            if self.parser().is_some_and(HtmlParser::has_yielded) {
+                return;
+            }
             if self.undecoded_input_length() > 0 && Instant::now() >= deadline {
                 self.queue_task_to_feed_parser();
                 return;
@@ -499,6 +563,7 @@ impl IncrementalDocumentParser {
             return;
         }
 
+        self.begin_slice();
         self.continue_prescan(true);
 
         // Bytes held back for a still-possible encoding declaration are fed first; the implied EOF character waits for
@@ -740,6 +805,10 @@ pub extern "C" fn rust_html_incremental_document_parser_process_body_error(parse
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_incremental_document_parser_run_task_to_feed_parser(parser: &IncrementalDocumentParser) {
     parser.has_queued_task_to_feed_parser.set(false);
+    parser.begin_slice();
+    if parser.parser().is_some_and(HtmlParser::continue_after_yielding) {
+        return;
+    }
     parser.feed_parser();
 }
 
@@ -747,6 +816,7 @@ pub extern "C" fn rust_html_incremental_document_parser_run_task_to_feed_parser(
 /// scripts may run for the document.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_incremental_document_parser_run_deferred_start(parser: &IncrementalDocumentParser) {
+    parser.begin_slice();
     parser.pump();
 
     // The tokenizer can consume input again, so hand over any bytes withheld while it could not.

@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        // The whole document has arrived by the time its blocking script has, so the parser has all of it left to
+        // parse then. Timers have to run before it is through, and everything still has to happen in order.
+        const server = httpTestServer();
+        const token = crypto.randomUUID();
+        const script = await server.createEcho("GET", `/parser-lets-the-event-loop-run-script-${token}`, {
+            status: 200,
+            headers: { "Content-Type": "text/javascript", "Access-Control-Allow-Origin": "*" },
+            body: `setTimeout(() => ranAt = scriptsRun);`,
+            delay_ms: 200,
+        });
+        const inline = source => `<scr` + `ipt>${source}</scr` + `ipt>`;
+        const scripts = 40;
+        const page = await server.createEcho("GET", `/parser-lets-the-event-loop-run-page-${token}`, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+            body: `<!DOCTYPE html><!--${"x".repeat(1100)}-->
+                ${inline(`
+                    let scriptsRun = 0, ranAt = null, inOrder = true;
+                    function work(index) {
+                        inOrder &&= index === scriptsRun++ && document.querySelectorAll("p").length === 2 * index + 1;
+                        document.write("<p>written</p>");
+                        for (const end = performance.now() + 5; performance.now() < end;);
+                    }
+                    let inOrderAtTheEnd = false;
+                    document.addEventListener("DOMContentLoaded", () => inOrderAtTheEnd = scriptsRun === ${scripts});
+                    addEventListener("load", () => parent.postMessage({
+                        ranWhileParsing: ranAt !== null && ranAt < scriptsRun,
+                        inOrder: inOrder && inOrderAtTheEnd,
+                        paragraphs: document.querySelectorAll("p").length,
+                        last: document.body.lastElementChild.textContent,
+                    }, "*"));
+                `)}
+                <script src="${script}"></scr` + `ipt>
+                ${Array.from({ length: scripts }, (_, index) => `<p>parsed</p>${inline(`work(${index})`)}`).join("\n")}
+                <b>end</b>`,
+        });
+
+        const frame = document.createElement("iframe");
+        window.addEventListener("message", ({ data }) => {
+            println(`A timer ran while the document was parsed: ${data.ranWhileParsing}`);
+            println(`Scripts, parsed and written elements in order: ${data.inOrder}`);
+            println(`Paragraphs: ${data.paragraphs}`);
+            println(`Last element: ${data.last}`);
+            done();
+        });
+        frame.src = page;
+        document.body.appendChild(frame);
+    });
+</script>

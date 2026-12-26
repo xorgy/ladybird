@@ -28,6 +28,7 @@ use core::cell::Cell;
 use core::cell::OnceCell;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
+use std::time::Instant;
 
 use ak::Utf16StringUnits;
 use ak::Utf16View;
@@ -1179,6 +1180,8 @@ pub struct HtmlParser {
     aborted: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/parsing.html#parser-pause-flag
     parser_pause_flag: Cell<bool>,
+    /// Whether the parser stopped with input left to let the event loop run, and a task to go on is queued.
+    yielded_to_event_loop: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/parsing.html#stop-parsing
     stop_parsing: Cell<bool>,
     /// Whether a resume check is deferred, see schedule_resume_check().
@@ -1313,6 +1316,7 @@ impl HtmlParser {
             speculative_html_parser: Cell::new(None),
             aborted: Cell::new(false),
             parser_pause_flag: Cell::new(false),
+            yielded_to_event_loop: Cell::new(false),
             stop_parsing: Cell::new(false),
             resume_check_pending: Cell::new(false),
             streaming_body_is_exhausted: Cell::new(false),
@@ -1489,9 +1493,16 @@ impl HtmlParser {
         self.stop_parsing.get()
     }
 
+    /// Whether the parser let the event loop run with input left, and a task to go on is queued.
+    #[cfg(not(test))]
+    pub(crate) fn has_yielded(&self) -> bool {
+        self.yielded_to_event_loop.get()
+    }
+
+    /// Whether the parser waits for a script or for its turn, so that running it does nothing.
     /// https://html.spec.whatwg.org/multipage/parsing.html#parser-pause-flag
     pub(crate) fn is_paused(&self) -> bool {
-        self.parser_pause_flag.get()
+        self.parser_pause_flag.get() || self.yielded_to_event_loop.get()
     }
 
     #[cfg(not(test))]
@@ -1572,7 +1583,59 @@ impl HtmlParser {
         }
     }
 
+    /// When the parser should let the event loop run, if it may do so with input left. A script that runs the parser
+    /// needs all of its input parsed when that returns, as does whoever parses a fragment.
+    #[cfg(not(test))]
+    fn yield_at(&self, stop_at_insertion_point: bool) -> Option<Instant> {
+        if stop_at_insertion_point
+            || self.parsing_fragment
+            || self.script_created
+            || self.script_nesting_level.get() != 0
+            || self.stop_parsing.get()
+        {
+            return None;
+        }
+        self.owner()?.slice_ends_at()
+    }
+
+    #[cfg(test)]
+    fn yield_at(&self, _stop_at_insertion_point: bool) -> Option<Instant> {
+        None
+    }
+
+    /// Leaves the rest of the input to a task, so that the event loop can handle input events and update the rendering.
+    #[cfg(not(test))]
+    fn yield_to_the_event_loop(&self) {
+        if self.aborted.get() || self.stop_parsing.get() {
+            return;
+        }
+        let Some(owner) = self.owner() else {
+            return;
+        };
+        self.yielded_to_event_loop.set(true);
+        owner.queue_task_to_continue_parser();
+    }
+
+    #[cfg(test)]
+    fn yield_to_the_event_loop(&self) {}
+
+    /// Goes on from where yield_to_the_event_loop() left off, and returns whether it had yielded.
+    #[cfg(not(test))]
+    pub(crate) fn continue_after_yielding(&self) -> bool {
+        if !self.yielded_to_event_loop.replace(false) {
+            return false;
+        }
+        // NB: The parser executes no script here, as it only yields outside of all scripts, and does nothing after.
+        if !self.aborted.get() && !self.stop_parsing.get() {
+            self.run_the_rest();
+        }
+        true
+    }
+
     pub(crate) fn run(&self, mut stop_at_insertion_point: bool) {
+        if self.yielded_to_event_loop.get() && !stop_at_insertion_point {
+            return;
+        }
         self.stop_parsing.set(false);
         // SAFETY: The parser runs on the main thread.
         let mut run = unsafe { self.new_run() };
@@ -1607,6 +1670,7 @@ impl HtmlParser {
                     self.scripting_mode != ParserScriptingMode::Disabled,
                     self.allow_declarative_shadow_roots.get(),
                     stop_at_insertion_point,
+                    self.yield_at(stop_at_insertion_point),
                 )
             };
             if self.with_tree_construction(TreeConstruction::take_stop_parsing_request) {
@@ -1619,6 +1683,19 @@ impl HtmlParser {
                         .with_tree_construction(TreeConstruction::take_pending_script)
                         .expect("a pending script");
                     self.process_script_end_tag(&mut run.main_thread, node_of(script));
+                    // NB: Scripts take most of the time of many documents, with few tokens in between.
+                    if !self.parser_pause_flag.get()
+                        && self
+                            .yield_at(stop_at_insertion_point)
+                            .is_some_and(|time| Instant::now() >= time)
+                    {
+                        self.yield_to_the_event_loop();
+                        break;
+                    }
+                }
+                RunResult::Yield => {
+                    self.yield_to_the_event_loop();
+                    break;
                 }
                 RunResult::ExecuteSvgScript => {
                     let script = self
@@ -1651,7 +1728,7 @@ impl HtmlParser {
     pub(crate) fn run_until_completion(&self, stop_at_insertion_point: bool) {
         self.run_the_end_when_parsing_stops.set(true);
         self.run(stop_at_insertion_point);
-        if !self.parser_pause_flag.get() {
+        if !self.is_paused() {
             self.invoke_post_parse_action();
         }
     }
@@ -1831,6 +1908,10 @@ impl HtmlParser {
 
     fn run_resume_check(&self) {
         self.resume_check_pending.set(false);
+        #[cfg(not(test))]
+        if let Some(owner) = self.owner() {
+            owner.begin_slice();
+        }
         // SAFETY: This is called on the main thread.
         unsafe { web_html_parser_perform_pre_progress_microtask_checkpoint() };
         self.resume_after_parser_blocking_script();
@@ -1947,6 +2028,12 @@ impl HtmlParser {
         // NB: The spec's "While the pending parsing-blocking script is not null" iteration is realized by run()
         //     pausing again on the next </script> end tag if the executed script set up a new pending blocking script
         //     (e.g. via document.write).
+        self.run_the_rest();
+    }
+
+    /// Runs the parser on the input it has and that its owner holds back, and then the post-parse action, unless it
+    /// pauses before that.
+    fn run_the_rest(&self) {
         self.run(false);
 
         // AD-HOC: The spec converts input bytes as the tokenizer consumes them, so a declaration can still re-encode
@@ -1954,14 +2041,14 @@ impl HtmlParser {
         //         whose encoding is still in question while the tokenizer is stopped; this hands them over, and can
         //         pause us again.
         #[cfg(not(test))]
-        if !self.parser_pause_flag.get()
+        if !self.is_paused()
             && let Some(owner) = self.owner()
         {
             // NB: Runs script.
             owner.feed_parser();
         }
 
-        if self.parser_pause_flag.get() {
+        if self.is_paused() {
             return;
         }
 

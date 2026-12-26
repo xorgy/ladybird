@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    asyncTest(async done => {
+        // While the parser of a document leaves the rest of its input to a later task, a timer does away with it.
+        const server = httpTestServer();
+        const token = crypto.randomUUID();
+        const inline = source => `<scr` + `ipt>${source}</scr` + `ipt>`;
+        const load = async (name, action) => {
+            const script = await server.createEcho("GET", `/parser-replaced-${name}-script-${token}`, {
+                status: 200,
+                headers: { "Content-Type": "text/javascript", "Access-Control-Allow-Origin": "*" },
+                body: `setTimeout(() => { if (scriptsRun === 40) return parent.postMessage("the document was parsed before", "*"); ${action} });`,
+                delay_ms: 100,
+            });
+            const page = await server.createEcho("GET", `/parser-replaced-${name}-page-${token}`, {
+                status: 200,
+                headers: { "Content-Type": "text/html; charset=utf-8" },
+                body: `<!DOCTYPE html><!--${"x".repeat(1100)}-->
+                    ${inline(`
+                        let scriptsRun = 0;
+                        function work() {
+                            ++scriptsRun;
+                            for (const end = performance.now() + 5; performance.now() < end;);
+                        }`)}
+                    <script src="${script}"></scr` + `ipt>
+                    ${`<p>parsed</p>${inline("work()")}`.repeat(40)}`,
+            });
+            const frame = document.createElement("iframe");
+            const told = new Promise(resolve => addEventListener("message", ({ data }) => resolve(data), { once: true }));
+            frame.src = page;
+            document.body.appendChild(frame);
+            println(`${name}: ${await told}`);
+            return frame;
+        };
+
+        const tell = `const ran = scriptsRun; setTimeout(() => parent.postMessage(
+            document.querySelectorAll("p").length + " parsed, " + document.body.textContent.trim().slice(0, 8)
+            + ", scripts ran after that: " + (scriptsRun !== ran), "*"), 300);`;
+        await load("open", `document.open(); document.write("replaced"); document.close(); ${tell}`);
+        const frame = await load("remove", `parent.postMessage("told", "*");`);
+        frame.remove();
+        await new Promise(resolve => setTimeout(resolve, 300));
+        println("Still here");
+        done();
+    });
+</script>
