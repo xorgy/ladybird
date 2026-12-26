@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<style>
+    @keyframes turn {
+        from { rotate: none; }
+        to { rotate: 360deg; }
+    }
+
+    @keyframes pulse {
+        0% { scale: none; }
+        50% { scale: 1.5; }
+        100% { scale: none; }
+    }
+
+    @keyframes slide {
+        from { translate: 0px; transform: none; }
+        to { translate: 40px; transform: skewX(10deg); }
+    }
+
+    @keyframes stretch {
+        from { scale: 1; }
+        to { scale: 3 1; }
+    }
+
+    #box {
+        width: 40px;
+        height: 40px;
+        background: blue;
+    }
+
+    .button { animation: turn 8.3s linear infinite, pulse 3.7s ease-in-out infinite; }
+    .same-property { animation: pulse 4s infinite, stretch 5s infinite; }
+    .interleaved { animation: slide 4s infinite, turn 5s infinite; }
+    .late { animation: turn 4s infinite, pulse 5s 100s infinite; }
+    .unsupported { animation: turn 4s infinite; }
+</style>
+<div id="box"></div>
+<script>
+    // Animations of `translate`, `rotate`, `scale` and `transform` that are apart from each other run on the compositor
+    // side by side, as the play button of theguardian.com needs, which turns and pulses in periods of its own.
+    promiseTest(async () => {
+        const animationsOf = async name => {
+            box.className = name;
+            for (let i = 0; i < 4; ++i)
+                await animationFrame();
+            return internals.dumpCompositorAnimations().split("\n").filter(line => /^transform /.test(line)).length;
+        };
+        println(`turning and pulsing: ${await animationsOf("button")}`);
+
+        const [turn, pulse] = box.getAnimations();
+        turn.pause();
+        pulse.pause();
+        turn.currentTime = 8300 / 8;
+        pulse.currentTime = 3700 / 2;
+        const { width, height } = box.getBoundingClientRect();
+        println(`an eighth of a turn, at its largest: ${Math.round(width)} by ${Math.round(height)}`);
+        for (let i = 0; i < 4; ++i)
+            await animationFrame();
+        println(`both paused: ${internals.dumpCompositorAnimations().includes("transform ")}`);
+
+        println(`two that animate scale: ${await animationsOf("same-property")}`);
+        println(`rotate between translate and transform: ${await animationsOf("interleaved")}`);
+        println(`one that has yet to begin: ${await animationsOf("late")}`);
+
+        println(`one alone: ${await animationsOf("unsupported")}`);
+        const added = box.animate([{ scale: 1 }, { scale: 2 }], { duration: 5000, iterations: Infinity, composite: "add" });
+        for (let i = 0; i < 4; ++i)
+            await animationFrame();
+        println(`beside one that adds: ${internals.dumpCompositorAnimations().split("\n").filter(line => /^transform /.test(line)).length}`);
+        added.cancel();
+        box.className = "";
+    });
+</script>

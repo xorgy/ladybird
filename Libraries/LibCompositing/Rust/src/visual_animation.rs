@@ -24,6 +24,25 @@ use libipc_rust::wire::{Decode, Encode};
 
 pub const MAXIMUM_TRANSFORM_OPERATION_VALUE_COUNT: usize = 3;
 
+/// The place of `transform`, see [`VisualAnimation::transform_stage`].
+pub const LAST_TRANSFORM_STAGE: u8 = 3;
+
+/// Whether what several transform animations give one node is composed in the order of these stages, rather than all
+/// but the last of them being replaced.
+pub(crate) fn transform_stages_compose(stages: impl Iterator<Item = u8>) -> bool {
+    let mut seen = 0u8;
+    let mut count = 0;
+    for stage in stages {
+        let bit = 1 << stage.min(LAST_TRANSFORM_STAGE);
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+        count += 1;
+    }
+    count > 1
+}
+
 /// One operation of a transform list, holding as many values as any operation takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisualAnimationTransformOperation {
@@ -308,6 +327,11 @@ pub struct VisualAnimation {
     /// The effect nodes of an opacity, background color or filter animation, or the spatial nodes
     /// of a transform animation.
     pub node_indices: Vec<u32>,
+    /// For a transform animation, the place of its values among the `translate`, `rotate`, `scale` and `transform` of
+    /// the nodes: 0 to 3, the first of those it animates. Animations of one node at different places run side by side,
+    /// as `rotate` and `scale` with durations of their own do, and the node gets the product of their samples in this
+    /// order.
+    pub transform_stage: u8,
     pub monotonic_time_at_anchor_ns: i64,
     pub local_time_at_anchor_ms: f64,
     pub playback_rate: f64,
@@ -322,6 +346,7 @@ impl Default for VisualAnimation {
         Self {
             target_kind: FfiVisualAnimationTargetKind::Opacity,
             node_indices: Vec::new(),
+            transform_stage: 0,
             monotonic_time_at_anchor_ns: 0,
             local_time_at_anchor_ms: 0.0,
             playback_rate: 1.0,
@@ -392,6 +417,7 @@ impl VisualAnimation {
     /// the anchor of the one it replaces.
     pub fn has_same_animation_parameters(&self, other: &Self) -> bool {
         self.target_kind == other.target_kind
+            && self.transform_stage == other.transform_stage
             && self.playback_rate == other.playback_rate
             && self.timing == other.timing
             && self.easing == other.easing
@@ -418,6 +444,7 @@ impl VisualAnimation {
             || timing.iteration_start < 0.0
             || !self.easing.is_valid()
             || self.keyframes.len() < 2
+            || self.transform_stage > LAST_TRANSFORM_STAGE
         {
             return false;
         }

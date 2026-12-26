@@ -1,5 +1,7 @@
 compositor animations:
   opacity div#opacity
+  transform div#competing-transform-effects
+  transform div#competing-transform-effects
   transform div#individual-transform
   transform div#relative-transform
   transform div#transform

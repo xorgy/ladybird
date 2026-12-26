@@ -39,7 +39,8 @@ use crate::painting::host::{
     TARGETED_TRANSFORM_PROPERTY_TRANSLATE,
 };
 use crate::painting::visual_animation::{
-    VisualAnimation, VisualAnimationKeyframe, VisualAnimationTransformOperation, VisualAnimationValue,
+    LAST_TRANSFORM_STAGE, VisualAnimation, VisualAnimationKeyframe, VisualAnimationTransformOperation,
+    VisualAnimationValue,
 };
 use libgfx_rust::{Color, ColorFilterType};
 use std::sync::Arc;
@@ -1010,6 +1011,13 @@ impl CompositorAnimationEffectState {
         let animation = VisualAnimation {
             target_kind: kind,
             node_indices: target_node_indices(kind),
+            // NB: The flags are in the order in which the properties apply.
+            transform_stage: match kind {
+                FfiVisualAnimationTargetKind::Transform => {
+                    (request.ffi.targeted_transform_properties.trailing_zeros() as u8).min(LAST_TRANSFORM_STAGE)
+                }
+                _ => 0,
+            },
             monotonic_time_at_anchor_ns: timing.monotonic_time_at_anchor_ns,
             local_time_at_anchor_ms: timing.local_time_at_anchor_ms,
             playback_rate: timing.playback_rate,

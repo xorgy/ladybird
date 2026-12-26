@@ -1,0 +1,8 @@
+turning and pulsing: 2
+an eighth of a turn, at its largest: 85 by 85
+both paused: false
+two that animate scale: 1
+rotate between translate and transform: 0
+one that has yet to begin: 1
+one alone: 1
+beside one that adds: 0

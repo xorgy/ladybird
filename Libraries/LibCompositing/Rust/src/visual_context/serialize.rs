@@ -503,6 +503,7 @@ mod tests {
             VisualAnimation {
                 target_kind: FfiVisualAnimationTargetKind::Opacity,
                 node_indices: vec![effects.0],
+                transform_stage: 0,
                 monotonic_time_at_anchor_ns: 1_000_000,
                 local_time_at_anchor_ms: 2.5,
                 playback_rate: 1.5,

@@ -414,6 +414,52 @@ struct CompetingEffects {
     background_color: CompetingPropertyEffects,
     filter: CompetingPropertyEffects,
     transform: CompetingPropertyEffects,
+    /// The effects of `transform`, which can animate properties apart from each other.
+    transform_effects: Vec<TransformEffect>,
+    /// The properties of the transform family, as TARGETED_TRANSFORM_PROPERTY flags, whose animations the compositor runs
+    /// side by side, or 0 where it runs only the winner's.
+    side_by_side_transform_properties: u8,
+}
+
+struct TransformEffect {
+    effect: EffectHandle,
+    targeted_transform_properties: u8,
+    /// The effect is in effect, and its values replace those under them.
+    replaces_its_properties: bool,
+}
+
+/// The properties of the transform family that `effects` animate where the transform of their target is the product of
+/// what each of them gives, in the order of the properties: `rotate` by one and `scale` by another, but not `rotate` by
+/// both, nor `rotate` by one between the `translate` and the `scale` of another. 0 otherwise.
+fn transform_properties_animated_side_by_side(effects: &[TransformEffect]) -> u8 {
+    if effects.len() < 2 || !effects.iter().all(|effect| effect.replaces_its_properties) {
+        return 0;
+    }
+    let mut properties_of_effects: Vec<u8> = effects
+        .iter()
+        .map(|effect| effect.targeted_transform_properties)
+        .collect();
+    properties_of_effects.sort_unstable_by_key(|properties| properties.trailing_zeros());
+    let each_ends_before_the_next = properties_of_effects
+        .windows(2)
+        .all(|pair| u8::BITS - pair[0].leading_zeros() <= pair[1].trailing_zeros());
+    if !each_ends_before_the_next {
+        return 0;
+    }
+    properties_of_effects.iter().fold(0, |all, properties| all | properties)
+}
+
+impl CompetingEffects {
+    fn transform_is_won_by(&self, effect: &EffectHandle) -> bool {
+        if self.side_by_side_transform_properties != 0 {
+            return self.transform_effects.iter().any(|other| other.effect.ptr_eq(effect));
+        }
+        self.transform.is_won_by(effect)
+    }
+
+    fn transform_has_a_winner(&self) -> bool {
+        self.side_by_side_transform_properties != 0 || self.transform.winner.is_some()
+    }
 }
 
 /// One associated animation of the pass with its associated effect.
@@ -668,9 +714,14 @@ impl Pass<'_> {
             targeted_transform_properties: facts.targeted_transform_properties(),
             targets_only_transform: facts.properties() == [property_id::TRANSFORM] && !facts.has_custom_properties(),
         };
+        // What animations that run beside this one give their properties is no obstacle.
+        let transform_properties_run_by_compositor = request.targeted_transform_properties
+            | self
+                .competing(&target)
+                .map_or(0, |effects| effects.side_by_side_transform_properties);
         if checked
             && kind == FfiVisualAnimationTargetKind::Transform
-            && !self.compositor_can_run_transform_of(target, layout_node, request.targeted_transform_properties)
+            && !self.compositor_can_run_transform_of(target, layout_node, transform_properties_run_by_compositor)
         {
             return None;
         }
@@ -1491,6 +1542,13 @@ unsafe fn update_compositor_animations<'a>(
         }
         if facts.targets_transform() {
             add_competing_effect(&mut pass, |effects| &mut effects.transform);
+            pass.competing_effects[index].1.transform_effects.push(TransformEffect {
+                effect: effect.clone(),
+                targeted_transform_properties: facts.targeted_transform_properties(),
+                replaces_its_properties: state.is_in_effect
+                    && facts.composite_is_replace
+                    && uses_replace_keyframes(facts.keyframes.as_ref()),
+            });
             if let Some(layout_node) = pass.layout_node(target) {
                 pass.in_effect_transform_effects_by_layout_node
                     .entry(layout_node)
@@ -1522,6 +1580,8 @@ unsafe fn update_compositor_animations<'a>(
         });
         validate_winner(&mut effects.filter, |property| property == property_id::FILTER);
         validate_winner(&mut effects.transform, is_transform_family);
+        effects.side_by_side_transform_properties =
+            transform_properties_animated_side_by_side(&effects.transform_effects);
     }
 
     // NB: An opacity of 1 does not otherwise create an effects frame. Give an otherwise publishable opacity
@@ -1572,6 +1632,36 @@ unsafe fn update_compositor_animations<'a>(
     }
     if forced_opacity_effects_layer {
         call(host.refresh_viewport_mapping);
+    }
+
+    // The compositor runs all animations of a transform or none: one of them alone would show it without the others.
+    let targets_with_animations_it_cannot_run: Vec<usize> = pass
+        .competing_effects
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, effects))| effects.side_by_side_transform_properties != 0)
+        .filter(|(_, (target, effects))| {
+            // An intersection observation inside the target can need the main thread to sample one of them.
+            if pass.observations.borrow().observes_inside(pass.element(*target)) {
+                return true;
+            }
+            effects.transform_effects.iter().any(|transform_effect| {
+                let candidate = candidates
+                    .iter()
+                    .find(|candidate| candidate.effect.ptr_eq(&transform_effect.effect))
+                    .expect("an effect that competes is a candidate's");
+                let was_built = pass.build(candidate, FfiVisualAnimationTargetKind::Transform).built;
+                if let Some(state) = existing_state(&candidate.effect) {
+                    // SAFETY: The effect keeps its state for as long as it lives.
+                    unsafe { (*state).discard_pending(FfiVisualAnimationTargetKind::Transform) };
+                }
+                !was_built
+            })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    for index in targets_with_animations_it_cannot_run {
+        pass.competing_effects[index].1.side_by_side_transform_properties = 0;
     }
 
     let mut outcome = FfiCompositorUpdateOutcome::default();
@@ -1696,11 +1786,11 @@ fn update_candidate(
     let all_targeted_properties_have_replace_winners = (!targets_opacity || target_effects.opacity.winner.is_some())
         && (!targets_background_color || target_effects.background_color.winner.is_some())
         && (!targets_filter || target_effects.filter.winner.is_some())
-        && (!targets_transform || target_effects.transform.winner.is_some());
+        && (!targets_transform || target_effects.transform_has_a_winner());
     let selected_for_opacity = targets_opacity && target_effects.opacity.is_won_by(effect);
     let selected_for_background_color = targets_background_color && target_effects.background_color.is_won_by(effect);
     let selected_for_filter = targets_filter && target_effects.filter.is_won_by(effect);
-    let selected_for_transform = targets_transform && target_effects.transform.is_won_by(effect);
+    let selected_for_transform = targets_transform && target_effects.transform_is_won_by(effect);
 
     // Background colors are display-list content, so associate their fill commands with a dedicated metadata
     // frame. Validate the descriptor before forcing that frame, which requires one repaint before the animation

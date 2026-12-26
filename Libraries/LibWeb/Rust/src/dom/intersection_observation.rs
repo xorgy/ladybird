@@ -734,6 +734,12 @@ impl<'l> CompositorObservations<'l> {
 
     /// Whether the transform animation of `animated_target` that `query` is about may change an intersection
     /// observation, setting `requires_main_thread_sampling` where only sampling it on the main thread tells.
+    /// Whether an intersection observer observes something inside `element`, or the element itself.
+    pub(crate) fn observes_inside(&self, element: NodeRef) -> bool {
+        self.elements_with_intersection_observation_descendants
+            .contains(&element.pointer())
+    }
+
     pub(crate) fn transform_affects_intersection_observation(
         &mut self,
         main_thread: &RefCell<MainThread<'_>>,

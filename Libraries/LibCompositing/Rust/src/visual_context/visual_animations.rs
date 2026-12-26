@@ -12,9 +12,9 @@ use super::{
 };
 use crate::filter_bytes::filter_functions_graph;
 use crate::host::FfiVisualAnimationTargetKind;
-use crate::visual_animation::{VisualAnimation, VisualAnimationSample, VisualAnimationValue};
-use libgfx_rust::FloatPoint;
+use crate::visual_animation::{VisualAnimation, VisualAnimationSample, VisualAnimationValue, transform_stages_compose};
 use libgfx_rust::filter::Filter;
+use libgfx_rust::{FloatMatrix4x4, FloatPoint};
 
 /// What the animations of a tree animate, per node, worked out once as they are set, so that the copies of the tree
 /// that share the animations share it too.
@@ -174,7 +174,8 @@ impl VisualContextTree {
     }
 
     /// A copy of the tree whose nodes carry `samples`, which hold the value of each animation of the tree in the order
-    /// of the animations. An animation without a value leaves its nodes as the main thread published them.
+    /// of the animations. An animation without a value leaves its nodes as the main thread published them, and with it
+    /// those that run beside it on the same nodes, whose values say nothing of the whole transform.
     pub fn with_samples_of_visual_animations(&self, samples: &[Option<VisualAnimationSample>]) -> Self {
         let mut sampled = self.clone_to_write_samples_into();
         sampled.write_samples_of_visual_animations(samples);
@@ -190,7 +191,17 @@ impl VisualContextTree {
 
     pub(super) fn write_samples_of_visual_animations(&mut self, samples: &[Option<VisualAnimationSample>]) {
         self.sampled_background_color_by_effect_index.clear();
+        let mut matrices: Vec<(u32, u8, Option<FloatMatrix4x4>)> = Vec::new();
         for (animation, sample) in self.visual_animations.clone().iter().zip(samples) {
+            if animation.target_kind == FfiVisualAnimationTargetKind::Transform {
+                let matrix = match sample {
+                    Some(VisualAnimationSample::Transform(matrix)) => Some(*matrix),
+                    _ => None,
+                };
+                let nodes = animation.node_indices.iter();
+                matrices.extend(nodes.map(|&node_index| (node_index, animation.transform_stage, matrix)));
+                continue;
+            }
             let Some(sample) = sample else {
                 continue;
             };
@@ -209,16 +220,29 @@ impl VisualContextTree {
                             effects.filter = filter.clone();
                         }
                     }
-                    VisualAnimationSample::Transform(matrix) => {
-                        if let Some(SpatialData::Transform(transform)) = self
-                            .spatial_nodes
-                            .get_mut(node_index as usize)
-                            .map(|node| &mut node.data)
-                        {
-                            transform.matrix = *matrix;
-                        }
-                    }
+                    VisualAnimationSample::Transform(_) => {}
                 }
+            }
+        }
+        // NB: The sort is stable, so animations at the same stage stay in the order of the tree, whose last one wins.
+        matrices.sort_by_key(|&(node_index, stage, _)| (node_index, stage));
+        for of_node in matrices.chunk_by(|a, b| a.0 == b.0) {
+            let matrix = if transform_stages_compose(of_node.iter().map(|&(_, stage, _)| stage)) {
+                of_node
+                    .iter()
+                    .try_fold(FloatMatrix4x4::identity(), |product, &(_, _, matrix)| {
+                        Some(product.multiplied(matrix?))
+                    })
+            } else {
+                of_node.iter().rev().find_map(|&(_, _, matrix)| matrix)
+            };
+            if let Some(matrix) = matrix
+                && let Some(SpatialData::Transform(transform)) = self
+                    .spatial_nodes
+                    .get_mut(of_node[0].0 as usize)
+                    .map(|node| &mut node.data)
+            {
+                transform.matrix = matrix;
             }
         }
     }
@@ -398,6 +422,67 @@ mod tests {
             panic!("not a transform node");
         };
         assert_eq!(sampled_transform.matrix, translation_matrix(5.0, 0.0, 0.0));
+    }
+
+    // The play button of theguardian.com turns once in 8.3 s and grows and shrinks once in 3.7 s.
+    #[test]
+    fn animations_of_one_node_at_different_stages_are_composed_in_their_order() {
+        use FfiVisualAnimationTransformOperationKind as Kind;
+        let value = |kind, values: &[f32]| {
+            VisualAnimationValue::Transform(vec![VisualAnimationTransformOperation::new(kind, values).unwrap()])
+        };
+        let mut tree = VisualContextTree::create_identity();
+        let published = translation_matrix(5.0, 0.0, 0.0);
+        let spatial = tree.append_spatial(SpatialData::Transform(transform(published)), VISUAL_VIEWPORT_NODE_INDEX);
+        let animation = |transform_stage, duration, delay, from, to| VisualAnimation {
+            target_kind: FfiVisualAnimationTargetKind::Transform,
+            node_indices: vec![spatial.0],
+            transform_stage,
+            timing: AnimationEffectTiming {
+                start_delay: TimeValue::milliseconds(delay),
+                iteration_duration: TimeValue::milliseconds(duration),
+                ..VisualAnimation::default().timing
+            },
+            keyframes: vec![keyframe(0.0, from), keyframe(1.0, to)],
+            ..VisualAnimation::default()
+        };
+        // In the order of the animations rather than of the stages.
+        let stretch = animation(2, 1000.0, 0.0, value(Kind::ScaleX, &[1.0]), value(Kind::ScaleX, &[3.0]));
+        let slide = |delay| animation(0, 2000.0, delay, translate_x(0.0), translate_x(40.0));
+        let matrix_at = |tree: &VisualContextTree, time| {
+            let sampled = tree.with_visual_animation_samples(milliseconds(time));
+            let SpatialData::Transform(transform) = &sampled.spatial_nodes[spatial.0 as usize].data else {
+                panic!("not a transform node");
+            };
+            transform.matrix
+        };
+        tree.set_visual_animations(vec![stretch.clone(), slide(0.0)]);
+        assert!(tree.visual_animations_target_valid_nodes());
+        // Translated first and then stretched: the stretch leaves the 10 pixels as they are.
+        let expected = translation_matrix(10.0, 0.0, 0.0).multiplied(libgfx_rust::scale_matrix(2.0, 1.0, 1.0));
+        assert_eq!(matrix_at(&tree, 500), expected);
+
+        // Everything that asks how far they take or scale the content asks for both.
+        {
+            use crate::display_list::animated_transform_spaces::{SweepsOfTransformAnimations, raster_scale_of};
+            assert_eq!(raster_scale_of(&tree, spatial), 3.0);
+            let content = libgfx_rust::FloatRect::new(0.0, 0.0, 10.0, 10.0);
+            let (_, swept) = SweepsOfTransformAnimations::of(&tree)
+                .swept_bounds_at_nearest_node(&tree, spatial, content, |node| node == VISUAL_VIEWPORT_NODE_INDEX)
+                .unwrap();
+            // As far as 40 pixels to the right, and three times as wide there.
+            let swept = swept.enclosing_int_rect_within_extent_limit();
+            assert_eq!((swept.x, swept.x + swept.width), (0, 70));
+        }
+
+        // One without a value yet says nothing of its part of the transform, so the node stays as published.
+        tree.set_visual_animations(vec![stretch.clone(), slide(1000.0)]);
+        assert_eq!(matrix_at(&tree, 500), published);
+
+        // Two of the same property: the last one replaces the other.
+        let other = animation(2, 1000.0, 0.0, value(Kind::ScaleX, &[1.0]), value(Kind::ScaleX, &[5.0]));
+        tree.set_visual_animations(vec![stretch, other]);
+        assert_eq!(matrix_at(&tree, 500), libgfx_rust::scale_matrix(3.0, 1.0, 1.0));
     }
 
     #[test]

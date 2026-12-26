@@ -13,7 +13,7 @@ use crate::display_list::placement::{EXTENT_LIMIT_IN_DEVICE_PIXELS, ValuesFolded
 use crate::host::{FfiVisualAnimationTargetKind, FfiVisualAnimationTransformOperationKind};
 use crate::visual_animation::{
     MAXIMUM_TRANSFORM_OPERATION_VALUE_COUNT, VisualAnimation, VisualAnimationTransformOperation, VisualAnimationValue,
-    interpolate_f32,
+    interpolate_f32, transform_stages_compose,
 };
 use crate::visual_context::{
     EffectNodeData, SpatialData, TransformData, TransformInMotion, VisualContextTree, largest_axis_scale,
@@ -106,6 +106,19 @@ fn transform_operations_stay_in_plane(operations_of_keyframes: &[&[VisualAnimati
     each_operation_stays_in_plane && each_rotation_out_of_plane_keeps_its_angle
 }
 
+/// The largest scale of a node that has the animations of these stages, given the largest scale of each: the product
+/// where they run side by side, and the largest where they replace each other.
+fn largest_scale_of_animations_of_node(scales: &[(u8, f32)]) -> f32 {
+    let largest_scales = scales.iter().map(|&(_, scale)| scale);
+    if transform_stages_compose(scales.iter().map(|&(stage, _)| stage)) {
+        let product: f32 = largest_scales.product();
+        // One that leaves the plane has no bound, whatever another scales by.
+        if product.is_nan() { f32::INFINITY } else { product }
+    } else {
+        largest_scales.fold(0.0f32, f32::max)
+    }
+}
+
 /// Per spatial node of the tree, how many times at most the transforms from the node's space to the viewport scale
 /// lengths along either axis at the keyframes of the transform animations that the compositor runs above it, as
 /// `raster_scale_of` takes them, or none for a node under no such animation. Empty for a tree without transform
@@ -116,7 +129,7 @@ pub fn largest_scales_under_transform_animations(
     tree: &VisualContextTree,
     to_viewport_matrix: impl Fn(SpatialNodeIndex) -> FloatMatrix4x4,
 ) -> Vec<Option<f32>> {
-    let mut largest_scale_of_samples_at_node: Vec<Option<f32>> = Vec::new();
+    let mut largest_scales_of_animations_by_node: HashMap<u32, Vec<(u8, f32)>> = HashMap::new();
     for animation in transform_animations_of(tree) {
         let largest_scale = if transform_animation_stays_in_plane(animation) {
             transform_keyframe_matrices(animation)
@@ -132,15 +145,18 @@ pub fn largest_scales_under_transform_animations(
             if !matches!(node.data, SpatialData::Transform(_)) {
                 continue;
             }
-            if largest_scale_of_samples_at_node.is_empty() {
-                largest_scale_of_samples_at_node = vec![None; tree.spatial_nodes.len()];
-            }
-            let slot = &mut largest_scale_of_samples_at_node[node_index as usize];
-            *slot = Some(slot.map_or(largest_scale, |other| other.max(largest_scale)));
+            largest_scales_of_animations_by_node
+                .entry(node_index)
+                .or_default()
+                .push((animation.transform_stage, largest_scale));
         }
     }
-    if largest_scale_of_samples_at_node.is_empty() {
-        return largest_scale_of_samples_at_node;
+    if largest_scales_of_animations_by_node.is_empty() {
+        return Vec::new();
+    }
+    let mut largest_scale_of_samples_at_node: Vec<Option<f32>> = vec![None; tree.spatial_nodes.len()];
+    for (node_index, scales) in largest_scales_of_animations_by_node {
+        largest_scale_of_samples_at_node[node_index as usize] = Some(largest_scale_of_animations_of_node(&scales));
     }
     let mut largest_scales: Vec<Option<f32>> = vec![None; tree.spatial_nodes.len()];
     for index in tree.spatial_dependency_order() {
@@ -199,15 +215,15 @@ pub(crate) fn raster_scale_of(tree: &VisualContextTree, anchor: SpatialNodeIndex
         tree,
         tree.spatial_nodes[anchor.0 as usize].parent,
     ));
-    let largest_keyframe_scale = transform_animations_of(tree)
+    let largest_keyframe_scales: Vec<(u8, f32)> = transform_animations_of(tree)
         .filter(|animation| animation.node_indices.contains(&anchor.0))
-        .flat_map(transform_keyframe_matrices)
-        .map(largest_axis_scale)
-        .chain(
-            tree.transform_in_motion_of(anchor)
-                .map(|in_motion| in_motion.largest_scale),
-        )
-        .fold(0.0f32, f32::max);
+        .map(|animation| {
+            let scales = transform_keyframe_matrices(animation).map(largest_axis_scale);
+            (animation.transform_stage, scales.fold(0.0f32, f32::max))
+        })
+        .collect();
+    let largest_keyframe_scale = largest_scale_of_animations_of_node(&largest_keyframe_scales)
+        .max(tree.transform_in_motion_of(anchor).map_or(0.0, |motion| motion.largest_scale));
     let scale_at_largest_keyframe = parent_scale * largest_keyframe_scale;
     if !parent_scale.is_finite() || scale_at_largest_keyframe.is_nan() {
         return 1.0;
@@ -750,17 +766,32 @@ fn nearest_node_taken_above_nothing_but_transforms(
 
 impl SweepsOfTransformAnimations {
     pub fn of(tree: &VisualContextTree) -> Self {
-        let mut swept_operations_of_animations_by_spatial_index: HashMap<u32, Vec<Option<Vec<SweptOperation>>>> =
-            HashMap::new();
+        let mut animations_by_spatial_index: HashMap<u32, Vec<(u8, Option<Vec<SweptOperation>>)>> = HashMap::new();
         for animation in transform_animations_of(tree) {
             let swept_operations = swept_operations_of(animation);
             for &node_index in &animation.node_indices {
-                swept_operations_of_animations_by_spatial_index
+                animations_by_spatial_index
                     .entry(node_index)
                     .or_default()
-                    .push(swept_operations.clone());
+                    .push((animation.transform_stage, swept_operations.clone()));
             }
         }
+        // Animations that run side by side sweep the content together, as one with the operations of all of them would.
+        let swept_operations_of_animations_by_spatial_index = animations_by_spatial_index
+            .into_iter()
+            .map(|(node_index, mut animations)| {
+                let run_side_by_side = transform_stages_compose(animations.iter().map(|&(stage, _)| stage));
+                animations.sort_by_key(|&(stage, _)| stage);
+                let operations = animations.into_iter().map(|(_, operations)| operations);
+                let swept_operations = if run_side_by_side {
+                    let of_all: Option<Vec<Vec<SweptOperation>>> = operations.collect();
+                    vec![of_all.map(|of_all| of_all.concat())]
+                } else {
+                    operations.collect()
+                };
+                (node_index, swept_operations)
+            })
+            .collect();
         Self {
             swept_operations_of_animations_by_spatial_index,
             swept_matrix_in_motion_by_spatial_index: tree
