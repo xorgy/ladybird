@@ -488,6 +488,7 @@ unsafe extern "C" {
     fn web_internals_discard_pixels_of_still_images(window: *mut c_void, includes_needed_pixels: bool) -> u64;
     fn web_internals_set_delay_before_decoding_still_images_smaller(window: *mut c_void, milliseconds: u32);
     fn web_internals_describe_owners_of_visual_context_nodes(window: *mut c_void) -> u64;
+    fn web_internals_shared_image_data_size(window: *mut c_void) -> u64;
     fn web_internals_begin_input_trace(window: *mut c_void);
     fn web_internals_record_display_list_for_testing(
         window: *mut c_void,
@@ -4004,6 +4005,11 @@ impl Internals {
     pub(crate) fn describe_owners_of_visual_context_nodes(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         // SAFETY: The window is live.
         Ok(unsafe { web_internals_describe_owners_of_visual_context_nodes(self.window.as_ptr()) })
+    }
+
+    pub(crate) fn shared_image_data_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
+        // SAFETY: The window is live.
+        Ok(unsafe { web_internals_shared_image_data_size(self.window.as_ptr()) })
     }
 
     pub(crate) fn begin_input_trace(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {

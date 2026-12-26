@@ -548,6 +548,16 @@ static WebIDL::ExceptionOr<void> set_site_compatibility_data(HTML::Window& windo
     return {};
 }
 
+static u64 shared_image_data_size(HTML::Window& window)
+{
+    u64 size = 0;
+    for (auto const& [key, request] : window.associated_document().shared_resource_requests()) {
+        if (auto image_data = request->image_data())
+            size += image_data->external_memory_size();
+    }
+    return size;
+}
+
 static Vector<InputTraceRecord> take_input_trace_records(HTML::Window& window)
 {
     Vector<InputTraceRecord> records;
@@ -1380,6 +1390,7 @@ bool web_internals_has_pending_image_loads(HTML::Window&);
 u64 web_internals_discard_pixels_of_still_images(HTML::Window&, bool includes_needed_pixels);
 void web_internals_set_delay_before_decoding_still_images_smaller(HTML::Window&, u32 milliseconds);
 u64 web_internals_describe_owners_of_visual_context_nodes(HTML::Window&);
+u64 web_internals_shared_image_data_size(HTML::Window&);
 void web_internals_begin_input_trace(HTML::Window&);
 void web_internals_record_display_list_for_testing(HTML::Window&, bool paint_overlay, bool cold, bool finest_runs);
 void web_internals_resize_window(HTML::Window&, i32 width, i32 height);
@@ -2206,6 +2217,11 @@ bool web_internals_has_pending_image_loads(HTML::Window& window)
     // An image that is decoded once it is drawn is shown once it is decoded.
     auto* compositor = compositor_connection_of(window.associated_document().page());
     return compositor && Compositor::RustFFI::compositor_connection_still_images_await_pixels_for_testing(compositor);
+}
+
+u64 web_internals_shared_image_data_size(HTML::Window& window)
+{
+    return shared_image_data_size(window);
 }
 
 u64 web_internals_describe_owners_of_visual_context_nodes(HTML::Window& window)

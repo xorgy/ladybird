@@ -1,0 +1,2 @@
+at most 96 MiB of 160 MiB held: true
+at most 8 MiB left without users: true

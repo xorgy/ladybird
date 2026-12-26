@@ -3870,8 +3870,25 @@ void Document::remove_unused_css_image_resources()
         web_rust_css_image_resources_remove_unused(*m_css_image_resources);
 }
 
+void Document::schedule_image_resource_cache_prune()
+{
+    // NB: Each image that finishes loading prunes, so without a prune yet there is nothing to prune.
+    if (m_image_resource_cache_prune_is_scheduled || !m_weak_self_for_image_resource_cache_prune.has_value())
+        return;
+    m_image_resource_cache_prune_is_scheduled = true;
+    Core::deferred_invoke([weak_document = *m_weak_self_for_image_resource_cache_prune] {
+        if (auto document = weak_document.ptr()) {
+            document->m_image_resource_cache_prune_is_scheduled = false;
+            document->prune_image_resource_caches();
+        }
+    });
+}
+
 void Document::prune_image_resource_caches()
 {
+    if (!m_weak_self_for_image_resource_cache_prune.has_value())
+        m_weak_self_for_image_resource_cache_prune = GC::Weak { *this };
+
     static constexpr size_t decoded_image_resource_cache_limit = 8 * MiB;
     static constexpr size_t decoded_image_resource_cache_count_limit = 96;
 
@@ -3910,6 +3927,7 @@ void Document::prune_image_resource_caches()
     };
 
     auto size = cache_size();
+    size_t collected_as_live = 0;
     while (size.decoded_image_size > decoded_image_resource_cache_limit || size.decoded_image_count > decoded_image_resource_cache_count_limit) {
         Optional<HTML::SharedResourceRequest::Key> least_recently_used_key;
         u64 least_recently_used_serial = NumericLimits<u64>::max();
@@ -3929,6 +3947,9 @@ void Document::prune_image_resource_caches()
         if (!least_recently_used_key.has_value())
             break;
 
+        // NB: Image data that no collection has seen yet still counts from when it was made.
+        if (auto image_data = m_shared_resource_requests.get(least_recently_used_key.value()).value()->image_data(); image_data && image_data->is_marked())
+            collected_as_live += image_data->external_memory_size();
         m_shared_resource_requests.remove(least_recently_used_key.value());
 
         auto new_size = cache_size();
@@ -3936,6 +3957,10 @@ void Document::prune_image_resource_caches()
             break;
         size = new_size;
     }
+
+    // What the last collection found alive and the caches let go of here is new garbage.
+    if (collected_as_live)
+        heap().did_allocate_patient_external_memory(collected_as_live, GC::Heap::MayCollectNow::No);
 
     DOM::RustFFI::rust_html_available_images_prune(m_list_of_available_images, decoded_image_resource_cache_limit, decoded_image_resource_cache_count_limit);
 }

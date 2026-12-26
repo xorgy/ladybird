@@ -40,6 +40,7 @@ DOM::DocumentObserver* web_html_decoded_image_data_observe_document(DOM::Documen
 void web_html_connect_compositor_to_image_decoder(DOM::Document&);
 void web_rust_css_image_resources_image_data_did_update(void* client);
 bool web_html_decoded_image_data_document_is_fully_active_and_visible(DOM::DocumentObserver&);
+void web_html_decoded_image_data_lost_its_clients(DOM::Document&);
 }
 
 static CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const& natural_size)
@@ -223,6 +224,11 @@ static void tell_of_document_state_change(GC::Weak<DecodedImageData> const& weak
 {
     if (auto image_data = weak_image_data.ptr())
         web_rust_decoded_image_data_document_state_changed(image_data.ptr(), change);
+}
+
+void web_html_decoded_image_data_lost_its_clients(DOM::Document& document)
+{
+    document.schedule_image_resource_cache_prune();
 }
 
 DOM::DocumentObserver* web_html_decoded_image_data_observe_document(DOM::Document& document, DecodedImageData* image_data)

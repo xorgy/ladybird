@@ -39,7 +39,7 @@ use libweb_rust::html::decoded_image::{
     DocumentStateChange, ImageClients, VectorImagePaint, VectorNaturalSize, VectorSizing,
 };
 
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::promise::deferred_invoke;
 use crate::dom::document::CppDocument;
 
@@ -100,6 +100,10 @@ unsafe extern "C" {
     fn web_svg_image_forget_renderings(root: NonNull<c_void>);
     /// Continues the animations of the document of the SVG image, which pause while it has no clients.
     fn web_svg_image_continue_animations(root: NonNull<c_void>);
+    /// Has the document check soon how much image data it keeps that nothing shows. It may be called while the heap is
+    /// swept.
+    fn web_html_decoded_image_data_lost_its_clients(document: NonNull<c_void>);
+
     /// Tears down the layout tree of the document of an SVG image that dies.
     fn web_svg_image_tear_down(root: NonNull<c_void>);
 }
@@ -152,6 +156,8 @@ pub(crate) struct DecodedImageData {
     // NB: The first field, at DECODED_IMAGE_DATA_FACTS_OFFSET, so that C++ reads it.
     facts: DecodedImageDataFacts,
     clients: Rc<ImageClients>,
+    /// The document that loaded the image, whose caches keep the image data for a while once nothing shows it.
+    document: Option<WeakCppCell>,
     content: Content,
 }
 
@@ -618,6 +624,14 @@ fn into_raw(data: DataRef) -> NonNull<c_void> {
     NonNull::new(data.as_ptr().cast()).expect("a cell is not null")
 }
 
+/// Counts what a new image takes outside the heap towards a collection, or a page could load picture after picture and keep
+/// those it dropped until its other allocations started one.
+/// NB: For a still image, that is the encoded data. Its frame can be discarded and decoded again, which needs no collection.
+fn count_new_image(vm: &Vm, data: DataRef) {
+    vm.heap()
+        .did_allocate_patient_external_memory(data.external_memory_size());
+}
+
 /// New image data in the heap of `document` for what the decoder made of the encoded data, or None if its frame cannot be mapped.
 ///
 /// A still image without its frame is decoded by the compositor once a display list draws it, at the size its draws need, or
@@ -684,11 +698,15 @@ pub(crate) fn create_from_decoded_image(
         encoded_data,
     );
     let facts = facts(DecodedImageKind::Bitmap, natural_size, Rc::as_ptr(&image).cast());
-    Some(into_raw(DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
+    let document = Some(WeakCppCell::new(vm, document.as_cell()));
+    let data = DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
         facts,
         clients,
+        document,
         content: Content::Bitmap(image),
-    })))
+    });
+    count_new_image(vm, data);
+    Some(into_raw(data))
 }
 
 fn create_animated_bitmap(
@@ -705,6 +723,7 @@ fn create_animated_bitmap(
     let data = DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
         facts,
         clients,
+        document: Some(WeakCppCell::new(vm, document.as_cell())),
         content: Content::AnimatedBitmap(Box::new(AnimatedBitmap {
             image,
             document_observer: OnceCell::new(),
@@ -719,6 +738,7 @@ fn create_animated_bitmap(
     if let Content::AnimatedBitmap(animated) = &data.content {
         let _ = animated.document_observer.set(observer);
     }
+    count_new_image(vm, data);
     cell
 }
 
@@ -736,6 +756,7 @@ pub unsafe extern "C" fn web_rust_decoded_image_data_create_vector(root: NonNull
     into_raw(DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
         facts,
         clients: Rc::new(ImageClients::default()),
+        document: None,
         content: Content::Vector(Box::new(Vector {
             // SAFETY: Guaranteed by the caller.
             root: unsafe { CppCell::from_raw(root.as_ptr()) },
@@ -807,7 +828,15 @@ pub(crate) fn register_client(cell: &EmbedderCell<DecodedImageData>, client: Non
 pub(crate) fn unregister_client(cell: &EmbedderCell<DecodedImageData>, client: NonNull<c_void>) {
     let (_, data) = lent(cell);
     data.clients.unregister(client);
+    let had_clients = data.facts.has_clients.get();
     data.update_has_clients();
+    if had_clients
+        && !data.facts.has_clients.get()
+        && let Some(document) = data.document.as_ref().and_then(WeakCppCell::get)
+    {
+        // SAFETY: The document is live.
+        unsafe { web_html_decoded_image_data_lost_its_clients(document.non_null()) };
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/rendering.html#restart-the-animation

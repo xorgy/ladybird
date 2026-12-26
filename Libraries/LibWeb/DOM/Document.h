@@ -941,6 +941,8 @@ public:
     GC::ForeignCell& css_image_resources();
     void remove_unused_css_image_resources();
     void prune_image_resource_caches();
+    // Prunes them from the event loop, after image data lost what showed it. It may be called while the heap is swept.
+    void schedule_image_resource_cache_prune();
 
     // https://www.w3.org/TR/web-animations-1/#dom-document-timeline
     Animations::TimelineView timeline();
@@ -1517,6 +1519,9 @@ private:
     bool m_temporary_document_for_fragment_parsing { false };
 
     HashMap<HTML::SharedResourceRequest::Key, GC::Ptr<HTML::SharedResourceRequest>> m_shared_resource_requests;
+    // Made by the first prune, since a sweep cannot make one.
+    Optional<GC::Weak<Document>> m_weak_self_for_image_resource_cache_prune;
+    bool m_image_resource_cache_prune_is_scheduled { false };
 
     // The documents that use elements of this document refer to, by URL.
     HashMap<URL::URL, GC::Ref<SVG::SVGResourceDocument>> m_svg_resource_documents;

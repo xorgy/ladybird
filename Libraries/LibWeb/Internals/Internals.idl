@@ -50,6 +50,8 @@ interface Internals {
     // Discards the decoded image frames that can be decoded again and that nothing needs, as happens to idle ones, and
     // returns how many were discarded.
     unsigned long long discardUnneededImageFrames();
+    // The bytes of the images, encoded and decoded, that the document keeps for the URLs they were loaded from.
+    unsigned long long sharedImageDataSize();
     // The size of the largest frame that the page or the compositor has decoded of the image of an image element, as
     // "<width>x<height>", or the empty string if neither has any.
     DOMString decodedImageFrameSize(Element image);
