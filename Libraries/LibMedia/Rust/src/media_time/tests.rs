@@ -441,3 +441,125 @@ fn readers_go_as_their_buffer() {
         Err(DecodeError::InvalidValue("Invalid playback clock buffer"))
     ));
 }
+
+#[test]
+fn monotonic_time_of_a_media_time_inverts_the_audio_clock() {
+    let mut writer = MediaTimeWriter::create().unwrap();
+    let reader = MediaTimeReader::create(writer.duplicate_buffer().unwrap()).unwrap();
+    let base = MonotonicTime::now();
+    for block in 0..4 {
+        writer.timing_ring().enqueue(make_timing(block));
+    }
+    writer.publish_audio_anchor(
+        base,
+        480,
+        Duration::zero(),
+        SAMPLE_RATE,
+        MediaTimeProgression::Advancing,
+    );
+
+    for frame_index in [0, 480, 999, 1000, 3999, 48_000] {
+        let due = reader.monotonic_time_of(media_time_for_frame(frame_index)).unwrap();
+        let error = (due - (base + Duration::from_time_units(frame_index - 480, 1, SAMPLE_RATE))).to_nanoseconds();
+        assert!(error.abs() <= 21_000, "frame {frame_index} is {error} ns off");
+    }
+    // Asking of a later time leaves the clock as it was.
+    assert_eq!(reader.current_time_at(base), media_time_for_frame(480));
+}
+
+#[test]
+fn monotonic_time_of_a_media_time_follows_rate_and_pause() {
+    let mut writer = MediaTimeWriter::create().unwrap();
+    let reader = MediaTimeReader::create(writer.duplicate_buffer().unwrap()).unwrap();
+    let base = MonotonicTime::now();
+    assert_eq!(reader.monotonic_time_of(Duration::from_seconds(1)), None);
+
+    let start = Duration::from_seconds(5);
+    let second = Duration::from_seconds(1);
+    writer.publish_monotonic_anchor(base, start, 2.0, MediaTimeProgression::Advancing);
+    assert_eq!(
+        reader.monotonic_time_of(start + second),
+        Some(base + Duration::from_milliseconds(500))
+    );
+    assert_eq!(
+        reader.monotonic_time_of(start - second),
+        Some(base - Duration::from_milliseconds(500))
+    );
+    writer.publish_monotonic_anchor(base, start, 0.0, MediaTimeProgression::Advancing);
+    assert_eq!(reader.monotonic_time_of(start + second), None);
+    writer.publish_monotonic_anchor(base, start, 1.0, MediaTimeProgression::Stopped);
+    assert_eq!(reader.monotonic_time_of(start + second), None);
+}
+
+// An output that says a frame is heard at another time than the clock had it moves the clock by a few percent of the time
+// that passes, whichever way, until the two agree. One that is far off has stopped for a while, and is followed at once.
+#[test]
+fn an_output_that_settles_moves_the_clock_gradually() {
+    let start = MonotonicTime::now();
+    let frame_time = |frame_index: i64| start + media_time_for_frame(frame_index);
+    for error in [Duration::from_milliseconds(10), Duration::from_milliseconds(-10)] {
+        let mut writer = MediaTimeWriter::create().unwrap();
+        for block_index in 0..100 {
+            writer.timing_ring().enqueue(make_timing(block_index));
+        }
+        let reader = MediaTimeReader::create(writer.duplicate_buffer().unwrap()).unwrap();
+        writer.refresh_audio_anchor(start, 0, SAMPLE_RATE, MediaTimeProgression::Advancing);
+
+        let mut agrees_after = None;
+        for period in 1..60 {
+            let frame_index = period * 480;
+            // The clock keeps to its speed within these few percent.
+            let before = reader.monotonic_time_of(media_time_for_frame(frame_index)).unwrap();
+            if writer.settle_audio_anchor(frame_time(frame_index) + error, frame_index, SAMPLE_RATE)
+                && agrees_after.is_none()
+            {
+                agrees_after = Some(period);
+            }
+            let after = reader.monotonic_time_of(media_time_for_frame(frame_index)).unwrap();
+            let step = (after - before).to_nanoseconds().abs();
+            assert!(step <= 510_000, "period {period}: {step} ns");
+        }
+        assert!((19..=21).contains(&agrees_after.unwrap()), "{agrees_after:?}");
+        let time = reader.current_time_at(frame_time(59 * 480) + error);
+        assert!((time - media_time_for_frame(59 * 480)).to_microseconds().abs() < 50);
+
+        let far = Duration::from_seconds(1);
+        assert!(writer.settle_audio_anchor(frame_time(60 * 480) + far, 60 * 480, SAMPLE_RATE));
+        assert_eq!(
+            writer.expected_time_of_output_frame(60 * 480),
+            Some(frame_time(60 * 480) + far)
+        );
+    }
+}
+
+#[test]
+fn a_clock_that_runs_without_audio_knows_which_frame_takes_it_over() {
+    let mut writer = MediaTimeWriter::create().unwrap();
+    let now = MonotonicTime::now();
+    let soon = now + Duration::from_milliseconds(100);
+    assert_eq!(writer.media_time_without_audio(now), None);
+
+    writer.publish_monotonic_anchor(now, Duration::from_seconds(3), 1.5, MediaTimeProgression::Advancing);
+    assert_eq!(
+        writer.media_time_without_audio(soon),
+        Some(Duration::from_milliseconds(3_150))
+    );
+    assert_eq!(writer.output_frame_index_without_audio(soon), None);
+
+    // Blocks as a time stretcher makes them, with one and a half times their length of media.
+    let first_frame = 144_000;
+    for block_index in 0..3 {
+        let mut timing = AudioBlockTiming::default();
+        timing.initialize_at_frame_index(first_frame + block_index * 1_000, SAMPLE_RATE, 1_000);
+        timing.set_media_time_start(Duration::from_seconds(3) + media_time_for_frame(block_index * 1_500));
+        timing.set_media_time_duration(media_time_for_frame(1_500));
+        writer.timing_ring().enqueue(timing);
+    }
+    // Beyond what has come so far the frames go on at the rate of the last.
+    let frame_index = writer.output_frame_index_without_audio(soon).unwrap();
+    assert!((frame_index - (first_frame + 4_800)).abs() <= 1, "{frame_index}");
+    let frame_index = writer
+        .output_frame_index_without_audio(now + Duration::from_milliseconds(30))
+        .unwrap();
+    assert!((frame_index - (first_frame + 1_440)).abs() <= 1, "{frame_index}");
+}

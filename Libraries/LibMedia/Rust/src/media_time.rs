@@ -93,10 +93,19 @@ const _: () = assert!(offset_of!(MediaTimeRecord, anchor_output_frame_index) == 
 const _: () = assert!(offset_of!(MediaTimeRecord, sample_rate) == 40);
 const _: () = assert!(offset_of!(MediaTimeRecord, playback_rate) == 44);
 const _: () = assert!(size_of::<SeqLock<MediaTimeRecord>>() == 56);
-const _: () = assert!(size_of::<MediaTimeData>() == 2120);
+const _: () = assert!(size_of::<MediaTimeData>() == 8264);
 const _: () = assert!(align_of::<MediaTimeData>() == 8);
 const _: () = assert!(offset_of!(MediaTimeData, record) == 0);
 const _: () = assert!(offset_of!(MediaTimeData, timing_ring) == 56);
+
+// While an output that took the clock over settles, the clock runs faster or slower by one part in this many at the most.
+const SETTLING_DIVISOR: i64 = 20;
+const LARGEST_SETTLING_STEP_NANOSECONDS: i64 = 2_000_000;
+// An output that is further off than this has stopped for a while.
+const LARGEST_SETTLED_ERROR_NANOSECONDS: i64 = 250_000_000;
+
+// Another record is published a few times a second at most, but for a change of the output.
+const MOST_REREADS: usize = 3;
 
 impl MediaTimeData {
     pub fn new() -> Self {
@@ -182,6 +191,73 @@ impl MediaTimeWriter {
         self.publish_audio_anchor(monotonic_time, output_frame_index, media_time, sample_rate, progression);
     }
 
+    // As refresh_audio_anchor(), for an output that took the clock over a short while ago. Where it says that the frame
+    // is heard at another time than the clock had it, the clock runs a little faster or slower until the two agree, so
+    // that no picture stays or goes for it. Returns whether they agree.
+    pub fn settle_audio_anchor(
+        &mut self,
+        monotonic_time: MonotonicTime,
+        output_frame_index: i64,
+        sample_rate: u32,
+    ) -> bool {
+        let mut rest = Duration::zero();
+        if let Some(expected_time) = self.expected_time_of_output_frame(output_frame_index) {
+            let record = self.data().record.weak_read();
+            let played_since_anchor = Duration::from_time_units(
+                output_frame_index.saturating_sub(record.anchor_output_frame_index),
+                1,
+                record.sample_rate,
+            );
+            let step =
+                (played_since_anchor.to_nanoseconds() / SETTLING_DIVISOR).clamp(0, LARGEST_SETTLING_STEP_NANOSECONDS);
+            let error = (expected_time - monotonic_time).to_nanoseconds();
+            if error.abs() <= LARGEST_SETTLED_ERROR_NANOSECONDS {
+                rest = Duration::from_nanoseconds(error.signum() * (error.abs() - step).max(0));
+            }
+        }
+        self.refresh_audio_anchor(
+            monotonic_time + rest,
+            output_frame_index,
+            sample_rate,
+            MediaTimeProgression::Advancing,
+        );
+        rest.is_zero()
+    }
+
+    // When the clock, driven by audio, reaches the output frame.
+    pub fn expected_time_of_output_frame(&self, output_frame_index: i64) -> Option<MonotonicTime> {
+        let record = self.data().record.weak_read();
+        if record.mode != MediaTimeMode::AudioDriven
+            || record.progression != MediaTimeProgression::Advancing
+            || record.sample_rate == 0
+        {
+            return None;
+        }
+        Some(
+            MonotonicTime::from_nanoseconds(record.anchor_monotonic_nanoseconds)
+                + Duration::from_time_units(
+                    output_frame_index.saturating_sub(record.anchor_output_frame_index),
+                    1,
+                    record.sample_rate,
+                ),
+        )
+    }
+
+    // What the clock shows at the time while it runs by itself.
+    pub fn media_time_without_audio(&self, monotonic_time: MonotonicTime) -> Option<Duration> {
+        let record = self.data().record.weak_read();
+        (record.mode == MediaTimeMode::MonotonicDriven && record.progression == MediaTimeProgression::Advancing)
+            .then(|| record.media_time_without_audio(monotonic_time))
+    }
+
+    // The output frame that belongs to what the clock shows at the time while it runs by itself. Empty until the timing
+    // ring knows of a block.
+    pub fn output_frame_index_without_audio(&self, monotonic_time: MonotonicTime) -> Option<i64> {
+        let media_time = self.media_time_without_audio(monotonic_time)?;
+        let timing = self.data().timing_ring.find_timing_for_media_time(media_time)?;
+        Some(timing.frame_index_at_media_time(media_time))
+    }
+
     pub fn publish_monotonic_anchor(
         &mut self,
         monotonic_time: MonotonicTime,
@@ -217,6 +293,20 @@ impl MediaTimeWriter {
             }
             slot.store_relaxed(record);
         });
+    }
+}
+
+impl MediaTimeRecord {
+    fn elapsed_since_anchor(&self, now: MonotonicTime) -> Duration {
+        Duration::from_nanoseconds(now.nanoseconds().saturating_sub(self.anchor_monotonic_nanoseconds))
+    }
+
+    fn media_time_without_audio(&self, now: MonotonicTime) -> Duration {
+        let mut elapsed = self.elapsed_since_anchor(now);
+        if self.playback_rate != 1.0 {
+            elapsed = Duration::from_seconds_f64(elapsed.to_seconds_f64() * f64::from(self.playback_rate));
+        }
+        Duration::from_nanoseconds(self.anchor_media_time_nanoseconds) + elapsed
     }
 }
 
@@ -270,43 +360,35 @@ impl MediaTimeReader {
         }
         let mut frame_index = record.anchor_output_frame_index;
         if record.progression == MediaTimeProgression::Advancing {
-            frame_index = frame_index
-                .saturating_add(Self::elapsed_since_anchor(&record, now).to_time_units(1, record.sample_rate));
+            frame_index =
+                frame_index.saturating_add(record.elapsed_since_anchor(now).to_time_units(1, record.sample_rate));
         }
         Some(frame_index)
     }
 
     // The time and whether it is advancing, from a single consistent read of the clock record.
     pub fn time_state(&self, now: MonotonicTime) -> TimeState {
-        let Some(record) = self.read_record() else {
+        let Some(mut record) = self.read_record() else {
             return TimeState {
                 time: self.floor.get(),
                 is_advancing: false,
             };
         };
 
-        let mut time = Duration::from_nanoseconds(record.anchor_media_time_nanoseconds);
-        match record.mode {
-            MediaTimeMode::AudioDriven => {
-                let mut frame_index = record.anchor_output_frame_index;
-                if record.progression == MediaTimeProgression::Advancing {
-                    frame_index = frame_index
-                        .saturating_add(Self::elapsed_since_anchor(&record, now).to_time_units(1, record.sample_rate));
-                }
-
-                let timing = self.data().timing_ring.find_timing_for_frame_index(frame_index);
-                if let Some(timing) = timing {
-                    time = timing.media_time_at_frame_index(frame_index);
-                }
+        let mut time = self.time_of_record(&record, now);
+        // When a stream gives the clock up, the timing ring starts over for the next one. What was found in it meanwhile
+        // belongs to another record than the one that was read.
+        for _ in 0..MOST_REREADS {
+            if record.mode != MediaTimeMode::AudioDriven {
+                break;
             }
-            MediaTimeMode::MonotonicDriven if record.progression == MediaTimeProgression::Advancing => {
-                let mut elapsed = Self::elapsed_since_anchor(&record, now);
-                if record.playback_rate != 1.0 {
-                    elapsed = Duration::from_seconds_f64(elapsed.to_seconds_f64() * f64::from(record.playback_rate));
+            match self.read_record() {
+                Some(newer_record) if newer_record != record => {
+                    record = newer_record;
+                    time = self.time_of_record(&record, now);
                 }
-                time += elapsed;
+                _ => break,
             }
-            _ => {}
         }
 
         if record.epoch == self.last_epoch.get() {
@@ -320,6 +402,64 @@ impl MediaTimeReader {
             is_advancing = is_advancing && record.playback_rate != 0.0;
         }
         TimeState { time, is_advancing }
+    }
+
+    fn time_of_record(&self, record: &MediaTimeRecord, now: MonotonicTime) -> Duration {
+        let anchor_media_time = Duration::from_nanoseconds(record.anchor_media_time_nanoseconds);
+        match record.mode {
+            MediaTimeMode::AudioDriven => {
+                let mut frame_index = record.anchor_output_frame_index;
+                if record.progression == MediaTimeProgression::Advancing {
+                    frame_index = frame_index
+                        .saturating_add(record.elapsed_since_anchor(now).to_time_units(1, record.sample_rate));
+                }
+                self.data()
+                    .timing_ring
+                    .find_timing_for_frame_index(frame_index)
+                    .map_or(anchor_media_time, |timing| {
+                        timing.media_time_at_frame_index(frame_index)
+                    })
+            }
+            MediaTimeMode::MonotonicDriven if record.progression == MediaTimeProgression::Advancing => {
+                record.media_time_without_audio(now)
+            }
+            _ => anchor_media_time,
+        }
+    }
+
+    /// When the clock reads `time`, which may have passed, as far as the clock knows now: a pause, a seek or a change of
+    /// rate moves it. Empty where the time doesn't advance.
+    pub fn monotonic_time_of(&self, time: Duration) -> Option<MonotonicTime> {
+        let record = self.read_record()?;
+        if record.progression != MediaTimeProgression::Advancing {
+            return None;
+        }
+        let anchor = MonotonicTime::from_nanoseconds(record.anchor_monotonic_nanoseconds);
+        let anchor_media_time = Duration::from_nanoseconds(record.anchor_media_time_nanoseconds);
+        match record.mode {
+            MediaTimeMode::AudioDriven => {
+                let Some(timing) = self.data().timing_ring.find_timing_for_media_time(time) else {
+                    return Some(anchor + (time - anchor_media_time));
+                };
+                let frame_index = timing.frame_index_at_media_time(time);
+                Some(
+                    anchor
+                        + Duration::from_time_units(
+                            frame_index.saturating_sub(record.anchor_output_frame_index),
+                            1,
+                            record.sample_rate,
+                        ),
+                )
+            }
+            _ if record.playback_rate > 0.0 => {
+                let mut offset = time - anchor_media_time;
+                if record.playback_rate != 1.0 {
+                    offset = Duration::from_seconds_f64(offset.to_seconds_f64() / f64::from(record.playback_rate));
+                }
+                Some(anchor + offset)
+            }
+            _ => None,
+        }
     }
 
     pub fn buffer(&self) -> &AnonymousBuffer {
@@ -346,10 +486,6 @@ impl MediaTimeReader {
             MediaTimeMode::MonotonicDriven => record.playback_rate.is_finite() && record.playback_rate >= 0.0,
             _ => false,
         }
-    }
-
-    fn elapsed_since_anchor(record: &MediaTimeRecord, now: MonotonicTime) -> Duration {
-        Duration::from_nanoseconds(now.nanoseconds().saturating_sub(record.anchor_monotonic_nanoseconds))
     }
 }
 

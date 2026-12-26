@@ -9,7 +9,9 @@ use crate::sinks::audio_output_factory::AudioOutputFactory;
 use crate::sinks::swap_ring::SwapRing;
 use ak::error::{Error, ErrorOr};
 use ak::time::{Duration, MonotonicTime};
-use libaudio_rust::playback_stream::{OutputState, PlaybackStream};
+use libaudio_rust::channel_map::ChannelMap;
+use libaudio_rust::null_playback_stream::NullPlaybackStream;
+use libaudio_rust::playback_stream::{AudioDataRequestCallback, OutputState, PlaybackStream};
 use libaudio_rust::sample_specification::SampleSpecification;
 use libcore_rust::event_loop_handle::{EventLoopHandle, Timer};
 use libmedia_rust::audio_block::AudioBlock;
@@ -31,7 +33,28 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 const PLAYBACK_MANAGER_DEBUG: bool = false;
 
-const OUTPUT_BLOCK_QUEUE_CAPACITY: usize = 4;
+// More than the stream asks for at once: 90 ms are five blocks of AAC or Opus.
+const OUTPUT_BLOCK_QUEUE_CAPACITY: usize = 8;
+
+// How far ahead a stream takes the audio that nobody hears, and how much of it at a time.
+const SILENT_STREAM_LATENCY_MS: u32 = 1_000;
+const SILENT_STREAM_PERIOD_MS: u32 = 500;
+// The format of the silence where no device has told its own.
+const SILENT_STREAM_SAMPLE_RATE: u32 = 48_000;
+
+// For how long the clock follows an output only gradually once that has taken it over. A device may take a while to say
+// exactly when its first samples are heard.
+const SETTLING_TIME: Duration = Duration::from_seconds(1);
+const LONGEST_START_DELAY: Duration = Duration::from_milliseconds(250);
+// A device that has not opened, or asked for audio, by then is taken for none.
+const DEVICE_TIME_LIMIT: Duration = Duration::from_seconds(2);
+// While a film plays without a device, one is looked for again after the first time, then after twice that, and so on.
+const FIRST_DEVICE_RETRY_DELAY: Duration = Duration::from_seconds(1);
+const LAST_DEVICE_RETRY_DELAY: Duration = Duration::from_seconds(30);
+// The clock needs the timing of every block from the one that is heard on. The usual blocks have about 1000 frames, and
+// the silence after the end has 512.
+const _: () =
+    assert!(AudioBlockTimingRing::CAPACITY * 512 >= 48_000 * SILENT_STREAM_LATENCY_MS as usize / 1000 + OUTPUT_BLOCK_QUEUE_CAPACITY * 512);
 
 fn audio_processor_will_enqueue(status: PipelineStatus) -> bool {
     if status == PipelineStatus::EndOfStream {
@@ -50,6 +73,25 @@ enum StreamState {
 
 struct LockedOutputThreadData {
     playback_stream: Option<Arc<dyn PlaybackStream>>,
+    // What the stream's data callback is known by. A stream that another one replaced may ask once more.
+    playback_stream_id: u64,
+    playback_stream_is_silent: bool,
+    // Since it was last resumed.
+    playback_stream_has_asked_for_audio: bool,
+    // The device that audio went to last, by its id.
+    last_stream_heard: u64,
+    // The clock went on from where another stream left it, and runs by itself until this one takes it over.
+    clock_runs_without_audio: bool,
+    // The stream was given audio before it could say when that is heard.
+    clock_awaits_start: bool,
+    // Until then, and until they agree, the clock follows the stream only gradually.
+    clock_settles_until: Option<MonotonicTime>,
+    last_request_fell_short: bool,
+    // The first audio that the stream was given since it was last resumed: its first frame, and when it was to be heard.
+    first_request: Option<(i64, MonotonicTime)>,
+    // A device learns only as it plays what it holds ahead, and says until then that it plays at once. It is about as
+    // late at the next start as at the last.
+    device_start_delay: Duration,
     sample_specification: SampleSpecification,
     input: Option<Arc<dyn AudioProducer>>,
 
@@ -103,6 +145,16 @@ impl OutputThreadData {
             main_thread_event_loop,
             output_mutex: Mutex::new(LockedOutputThreadData {
                 playback_stream: None,
+                playback_stream_id: 0,
+                playback_stream_is_silent: false,
+                playback_stream_has_asked_for_audio: false,
+                last_stream_heard: 0,
+                clock_runs_without_audio: false,
+                clock_awaits_start: false,
+                clock_settles_until: None,
+                last_request_fell_short: false,
+                first_request: None,
+                device_start_delay: Duration::zero(),
                 sample_specification: SampleSpecification::default(),
                 input: None,
                 blocks: SwapRing::new(),
@@ -258,6 +310,10 @@ impl OutputThreadData {
                 data.last_pull_status = status;
                 data.last_pull_checkpoint = checkpoint;
                 if status == PipelineStatus::HaveData && output_block.end_frame_index() <= data.next_frame_to_play {
+                    // The clock still passes what a stream that takes it over skips, and stops at a gap.
+                    if data.clock_runs_without_audio {
+                        data.block_timings().enqueue(*output_block.timing());
+                    }
                     data.waiting_for_upstream_data = false;
                     continue;
                 }
@@ -268,7 +324,10 @@ impl OutputThreadData {
                     let frame_count = 1024usize.checked_div(usize::from(channel_count)).unwrap();
                     assert!(frame_count > 0);
                     let maybe_previous_timing = data.block_timings().latest_timing();
-                    let mut first_frame_index = data.last_real_data_end_in_frames.max(data.next_frame_to_play);
+                    let mut first_frame_index = data.last_real_data_end_in_frames;
+                    if !data.clock_runs_without_audio || maybe_previous_timing.is_none() {
+                        first_frame_index = first_frame_index.max(data.next_frame_to_play);
+                    }
                     if let Some(previous_timing) = &maybe_previous_timing {
                         first_frame_index = first_frame_index.max(previous_timing.end_frame_index());
                     }
@@ -316,6 +375,7 @@ impl OutputThreadData {
 
     fn move_output_to_playback_stream_buffer(
         &self,
+        stream_id: u64,
         buffer: &mut [f32],
         buffer_starts_playing_at: MonotonicTime,
     ) -> usize {
@@ -324,8 +384,20 @@ impl OutputThreadData {
         let mut locker = self.lock();
         let data = &mut *locker;
 
-        if data.stream_state != StreamState::Playing {
+        if data.playback_stream_id != stream_id || data.stream_state != StreamState::Playing {
             return 0;
+        }
+        data.playback_stream_has_asked_for_audio = true;
+        let mut heard_at = buffer_starts_playing_at;
+        if data.clock_runs_without_audio && !data.playback_stream_is_silent {
+            heard_at += data.device_start_delay;
+        }
+        // The stream takes over what belongs to the time at which it is first heard, whatever came before that.
+        if data.clock_runs_without_audio {
+            let Some(frame_index) = data.time_writer.output_frame_index_without_audio(heard_at) else {
+                return 0;
+            };
+            data.next_frame_to_play = frame_index;
         }
 
         let first_frame_to_play = data.next_frame_to_play;
@@ -372,19 +444,87 @@ impl OutputThreadData {
             }
         }
 
+        if samples_written > 0 || data.clock_awaits_start {
+            // The clock holds while the device starts, for as long as that takes, and begins with the sound. That may be
+            // all there is, and the request that tells of its start then gets nothing.
+            data.clock_awaits_start = !data.clock_runs_without_audio
+                && data.playback_stream.as_ref().is_some_and(|stream| !stream.has_started());
+            if !data.clock_awaits_start {
+                self.anchor_clock_while_locked(data, heard_at, first_frame_to_play);
+            }
+        }
         if samples_written > 0 {
-            data.time_writer.refresh_audio_anchor(
-                buffer_starts_playing_at,
-                first_frame_to_play,
-                data.sample_specification.sample_rate(),
-                MediaTimeProgression::Advancing,
-            );
+            Self::learn_device_start_delay_while_locked(data, buffer_starts_playing_at, first_frame_to_play);
+            data.last_request_fell_short = samples_written < buffer.len();
+            data.last_stream_heard = stream_id;
         }
 
         self.request_played_out_check_if_needed_while_locked(data);
 
         self.signal_output_thread_while_locked(data);
         samples_written
+    }
+
+    fn learn_device_start_delay_while_locked(
+        data: &mut LockedOutputThreadData,
+        buffer_starts_playing_at: MonotonicTime,
+        first_frame_to_play: i64,
+    ) {
+        if data.playback_stream_is_silent {
+            return;
+        }
+        let Some((first_frame, first_heard_at)) = data.first_request else {
+            data.first_request = Some((first_frame_to_play, buffer_starts_playing_at));
+            return;
+        };
+        if buffer_starts_playing_at - first_heard_at > SETTLING_TIME {
+            return;
+        }
+        let played = Duration::from_time_units(
+            first_frame_to_play.saturating_sub(first_frame),
+            1,
+            data.sample_specification.sample_rate(),
+        );
+        let delay = buffer_starts_playing_at - first_heard_at - played;
+        if !delay.is_negative() && delay <= LONGEST_START_DELAY {
+            data.device_start_delay = delay;
+        }
+    }
+
+    fn anchor_clock_while_locked(
+        &self,
+        data: &mut LockedOutputThreadData,
+        buffer_starts_playing_at: MonotonicTime,
+        first_frame_to_play: i64,
+    ) {
+        let sample_rate = data.sample_specification.sample_rate();
+        if data.clock_runs_without_audio {
+            data.clock_runs_without_audio = false;
+            data.clock_settles_until = Some(buffer_starts_playing_at + SETTLING_TIME);
+        } else if let Some(settles_until) = data.clock_settles_until {
+            // Once there was nothing left to be heard the clock stopped, and goes on when the audio does.
+            let ran_dry = data.last_request_fell_short
+                && data
+                    .time_writer
+                    .expected_time_of_output_frame(first_frame_to_play)
+                    .is_none_or(|expected_time| expected_time < MonotonicTime::now());
+            if !ran_dry {
+                let agrees =
+                    data.time_writer
+                        .settle_audio_anchor(buffer_starts_playing_at, first_frame_to_play, sample_rate);
+                if agrees && buffer_starts_playing_at >= settles_until {
+                    data.clock_settles_until = None;
+                }
+                return;
+            }
+            data.clock_settles_until = None;
+        }
+        data.time_writer.refresh_audio_anchor(
+            buffer_starts_playing_at,
+            first_frame_to_play,
+            sample_rate,
+            MediaTimeProgression::Advancing,
+        );
     }
 
     fn hold_clock_at_played_frame_while_locked(
@@ -454,6 +594,21 @@ impl OutputThreadData {
         });
     }
 
+    // The input is to be sought before anything is taken from it again.
+    fn start_input_over_at_frame_while_locked(&self, data: &mut LockedOutputThreadData, output_frame: i64) {
+        self.seek_id.fetch_add(1, Ordering::SeqCst);
+        // Discard the stale output ring; upstream no longer signals the move in-band.
+        data.blocks.clear();
+        data.next_frame_to_play = output_frame;
+        data.last_real_data_end_in_frames = output_frame;
+        data.eos_media_frame_remainder = 0.0;
+        data.last_pull_status = PipelineStatus::Pending;
+        data.last_dispatched_status = PipelineStatus::Pending;
+        data.played_out_check_requested = false;
+        data.waiting_for_upstream_data = true;
+        data.input_seek_in_flight = data.input.is_some();
+    }
+
     fn signal_output_thread_while_locked(&self, data: &mut LockedOutputThreadData) {
         data.output_thread_signal_count = data.output_thread_signal_count.wrapping_add(1);
         self.output_condition.notify_all();
@@ -505,10 +660,26 @@ impl OutputThreadData {
     }
 }
 
+#[derive(Clone)]
+struct Output {
+    stream: Arc<dyn PlaybackStream>,
+    stream_id: u64,
+    is_silent: bool,
+}
+
 struct MainThreadData {
-    started_creating_playback_stream: bool,
+    started: bool,
     playing: bool,
     volume: f64,
+
+    next_stream_id: u64,
+    // Kept suspended while a silent stream plays in its place.
+    device: Option<Output>,
+    // Of the device that is being opened.
+    opening_stream_id: Option<u64>,
+    device_retry_delay: Duration,
+    waits_to_retry_device: bool,
+    reported_missing_device: bool,
 
     seek_target_awaiting_discard: Option<Duration>,
 }
@@ -525,6 +696,8 @@ pub struct AudioPlaybackSink {
 
     output_thread_data: Arc<OutputThreadData>,
     played_out_timer: Timer,
+    device_limit_timer: Timer,
+    device_retry_timer: Timer,
     time_reader: Mutex<MediaTimeReader>,
 }
 
@@ -568,16 +741,17 @@ impl AudioPlaybackSink {
         on_state_changed: Option<PipelineStateChangeHandler>,
         output_factory: Arc<AudioOutputFactory>,
     ) -> Self {
-        let weak_sink = weak_self.clone();
-        let played_out_timer = Timer::create_single_shot(
-            main_thread_event_loop.clone(),
-            Duration::from_milliseconds(0),
-            move || {
+        let create_timer = |on_timeout: fn(&AudioPlaybackSink)| {
+            let weak_sink = weak_self.clone();
+            Timer::create_single_shot(main_thread_event_loop.clone(), Duration::zero(), move || {
                 if let Some(sink) = weak_sink.upgrade() {
-                    sink.dispatch_waiting_status_once_played_out();
+                    on_timeout(&sink);
                 }
-            },
-        );
+            })
+        };
+        let played_out_timer = create_timer(AudioPlaybackSink::dispatch_waiting_status_once_played_out);
+        let device_limit_timer = create_timer(AudioPlaybackSink::play_on_if_nothing_took_the_clock_over);
+        let device_retry_timer = create_timer(AudioPlaybackSink::look_for_device_again);
         Self {
             weak_self,
             main_thread_event_loop,
@@ -585,13 +759,21 @@ impl AudioPlaybackSink {
             on_audio_output_error: HandlerSlot::new(),
             output_factory,
             main_thread_data: Mutex::new(MainThreadData {
-                started_creating_playback_stream: false,
+                started: false,
                 playing: false,
                 volume: 1.0,
+                next_stream_id: 1,
+                device: None,
+                opening_stream_id: None,
+                device_retry_delay: FIRST_DEVICE_RETRY_DELAY,
+                waits_to_retry_device: false,
+                reported_missing_device: false,
                 seek_target_awaiting_discard: None,
             }),
             output_thread_data,
             played_out_timer,
+            device_limit_timer,
+            device_retry_timer,
             time_reader: Mutex::new(time_reader),
         }
     }
@@ -621,84 +803,421 @@ impl AudioPlaybackSink {
         });
     }
 
-    fn create_playback_stream(&self) {
-        {
-            let mut main_thread_data = self.main_thread_data();
-            if main_thread_data.started_creating_playback_stream {
-                return;
-            }
+    fn take_stream_id(&self) -> u64 {
+        let mut main_thread_data = self.main_thread_data();
+        let stream_id = main_thread_data.next_stream_id;
+        main_thread_data.next_stream_id = stream_id.wrapping_add(1);
+        stream_id
+    }
 
-            main_thread_data.started_creating_playback_stream = true;
-        }
+    fn has_playback_stream(&self) -> bool {
+        self.output_thread_data.lock().playback_stream.is_some()
+    }
 
-        let output_thread_data = self.output_thread_data.clone();
-        let data_callback = Box::new(
-            move |buffer: &mut [f32], buffer_starts_playing_at: MonotonicTime| -> usize {
-                output_thread_data.move_output_to_playback_stream_buffer(buffer, buffer_starts_playing_at)
-            },
-        );
-        let target_latency_ms: u32 = 100;
+    fn open_device(&self) {
+        let stream_id = self.take_stream_id();
+        self.main_thread_data().opening_stream_id = Some(stream_id);
+        self.device_limit_timer.restart_with_interval(DEVICE_TIME_LIMIT);
+
+        // Longer than what Web Audio asks for (100 ms): nobody waits to hear what a film plays next, so the device, the
+        // server and this process may all wake less often for it. The clock follows what the device played, a pause or
+        // seek discards the rest, and the server gives it its volume.
+        let target_latency_ms: u32 = 400;
 
         let sink = self.weak_self.upgrade().unwrap();
         self.output_factory.open_output(
             OutputState::Suspended,
             target_latency_ms,
-            data_callback,
-            Box::new(move |result| {
-                let stream = match result {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        sink.main_thread_data().started_creating_playback_stream = false;
-                        sink.dispatch_audio_output_error(error);
-                        return;
-                    }
-                };
-                let sample_specification = stream.sample_specification();
-                let input = sink.output_thread_data.lock().input.clone();
-                if let Some(input) = &input
-                    && let Err(error) = input.set_output_sample_specification(sample_specification)
-                {
-                    sink.main_thread_data().started_creating_playback_stream = false;
-                    sink.dispatch_audio_output_error(error);
-                    return;
-                }
-                {
-                    let mut locker = sink.output_thread_data.lock();
-                    locker.sample_specification = sample_specification;
-                    locker.playback_stream = Some(stream.clone());
-                }
-                let weak_self = Arc::downgrade(&sink);
-                stream.set_on_output_lost(Some(Box::new(move || {
-                    if let Some(sink) = weak_self.upgrade() {
-                        sink.reopen_playback_stream_after_loss();
-                    }
-                })));
-                let volume = sink.main_thread_data().volume;
-                sink.set_volume(volume);
-
-                let seek_target_awaiting_discard = sink.main_thread_data().seek_target_awaiting_discard.take();
-                if let Some(seek_target_awaiting_discard) = seek_target_awaiting_discard {
-                    sink.seek(seek_target_awaiting_discard);
-                    if let Some(input) = &input {
-                        input.start();
-                    }
-                    return;
-                }
-
-                if let Some(input) = &input {
-                    input.seek(sink.current_time());
-                    input.start();
-                }
-
-                {
-                    let mut locker = sink.output_thread_data.lock();
-                    sink.output_thread_data.seek_id.fetch_add(1, Ordering::SeqCst);
-                    sink.output_thread_data.signal_output_thread_while_locked(&mut locker);
-                }
-
-                sink.update_playback_stream_state();
-            }),
+            self.data_callback(stream_id),
+            Box::new(move |result| sink.device_has_opened(stream_id, result)),
         );
+    }
+
+    fn device_has_opened(&self, stream_id: u64, result: ErrorOr<Arc<dyn PlaybackStream>>) {
+        {
+            let mut main_thread_data = self.main_thread_data();
+            if main_thread_data.opening_stream_id != Some(stream_id) {
+                return;
+            }
+            main_thread_data.opening_stream_id = None;
+        }
+        let is_first_stream = !self.has_playback_stream();
+        let stream = match result {
+            Ok(stream) => stream,
+            Err(error) if is_first_stream => {
+                self.main_thread_data().started = false;
+                self.dispatch_audio_output_error(error);
+                return;
+            }
+            Err(error) => {
+                self.device_is_missing(&format!("{error}"));
+                return;
+            }
+        };
+        if !stream.plays_to_a_device() {
+            if is_first_stream {
+                self.play_into_first_stream(self.create_silent_stream(stream.sample_specification()));
+            }
+            self.device_is_missing("none opened");
+            return;
+        }
+
+        let weak_self = self.weak_self.clone();
+        stream.set_on_output_lost(Some(Box::new(move || {
+            if let Some(sink) = weak_self.upgrade() {
+                sink.device_is_lost(stream_id);
+            }
+        })));
+        let device = Output {
+            stream: stream.clone(),
+            stream_id,
+            is_silent: false,
+        };
+        let volume;
+        {
+            let mut main_thread_data = self.main_thread_data();
+            volume = main_thread_data.volume;
+            main_thread_data.reported_missing_device = false;
+            main_thread_data.device = Some(device.clone());
+        }
+        stream.set_volume(volume, Box::new(|_| {}));
+        if !is_first_stream {
+            self.change_playback_stream_if_needed();
+        } else if volume == 0.0 {
+            self.play_into_first_stream(self.create_silent_stream(stream.sample_specification()));
+        } else {
+            self.play_into_first_stream(device);
+        }
+    }
+
+    fn data_callback(&self, stream_id: u64) -> AudioDataRequestCallback {
+        let output_thread_data = self.output_thread_data.clone();
+        Box::new(
+            move |buffer: &mut [f32], buffer_starts_playing_at: MonotonicTime| -> usize {
+                output_thread_data.move_output_to_playback_stream_buffer(stream_id, buffer, buffer_starts_playing_at)
+            },
+        )
+    }
+
+    // What plays while nothing is to be heard, or nothing is there to hear it with.
+    //
+    // A film without sound still runs by the clock of its audio. A device, or what stands in for one in the AudioServer,
+    // takes the samples a few milliseconds at a time, through several threads of two processes. Here they are taken a few
+    // times a second instead, and the clock is computed between those times as it always is.
+    fn create_silent_stream(&self, sample_specification: SampleSpecification) -> Output {
+        let stream_id = self.take_stream_id();
+        let stream = NullPlaybackStream::create_with_period(
+            sample_specification,
+            OutputState::Suspended,
+            SILENT_STREAM_LATENCY_MS,
+            SILENT_STREAM_PERIOD_MS,
+            self.data_callback(stream_id),
+        );
+        Output {
+            stream,
+            stream_id,
+            is_silent: true,
+        }
+    }
+
+    fn give_input_the_format_of(&self, stream: &Arc<dyn PlaybackStream>) -> bool {
+        let sample_specification = stream.sample_specification();
+        let input = self.output_thread_data.lock().input.clone();
+        if let Some(input) = &input
+            && let Err(error) = input.set_output_sample_specification(sample_specification)
+        {
+            {
+                let mut main_thread_data = self.main_thread_data();
+                main_thread_data.started = false;
+                main_thread_data.device = None;
+            }
+            self.dispatch_audio_output_error(error);
+            return false;
+        }
+        self.output_thread_data.lock().sample_specification = sample_specification;
+        true
+    }
+
+    fn play_into_first_stream(&self, output: Output) {
+        if !self.give_input_the_format_of(&output.stream) {
+            return;
+        }
+        let input;
+        {
+            let mut locker = self.output_thread_data.lock();
+            assert!(locker.playback_stream.is_none());
+            locker.playback_stream = Some(output.stream);
+            locker.playback_stream_id = output.stream_id;
+            locker.playback_stream_is_silent = output.is_silent;
+            input = locker.input.clone();
+        }
+
+        let seek_target_awaiting_discard = self.main_thread_data().seek_target_awaiting_discard.take();
+        if let Some(seek_target_awaiting_discard) = seek_target_awaiting_discard {
+            self.seek(seek_target_awaiting_discard);
+            if let Some(input) = &input {
+                input.start();
+            }
+            return;
+        }
+
+        if let Some(input) = &input {
+            input.seek(self.current_time());
+            input.start();
+        }
+
+        {
+            let mut locker = self.output_thread_data.lock();
+            self.output_thread_data.seek_id.fetch_add(1, Ordering::SeqCst);
+            self.output_thread_data.signal_output_thread_while_locked(&mut locker);
+        }
+
+        self.update_playback_stream_state();
+    }
+
+    // Plays into the device if there is one and something is to be heard, and into a silent stream otherwise.
+    fn change_playback_stream_if_needed(&self) {
+        let (plays_silently, sample_specification) = {
+            let locker = self.output_thread_data.lock();
+            if locker.playback_stream.is_none() {
+                return;
+            }
+            (locker.playback_stream_is_silent, locker.sample_specification)
+        };
+        let audible_output = {
+            let main_thread_data = self.main_thread_data();
+            main_thread_data
+                .device
+                .clone()
+                .filter(|_| main_thread_data.volume != 0.0)
+        };
+        match audible_output {
+            Some(device) if plays_silently => self.change_playback_stream(device),
+            None if !plays_silently => self.change_playback_stream(self.create_silent_stream(sample_specification)),
+            _ => {}
+        }
+    }
+
+    // The clock goes on from where the old stream leaves it, at the rate that it had there. Beside it the new stream
+    // starts at once, with the audio that belongs to the time at which it is first heard, and then takes the clock over.
+    fn change_playback_stream(&self, output: Output) {
+        let stream = output.stream;
+        let seek_target_awaiting_discard = self.main_thread_data().seek_target_awaiting_discard.take();
+        let has_other_format;
+        let clock_runs;
+        let old_stream;
+        {
+            let mut locker = self.output_thread_data.lock();
+            let data = &mut *locker;
+            clock_runs = seek_target_awaiting_discard.is_none() && self.let_clock_run_without_audio_while_locked(data);
+            if !clock_runs {
+                data.stream_state = StreamState::Suspended;
+            }
+            has_other_format = data.sample_specification != stream.sample_specification();
+            old_stream = data.playback_stream.replace(stream.clone());
+            data.playback_stream_id = output.stream_id;
+            data.playback_stream_is_silent = output.is_silent;
+            data.clock_settles_until = None;
+            // Nothing in the old format is taken from the input from here on.
+            self.output_thread_data.seek_id.fetch_add(1, Ordering::SeqCst);
+            data.blocks.clear();
+            data.input_seek_in_flight = data.input.is_some();
+        }
+        if let Some(old_stream) = old_stream {
+            old_stream.discard_buffer_and_suspend(Box::new(|_| {}));
+        }
+        let time = self.current_time();
+        if has_other_format && !self.give_input_the_format_of(&stream) {
+            return;
+        }
+        if !clock_runs {
+            self.seek(seek_target_awaiting_discard.unwrap_or(time));
+            return;
+        }
+        self.seek_input_to_clock_that_runs_without_audio();
+        self.resume_playback_stream();
+    }
+
+    // Returns whether the clock runs. It holds while playback has yet to begin, and where the film has run out of data.
+    fn let_clock_run_without_audio_while_locked(&self, data: &mut LockedOutputThreadData) -> bool {
+        if data.clock_runs_without_audio {
+            data.stream_state = StreamState::Resuming;
+            return true;
+        }
+        if data.stream_state != StreamState::Playing {
+            return false;
+        }
+        let now = MonotonicTime::now();
+        let time_reader = self.time_reader.lock().unwrap();
+        let time = time_reader.current_time_at(now);
+        if time_reader.monotonic_time_of(time).is_none() {
+            return false;
+        }
+        let has_run_out_of_data = data.last_pull_status != PipelineStatus::EndOfStream
+            && time_reader
+                .output_frame_index(now)
+                .is_none_or(|frame_index| frame_index >= data.last_real_data_end_in_frames);
+        if has_run_out_of_data {
+            return false;
+        }
+        data.time_writer
+            .publish_monotonic_anchor(now, time, data.playback_rate, MediaTimeProgression::Advancing);
+        data.clock_runs_without_audio = true;
+        data.stream_state = StreamState::Resuming;
+        true
+    }
+
+    // The stream skips what the clock has passed by the time that the stream is heard. Returns whether the clock runs
+    // without audio: the stream may take it over at any time.
+    fn seek_input_to_clock_that_runs_without_audio(&self) -> bool {
+        let input;
+        let time;
+        {
+            let mut locker = self.output_thread_data.lock();
+            let data = &mut *locker;
+            let Some(time_of_clock) = data.time_writer.media_time_without_audio(MonotonicTime::now()) else {
+                return false;
+            };
+            time = time_of_clock;
+            let frame_index = time.to_time_units(1, data.sample_specification.sample_rate());
+            self.output_thread_data
+                .start_input_over_at_frame_while_locked(data, frame_index);
+            data.block_timings().clear();
+            input = data.input.clone();
+        }
+        self.played_out_timer.stop();
+        let Some(input) = input else {
+            return true;
+        };
+        input.seek(time);
+
+        let mut locker = self.output_thread_data.lock();
+        locker.input_seek_in_flight = false;
+        self.output_thread_data.signal_output_thread_while_locked(&mut locker);
+        true
+    }
+
+    // Holding the clock only makes sense while the film itself has no data.
+    fn play_on_if_nothing_took_the_clock_over(&self) {
+        let (is_opening, device_stream_id) = {
+            let main_thread_data = self.main_thread_data();
+            (
+                main_thread_data.opening_stream_id.is_some(),
+                main_thread_data.device.as_ref().map(|device| device.stream_id),
+            )
+        };
+        if is_opening {
+            // It may still open.
+            self.report_missing_device("still opening");
+            if !self.has_playback_stream() {
+                let sample_specification = SampleSpecification::new(SILENT_STREAM_SAMPLE_RATE, ChannelMap::stereo());
+                self.play_into_first_stream(self.create_silent_stream(sample_specification));
+                return;
+            }
+        }
+        let playback_stream_id;
+        {
+            let locker = self.output_thread_data.lock();
+            if locker.stream_state != StreamState::Playing {
+                return;
+            }
+            if locker.playback_stream_has_asked_for_audio {
+                if !locker.clock_runs_without_audio {
+                    return;
+                }
+                drop(locker);
+                self.seek(self.current_time());
+                return;
+            }
+            playback_stream_id = locker.playback_stream_id;
+        }
+        if device_stream_id == Some(playback_stream_id) {
+            self.main_thread_data().device = None;
+            self.change_playback_stream_if_needed();
+            self.device_is_missing("asks for nothing");
+        }
+    }
+
+    fn device_is_missing(&self, cause: &str) {
+        self.report_missing_device(cause);
+        let delay;
+        {
+            let mut main_thread_data = self.main_thread_data();
+            delay = main_thread_data.device_retry_delay;
+            main_thread_data.device_retry_delay = (delay + delay).min(LAST_DEVICE_RETRY_DELAY);
+            main_thread_data.waits_to_retry_device = true;
+        }
+        self.device_retry_timer.restart_with_interval(delay);
+    }
+
+    fn report_missing_device(&self, cause: &str) {
+        if std::mem::replace(&mut self.main_thread_data().reported_missing_device, true) {
+            return;
+        }
+        ak::dbgln!("AUDIO OUTPUT NONE CAUSE={cause}: a film plays on without sound, and looks for one again");
+    }
+
+    fn look_for_device_again(&self) {
+        self.main_thread_data().waits_to_retry_device = false;
+        self.open_device_if_one_is_missed();
+    }
+
+    // Nobody misses a device while nothing plays or is to be heard. The next to play or to be heard looks for one.
+    fn open_device_if_one_is_missed(&self) {
+        {
+            let main_thread_data = self.main_thread_data();
+            if !main_thread_data.started
+                || !main_thread_data.playing
+                || main_thread_data.volume == 0.0
+                || main_thread_data.device.is_some()
+                || main_thread_data.opening_stream_id.is_some()
+                || main_thread_data.waits_to_retry_device
+            {
+                return;
+            }
+        }
+        if self.has_playback_stream() {
+            self.open_device();
+        }
+    }
+
+    fn device_is_lost(&self, stream_id: u64) {
+        let lost_device;
+        {
+            let mut main_thread_data = self.main_thread_data();
+            if main_thread_data
+                .device
+                .as_ref()
+                .is_none_or(|device| device.stream_id != stream_id)
+            {
+                return;
+            }
+            lost_device = main_thread_data.device.take();
+        }
+        if PLAYBACK_MANAGER_DEBUG {
+            ak::dbgln!(
+                "AudioPlaybackSink({:p}): The audio output is gone; opening a new one",
+                std::ptr::from_ref(self)
+            );
+        }
+        drop(lost_device);
+        self.change_playback_stream_if_needed();
+
+        // One that goes away again before anything was heard is not opened over and over.
+        let device_was_heard = self.output_thread_data.lock().last_stream_heard == stream_id;
+        let opens_at_once;
+        {
+            let mut main_thread_data = self.main_thread_data();
+            opens_at_once = device_was_heard || main_thread_data.device_retry_delay == FIRST_DEVICE_RETRY_DELAY;
+            if opens_at_once {
+                main_thread_data.device_retry_delay = FIRST_DEVICE_RETRY_DELAY + FIRST_DEVICE_RETRY_DELAY;
+            }
+        }
+        if opens_at_once {
+            self.open_device();
+        } else {
+            self.device_is_missing("lost before it was heard");
+        }
     }
 
     fn dispatch_waiting_status_once_played_out(&self) {
@@ -765,6 +1284,9 @@ impl AudioPlaybackSink {
                 std::ptr::from_ref(self)
             );
         }
+        if self.seek_input_to_clock_that_runs_without_audio() {
+            return;
+        }
         self.seek(self.current_time());
     }
 
@@ -809,37 +1331,13 @@ impl AudioPlaybackSink {
         }
     }
 
-    fn reopen_playback_stream_after_loss(&self) {
-        if PLAYBACK_MANAGER_DEBUG {
-            ak::dbgln!(
-                "AudioPlaybackSink({:p}): The audio output is gone; opening a new one",
-                std::ptr::from_ref(self)
-            );
-        }
-        let lost_playback_stream;
-        {
-            let mut locker = self.output_thread_data.lock();
-            lost_playback_stream = locker.playback_stream.take();
-            locker.stream_state = StreamState::Suspended;
-        }
-        drop(lost_playback_stream);
-        self.main_thread_data().started_creating_playback_stream = false;
-        // With no stream this only records the target; the new stream seeks there once it opens, and plays on if we
-        // were.
-        self.seek(self.current_time());
-        self.create_playback_stream();
-    }
-
-    fn playback_stream_is_current(&self, stream: &Arc<dyn PlaybackStream>) -> bool {
-        let locker = self.output_thread_data.lock();
-        locker
-            .playback_stream
-            .as_ref()
-            .is_some_and(|playback_stream| same_object(playback_stream, stream))
+    fn playback_stream_is_current(&self, stream_id: u64) -> bool {
+        self.output_thread_data.lock().playback_stream_id == stream_id
     }
 
     fn resume_playback_stream(&self) {
         let stream;
+        let stream_id;
         {
             let mut locker = self.output_thread_data.lock();
             let data = &mut *locker;
@@ -857,14 +1355,21 @@ impl AudioPlaybackSink {
                     std::ptr::from_ref(self)
                 );
             }
+            stream_id = data.playback_stream_id;
+            data.playback_stream_has_asked_for_audio = false;
+            data.last_request_fell_short = false;
+            data.first_request = None;
             data.stream_state = StreamState::Playing;
-            data.time_writer.refresh_audio_anchor(
-                MonotonicTime::now(),
-                data.next_frame_to_play,
-                data.sample_specification.sample_rate(),
-                MediaTimeProgression::Resuming,
-            );
+            if !data.clock_runs_without_audio {
+                data.time_writer.refresh_audio_anchor(
+                    MonotonicTime::now(),
+                    data.next_frame_to_play,
+                    data.sample_specification.sample_rate(),
+                    MediaTimeProgression::Resuming,
+                );
+            }
         }
+        self.device_limit_timer.restart_with_interval(DEVICE_TIME_LIMIT);
         let sink = self.weak_self.upgrade().unwrap();
         let resumed_stream = stream.clone();
         stream.resume(Box::new(move |result| {
@@ -876,7 +1381,8 @@ impl AudioPlaybackSink {
             }
             let main_thread_event_loop = sink.main_thread_event_loop.clone();
             main_thread_event_loop.deferred_invoke(move || {
-                if !sink.playback_stream_is_current(&stream) {
+                drop(stream);
+                if !sink.playback_stream_is_current(stream_id) {
                     return;
                 }
                 if PLAYBACK_MANAGER_DEBUG {
@@ -888,6 +1394,12 @@ impl AudioPlaybackSink {
     }
 
     fn pause_playback_stream(&self) {
+        // No stream plays what the clock shows, so there is nothing to ask one for: this only stops the clock there.
+        if self.output_thread_data.lock().clock_runs_without_audio {
+            self.seek(self.current_time());
+            return;
+        }
+        let stream_id;
         {
             let mut locker = self.output_thread_data.lock();
             let data = &mut *locker;
@@ -909,6 +1421,7 @@ impl AudioPlaybackSink {
             if data.playback_stream.is_none() {
                 return;
             }
+            stream_id = data.playback_stream_id;
         }
 
         if PLAYBACK_MANAGER_DEBUG {
@@ -934,11 +1447,7 @@ impl AudioPlaybackSink {
             {
                 let mut locker = sink.output_thread_data.lock();
                 let data = &mut *locker;
-                let stream_is_current = data
-                    .playback_stream
-                    .as_ref()
-                    .is_some_and(|playback_stream| same_object(playback_stream, &stream));
-                if !stream_is_current {
+                if data.playback_stream_id != stream_id || data.clock_runs_without_audio {
                     drop(locker);
                     AudioPlaybackSink::release_on_main_thread(sink, stream);
                     return;
@@ -949,7 +1458,11 @@ impl AudioPlaybackSink {
             }
             let main_thread_event_loop = sink.main_thread_event_loop.clone();
             main_thread_event_loop.deferred_invoke(move || {
-                if !sink.playback_stream_is_current(&stream) || sink.seek_target_awaiting_discard().is_some() {
+                drop(stream);
+                if !sink.playback_stream_is_current(stream_id)
+                    || sink.seek_target_awaiting_discard().is_some()
+                    || sink.output_thread_data.lock().clock_runs_without_audio
+                {
                     return;
                 }
                 sink.reseek_input_continuing_at_output_frame(Some(played_frame));
@@ -972,21 +1485,13 @@ impl AudioPlaybackSink {
             input = data.input.clone().unwrap();
 
             output_frame = continue_at_output_frame.unwrap_or(data.next_frame_to_play);
-            data.next_frame_to_play = output_frame;
             timestamp = Duration::from_time_units(output_frame, 1, data.sample_specification.sample_rate());
             if let Some(timing) = data.block_timings().find_timing_for_frame_index(output_frame) {
                 timestamp = timing.media_time_at_frame_index(output_frame);
             }
 
-            self.output_thread_data.seek_id.fetch_add(1, Ordering::SeqCst);
-            data.blocks.clear();
-            data.last_real_data_end_in_frames = output_frame;
-            data.eos_media_frame_remainder = 0.0;
-            data.last_pull_status = PipelineStatus::Pending;
-            data.last_dispatched_status = PipelineStatus::Pending;
-            data.played_out_check_requested = false;
-            data.waiting_for_upstream_data = true;
-            data.input_seek_in_flight = true;
+            self.output_thread_data
+                .start_input_over_at_frame_while_locked(data, output_frame);
             self.output_thread_data.signal_output_thread_while_locked(data);
         }
 
@@ -1105,25 +1610,16 @@ impl AudioPlaybackSink {
         let seek_target_in_frames =
             time.to_time_units(1, self.output_thread_data.lock().sample_specification.sample_rate());
         self.played_out_timer.stop();
+        let stream_id;
         {
             let mut locker = self.output_thread_data.lock();
             let data = &mut *locker;
-            self.output_thread_data.seek_id.fetch_add(1, Ordering::SeqCst);
-
-            data.next_frame_to_play = seek_target_in_frames;
-
-            data.last_pull_status = PipelineStatus::Pending;
-            data.last_dispatched_status = PipelineStatus::Pending;
-            data.last_real_data_end_in_frames = seek_target_in_frames;
-            data.played_out_check_requested = false;
-            data.eos_media_frame_remainder = 0.0;
-
-            // Discard the stale output ring; upstream no longer signals the move in-band.
-            data.blocks.clear();
+            stream_id = data.playback_stream_id;
+            self.output_thread_data
+                .start_input_over_at_frame_while_locked(data, seek_target_in_frames);
             data.block_timings().clear();
-
-            data.waiting_for_upstream_data = true;
-            data.input_seek_in_flight = data.input.is_some();
+            data.clock_runs_without_audio = false;
+            data.clock_settles_until = None;
             data.stream_state = StreamState::Suspended;
             if self.playback_is_wanted_while_locked(data) {
                 data.stream_state = StreamState::Resuming;
@@ -1171,8 +1667,9 @@ impl AudioPlaybackSink {
             }
             let main_thread_event_loop = sink.main_thread_event_loop.clone();
             main_thread_event_loop.deferred_invoke(move || {
-                // The target waits for the stream that replaced this one, which seeks there as it opens.
-                if !sink.playback_stream_is_current(&stream) {
+                drop(stream);
+                // The stream that replaced this one took the target over.
+                if !sink.playback_stream_is_current(stream_id) {
                     return;
                 }
                 if PLAYBACK_MANAGER_DEBUG {
@@ -1191,21 +1688,29 @@ impl AudioPlaybackSink {
 
 impl AudioOutputSink for AudioPlaybackSink {
     fn start(&self) {
-        self.create_playback_stream();
+        if std::mem::replace(&mut self.main_thread_data().started, true) {
+            return;
+        }
+        self.open_device();
     }
 
     fn set_volume(&self, volume: f64) {
-        self.main_thread_data().volume = volume;
-
-        let playback_stream = self.output_thread_data.lock().playback_stream.clone();
-        if let Some(playback_stream) = playback_stream {
-            playback_stream.set_volume(
+        let device_stream;
+        {
+            let mut main_thread_data = self.main_thread_data();
+            main_thread_data.volume = volume;
+            device_stream = main_thread_data.device.as_ref().map(|device| device.stream.clone());
+        }
+        if let Some(device_stream) = device_stream {
+            device_stream.set_volume(
                 volume,
                 Box::new(|_| {
                     // FIXME: Do we even need this function to return a promise?
                 }),
             );
         }
+        self.change_playback_stream_if_needed();
+        self.open_device_if_one_is_missed();
     }
 
     // The clock is this sink's own, so it stays where it is.
@@ -1213,6 +1718,10 @@ impl AudioOutputSink for AudioPlaybackSink {
         // A seek whose stream is still stopping has yet to read its data, so it can simply read the new data instead.
         if let Some(seek_target_awaiting_discard) = self.seek_target_awaiting_discard() {
             self.seek(seek_target_awaiting_discard);
+            return;
+        }
+
+        if self.seek_input_to_clock_that_runs_without_audio() {
             return;
         }
 
@@ -1246,6 +1755,7 @@ impl MediaClock for AudioPlaybackSink {
         self.main_thread_data().playing = true;
         self.resume_input_from_suspension();
         self.update_playback_stream_state();
+        self.open_device_if_one_is_missed();
     }
 
     fn pause(&self) {
@@ -1264,6 +1774,14 @@ impl MediaClock for AudioPlaybackSink {
             let mut locker = self.output_thread_data.lock();
             input = locker.input.clone();
             locker.playback_rate = rate;
+            let now = MonotonicTime::now();
+            if rate != 0.0
+                && let Some(time) = locker.time_writer.media_time_without_audio(now)
+            {
+                locker
+                    .time_writer
+                    .publish_monotonic_anchor(now, time, rate, MediaTimeProgression::Advancing);
+            }
             self.output_thread_data.signal_output_thread_while_locked(&mut locker);
         }
 

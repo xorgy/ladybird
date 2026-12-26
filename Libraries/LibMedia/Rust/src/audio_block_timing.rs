@@ -87,6 +87,18 @@ impl AudioBlockTiming {
         self.first_frame_index.saturating_add(self.frame_count)
     }
 
+    /// Beyond the block's ends the time goes on at the block's rate.
+    pub fn frame_index_at_media_time(&self, time: Duration) -> i64 {
+        let duration = i128::from(self.media_time_duration().to_nanoseconds());
+        if duration <= 0 {
+            return self.first_frame_index;
+        }
+        let offset = i128::from((time - self.media_time_start()).to_nanoseconds());
+        let frames = (offset * i128::from(self.frame_count)).div_euclid(duration);
+        self.first_frame_index
+            .saturating_add(frames.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+    }
+
     pub fn contains_frame_index(&self, frame_index: i64) -> bool {
         frame_index >= self.first_frame_index() && frame_index < self.end_frame_index()
     }

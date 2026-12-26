@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 pub struct FakeDeviceStream {
     event_loop: EventLoopHandle,
     playing: AtomicBool,
+    has_started: AtomicBool,
     callback: Mutex<AudioDataRequestCallback>,
     on_output_lost: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 
@@ -49,6 +50,7 @@ impl FakeDeviceStream {
         Self {
             event_loop,
             playing: AtomicBool::new(initial_state == OutputState::Playing),
+            has_started: AtomicBool::new(true),
             callback: Mutex::new(callback),
             on_output_lost: Mutex::new(None),
             fails_to_resume: AtomicBool::new(false),
@@ -60,6 +62,11 @@ impl FakeDeviceStream {
             discard_count: AtomicUsize::new(0),
             latency: Mutex::new(Duration::zero()),
         }
+    }
+
+    // A device that has yet to play what it is given cannot say when that is heard.
+    pub fn set_has_started(&self, has_started: bool) {
+        self.has_started.store(has_started, Ordering::SeqCst);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -154,6 +161,10 @@ impl PlaybackStream for FakeDeviceStream {
         "Fake device".into()
     }
 
+    fn has_started(&self) -> bool {
+        self.has_started.load(Ordering::SeqCst)
+    }
+
     fn resume(&self, completion: PlaybackStreamRequestCompletion) {
         self.resume_count.fetch_add(1, Ordering::SeqCst);
         if self.fails_to_resume.load(Ordering::SeqCst) {
@@ -223,6 +234,89 @@ impl FakeOutputs {
     }
 }
 
+// Plays what the newest output gives, on a thread as a device does, and says when it is heard.
+pub struct RunningDevice {
+    should_stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RunningDevice {
+    const FRAMES_PER_PERIOD: usize = 480;
+
+    // Each time the device starts, it finds after its first period that all is heard this much later than it had said,
+    // give or take what the start delay varies by in turn. The callback is given the first sample of each period and when
+    // it is really heard.
+    pub fn start(
+        outputs: Arc<FakeOutputs>,
+        start_delay: Duration,
+        variation: Duration,
+        mut on_period: impl FnMut(f32, MonotonicTime) + Send + 'static,
+    ) -> Self {
+        let should_stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let should_stop = should_stop.clone();
+            move || {
+                let latency = Duration::from_milliseconds(120);
+                let mut variation = variation;
+                let mut playing: Option<(Arc<FakeDeviceStream>, usize, MonotonicTime, bool)> = None;
+                while !should_stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    let Some(stream) = outputs.streams.lock().unwrap().last().cloned() else {
+                        continue;
+                    };
+                    if !stream.is_playing() {
+                        continue;
+                    }
+                    let now = MonotonicTime::now();
+                    let resume_count = stream.resume_count();
+                    if playing
+                        .as_ref()
+                        .is_none_or(|(played, count, ..)| !Arc::ptr_eq(played, &stream) || *count != resume_count)
+                    {
+                        playing = Some((stream.clone(), resume_count, now + latency, true));
+                    }
+                    let (_, _, heard_at, is_first) = playing.as_mut().unwrap();
+                    while *heard_at < now + latency + Duration::from_milliseconds(10) {
+                        let period = stream.render_heard_at(Self::FRAMES_PER_PERIOD, *heard_at);
+                        if period.is_empty() {
+                            // What it still holds goes on being heard.
+                            let earliest = if *is_first { now + latency } else { now };
+                            *heard_at = (*heard_at).max(earliest);
+                            break;
+                        }
+                        let delay = if *is_first {
+                            start_delay + variation
+                        } else {
+                            Duration::zero()
+                        };
+                        *heard_at += delay;
+                        on_period(period[0], *heard_at);
+                        let frame_count = (period.len() / FakeDeviceStream::CHANNEL_COUNT) as i64;
+                        *heard_at += Duration::from_time_units(frame_count, 1, FakeDeviceStream::SAMPLE_RATE);
+                        if std::mem::replace(is_first, false) {
+                            variation = Duration::zero() - variation;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            should_stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for RunningDevice {
+    fn drop(&mut self) {
+        self.should_stop.store(true, Ordering::SeqCst);
+        let result = self.thread.take().unwrap().join();
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
 pub fn first_channel_at(samples: &[f32], frame: usize) -> f32 {
     samples[frame * FakeDeviceStream::CHANNEL_COUNT]
 }
@@ -264,12 +358,14 @@ struct RecordingAudioProducerState {
     seeks: Vec<RecordedSeek>,
 }
 
-// Produces silent blocks endlessly, with media time advancing at twice the rate of the output frames as a time
-// stretcher at a rate of 2 would number them, and records the seeks it receives.
+// Produces blocks endlessly, with media time advancing at twice the rate of the output frames as a time stretcher at a
+// rate of 2 would number them, and records the seeks it receives. Every sample is the media time of its frame, in
+// seconds.
 pub struct RecordingAudioProducer {
     mutex: Mutex<RecordingAudioProducerState>,
     wake_handler: SynchronizedWakeHandler,
     pub refuses_sample_specifications: AtomicBool,
+    has_no_data: AtomicBool,
 }
 
 impl RecordingAudioProducer {
@@ -286,7 +382,13 @@ impl RecordingAudioProducer {
             }),
             wake_handler: SynchronizedWakeHandler::new(),
             refuses_sample_specifications: AtomicBool::new(false),
+            has_no_data: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_has_no_data(&self, has_no_data: bool) {
+        self.has_no_data.store(has_no_data, Ordering::SeqCst);
+        self.wake_handler.dispatch();
     }
 
     pub fn seeks(&self) -> Vec<RecordedSeek> {
@@ -338,7 +440,7 @@ impl AudioProducer for RecordingAudioProducer {
     fn peek(&self, callback: &mut dyn FnMut(AudioProducerOutput<'_>)) {
         let mut state = self.mutex.lock().unwrap();
         let state = &mut *state;
-        if !state.sample_specification.is_valid() {
+        if !state.sample_specification.is_valid() || self.has_no_data.load(Ordering::SeqCst) {
             callback(AudioProducerOutput {
                 block: None,
                 status: PipelineStatus::Pending,
@@ -352,8 +454,13 @@ impl AudioProducer for RecordingAudioProducer {
                 state.next_output_frame,
                 Self::FRAMES_PER_BLOCK,
             );
+            let first_sample = state.next_media_time.to_seconds_f64();
+            let step = 2.0 / f64::from(state.sample_specification.sample_rate());
             for channel in 0..usize::from(state.block.channel_count()) {
-                state.block.channel_data_mut(channel).fill(0.0);
+                let data = state.block.channel_data_mut(channel);
+                for (frame, sample) in data.iter_mut().enumerate() {
+                    *sample = (first_sample + frame as f64 * step) as f32;
+                }
             }
             state.block.set_media_time_start(state.next_media_time);
             state
@@ -378,6 +485,9 @@ impl AudioProducer for RecordingAudioProducer {
     fn set_wake_handler(&self, handler: Option<PipelineWakeHandler>) {
         self.wake_handler.set(handler);
     }
+
+    // The blocks are as they are at any rate.
+    fn set_playback_rate(&self, _: f32) {}
 
     fn seek(&self, timestamp: Duration) {
         self.reposition(timestamp, timestamp.to_time_units(1, self.output_sample_rate()), None);

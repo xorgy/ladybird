@@ -6,6 +6,7 @@
 
 use crate::audio_block_timing::AudioBlockTiming;
 use ak::tearable_atomic::{Tearable, TearableAtomic};
+use ak::time::Duration;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
@@ -44,14 +45,15 @@ const _: () = assert!(size_of::<Slot>() == 64);
 const _: () = assert!(align_of::<Slot>() == 8);
 const _: () = assert!(offset_of!(Slot, version) == 0);
 const _: () = assert!(offset_of!(Slot, record) == 8);
-const _: () = assert!(size_of::<AudioBlockTimingRing>() == 2064);
+const _: () = assert!(size_of::<AudioBlockTimingRing>() == 8208);
 const _: () = assert!(align_of::<AudioBlockTimingRing>() == 8);
 const _: () = assert!(offset_of!(AudioBlockTimingRing, latest_sequence) == 0);
 const _: () = assert!(offset_of!(AudioBlockTimingRing, first_valid_sequence) == 8);
 const _: () = assert!(offset_of!(AudioBlockTimingRing, slots) == 16);
 
 impl AudioBlockTimingRing {
-    pub const CAPACITY: usize = 32;
+    // As many blocks as an output may hold ahead of what is heard, and some that were heard already.
+    pub const CAPACITY: usize = 128;
     const CAPACITY_AS_U64: u64 = Self::CAPACITY as u64;
 
     pub fn new() -> Self {
@@ -127,6 +129,29 @@ impl AudioBlockTimingRing {
             oldest_timing = Some(timing);
         }
 
+        oldest_timing
+    }
+
+    /// The block that plays the media time, or the nearest one known.
+    pub fn find_timing_for_media_time(&self, time: Duration) -> Option<AudioBlockTiming> {
+        let latest_sequence = self.latest_sequence.load(Ordering::SeqCst);
+        let first_valid_sequence = self.first_valid_sequence.load(Ordering::SeqCst);
+        let mut oldest_timing = None;
+        for i in 0..Self::CAPACITY_AS_U64 {
+            let Some(sequence) = latest_sequence.checked_sub(i) else {
+                break;
+            };
+            if sequence < first_valid_sequence {
+                break;
+            }
+            let Some(record) = self.read_record(sequence) else {
+                continue;
+            };
+            if time >= record.timing.media_time_start() {
+                return Some(record.timing);
+            }
+            oldest_timing = Some(record.timing);
+        }
         oldest_timing
     }
 
