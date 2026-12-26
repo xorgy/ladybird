@@ -19,6 +19,7 @@
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
+#include <LibDatabase/Worker.h>
 #include <LibURL/URL.h>
 #include <LibWebView/Forward.h>
 
@@ -69,7 +70,7 @@ class BookmarkStore : public Weakable<BookmarkStore> {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static BookmarkStore create(ByteString bookmarks_path, WebView::FaviconStore&);
+    static BookmarkStore create(ByteString bookmarks_path, WebView::FaviconStore&, Database::Worker* = nullptr);
 
     Vector<BookmarkItem> const& root_items() const { return m_items; }
 
@@ -103,7 +104,7 @@ public:
     void remove_observer(Badge<BookmarkStoreObserver>, BookmarkStoreObserver&);
 
 private:
-    BookmarkStore(ByteString bookmarks_path, WebView::FaviconStore&);
+    BookmarkStore(ByteString bookmarks_path, WebView::FaviconStore&, Database::Worker*);
 
     Optional<BookmarkItem&> find_mutable_item_by_id(StringView id);
 
@@ -115,6 +116,8 @@ private:
     void notify_observers();
 
     ByteString m_bookmarks_path;
+    // Writes the file, so that the event loop does not wait for it.
+    RefPtr<Database::Worker> m_storage_worker;
     Vector<BookmarkItem> m_items;
 
     WebView::FaviconStore& m_favicon_store;

@@ -107,6 +107,7 @@ public:
     bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
+    void restore_history_or_navigate(Optional<WebView::SessionHistorySnapshot>, URL::URL const&);
 
     URL::URL url() const;
 

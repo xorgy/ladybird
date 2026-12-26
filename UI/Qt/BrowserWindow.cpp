@@ -888,12 +888,24 @@ void BrowserWindow::open_new_tab(TabLocation location)
 
 void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activate_tab, Optional<i32> history_step)
 {
+    if (source_tab.is_loaded()) {
+        duplicate_tab(source_tab, activate_tab, history_step, source_tab.view().session_history_snapshot());
+        return;
+    }
     // A tab that hasn't loaded keeps its history in the session store.
-    Optional<WebView::SessionHistorySnapshot> history;
-    if (source_tab.is_loaded())
-        history = source_tab.view().session_history_snapshot();
-    else if (auto session_tab_id = source_tab.session_tab_id(); session_tab_id.has_value())
-        history = session().load_tab_history(*session_tab_id);
+    auto session_tab_id = source_tab.session_tab_id();
+    if (!session_tab_id.has_value()) {
+        duplicate_tab(source_tab, activate_tab, history_step, {});
+        return;
+    }
+    session().load_tab_history(*session_tab_id, [window = QPointer<BrowserWindow>(this), source_tab = QPointer<Tab>(&source_tab), activate_tab, history_step](auto history) {
+        if (window && source_tab)
+            window->duplicate_tab(*source_tab, activate_tab, history_step, AK::move(history));
+    });
+}
+
+void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activate_tab, Optional<i32> history_step, Optional<WebView::SessionHistorySnapshot> history)
+{
     auto fallback_url = source_tab.url();
 
     if (history.has_value() && history_step.has_value()) {
@@ -933,7 +945,7 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
     }
 }
 
-SessionStore& BrowserWindow::session() const
+BackgroundSessionStore& BrowserWindow::session() const
 {
     return Application::session_store(m_is_private);
 }
@@ -991,7 +1003,7 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
     m_tabs_container->insert_tab(index, tab, "New Tab");
     initialize_tab(tab);
 
-    auto history = session().load_tab_history(restored.tab_id);
+    auto history = session().load_tab_history_now(restored.tab_id);
     if (!history.has_value() || tab->view().restore_session_history_from_snapshot(history.release_value()).is_error())
         tab->navigate(restored.url);
     return *tab;
@@ -1510,14 +1522,12 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
             .closed_at = UnixDateTime::now(),
             .keep_for_reopening = keep_for_reopening,
         };
-        if (auto result = session().tab_closed(AK::move(closed)); result.is_error())
-            dbgln("Unable to record the closed tab in the session store: {}", result.error());
+        session().tab_closed(AK::move(closed));
         // NB: The view may still report its history until it's deleted, and reopening the tab reuses its id.
         tab->clear_session_tab_id();
     }
+    // NB: The session store tells the Hub once it has the tab.
     Application::the().update_reopen_recently_closed_actions();
-    if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
-        hub->async_closed_tabs_changed();
     tab->deleteLater();
 
     if (m_tabs_container->count() == 0)
@@ -1701,10 +1711,8 @@ void BrowserWindow::unpin_tab(Tab& tab)
 void BrowserWindow::pinned_state_changed(Tab& tab)
 {
     // A move already reported the new order, through the tab bar's tabMoved signal.
-    if (auto session_tab_id = tab.session_tab_id(); session_tab_id.has_value()) {
-        if (auto result = session().tab_pinned_changed(*session_tab_id, tab.is_pinned()); result.is_error())
-            dbgln("Unable to record the tab's pin in the session store: {}", result.error());
-    }
+    if (auto session_tab_id = tab.session_tab_id(); session_tab_id.has_value())
+        session().tab_pinned_changed(*session_tab_id, tab.is_pinned());
     update_tab_close_button(tab);
     m_tabs_container->update_tab_layout();
 }
@@ -3023,13 +3031,11 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
             .active_tab_index = active_tab_index,
             .closed_at = UnixDateTime::now(),
         };
-        if (auto result = session().window_closing(AK::move(closing)); result.is_error())
-            dbgln("Unable to record the closing window in the session store: {}", result.error());
+        session().window_closing(AK::move(closing));
         for (int i = 0; i < m_tabs_container->count(); ++i)
             m_tabs_container->tab(i)->clear_session_tab_id();
+        // NB: The session store tells the Hub once it has the window.
         Application::the().update_reopen_recently_closed_actions();
-        if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
-            hub->async_closed_tabs_changed();
     }
 }
 

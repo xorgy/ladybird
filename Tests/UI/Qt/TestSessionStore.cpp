@@ -236,7 +236,7 @@ TEST_CASE(pushed_tab_state_flushes_to_rows)
     EXPECT_EQ(count_entry_rows(*database, tab), 1);
 }
 
-TEST_CASE(pushes_coalesce_and_clean_tabs_redirty_conservatively)
+TEST_CASE(pushes_coalesce_and_state_that_did_not_change_is_not_written_again)
 {
     auto database = create_session_database();
     auto store = TRY_OR_FAIL(SessionStore::create(*database));
@@ -253,8 +253,24 @@ TEST_CASE(pushes_coalesce_and_clean_tabs_redirty_conservatively)
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Probe;"_string), 1);
 
     store->update_tab_state({ .tab_id = tab, .history = make_snapshot({ "https://a.example/"sv, "https://b.example/"sv }), .url = parse_url("https://b.example/"sv) });
+    EXPECT(store->has_dirty_state());
+    store->flush_dirty_state();
+    EXPECT(!store->has_dirty_state());
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Probe;"_string), 1);
+
+    // Each part of the state that has a column of its own is written when it alone changes.
+    auto changed = make_snapshot({ "https://a.example/"sv, "https://b.example/"sv });
+    changed.entries.last().directive_state_value = "text=changed"_string;
+    store->update_tab_state({ .tab_id = tab, .history = changed, .url = parse_url("https://b.example/"sv) });
     store->flush_dirty_state();
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Probe;"_string), 2);
+    changed.current_used_step_index = 0;
+    store->update_tab_state({ .tab_id = tab, .history = changed, .url = parse_url("https://b.example/"sv) });
+    store->flush_dirty_state();
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Probe;"_string), 3);
+    store->update_tab_state({ .tab_id = tab, .history = move(changed), .url = parse_url("https://a.example/"sv) });
+    store->flush_dirty_state();
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Probe;"_string), 4);
 }
 
 TEST_CASE(a_changed_user_agent_initiated_flag_alone_flushes)

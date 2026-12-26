@@ -23,7 +23,7 @@
 #include <UI/Qt/HubWindow.h>
 #include <UI/Qt/MacWindow.h>
 #include <UI/Qt/PageCard.h>
-#include <UI/Qt/SessionStore.h>
+#include <UI/Qt/BackgroundSessionStore.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/TabBar.h>
 #include <UI/Qt/WindowCloseCoordinator.h>
@@ -186,7 +186,7 @@ public:
 
     WebContentView& view() const { return m_current_tab->view(); }
     WebView::IsPrivate is_private() const { return m_is_private; }
-    SessionStore& session() const;
+    BackgroundSessionStore& session() const;
     Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
     QIcon favicon_for_unloaded_tab(URL::URL const&, Optional<WebView::HistoryEntry> const&) const;
     Optional<SessionWindowId> session_window_id() const { return m_session_window_id; }
@@ -230,6 +230,7 @@ public:
     // A tab opened in the background waits to load until it's selected, or until the background tab loader gets to it.
     Tab& create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load, TabLocation);
     void duplicate_tab(Tab&, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes, Optional<i32> history_step = {});
+    void duplicate_tab(Tab&, Web::HTML::ActivateTab, Optional<i32> history_step, Optional<WebView::SessionHistorySnapshot>);
     void open_history_entry_in_new_tab(Tab&, int delta, Web::HTML::ActivateTab);
     void update_tab_audio_button(Tab&);
     // Opens a window's restored tabs, keeping the session rows the store re-adopted for them.

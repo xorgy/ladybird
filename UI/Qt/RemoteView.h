@@ -109,7 +109,13 @@ public:
     void open_url_in_new_window(URL::URL const&, WebView::IsPrivate);
     void load(Web::HTML::PreparedNavigationDescriptor navigation);
     void set_next_history_visit_transition(WebView::HistoryVisitTransition transition) { HubConnection::the().async_view_set_next_history_visit_transition(view_id(), move(transition)); }
-    void load_html(StringView html) { HubConnection::the().async_view_load_html(view_id(), html); }
+    void load_html(StringView html)
+    {
+        ++m_requested_load_count;
+        HubConnection::the().async_view_load_html(view_id(), html);
+    }
+    // Changes with every load that is asked for here, which the Hub tells of only later.
+    u64 requested_load_count() const { return m_requested_load_count; }
     void load_navigation_error_page(StringView input);
     void reload(WebView::BypassCache bypass_cache = WebView::BypassCache::No);
     void stop_loading() { HubConnection::the().async_view_stop_loading(view_id()); }
@@ -343,6 +349,7 @@ private:
     };
     void release_navigation_once_opened();
     Optional<Variant<DeferredLoad, Web::HTML::PreparedNavigationDescriptor>> m_navigation_once_opened;
+    u64 m_requested_load_count { 0 };
     bool m_pinned { false };
     bool m_current_tab_of_window { false };
     Optional<u64> m_discarded_tab_state_id_once_opened;

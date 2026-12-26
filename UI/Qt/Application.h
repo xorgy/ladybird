@@ -112,7 +112,7 @@ public:
     static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
 
     // The windows and tabs of each kind of window, which this run keeps for the next one unless they are private.
-    static SessionStore& session_store(WebView::IsPrivate);
+    static BackgroundSessionStore& session_store(WebView::IsPrivate);
 
     // Browsing history and the favicons it, the bookmarks and the open tabs show. Private windows keep no history.
     static WebView::HistoryStore& history_store() { return *s_the->m_history_store; }
@@ -154,8 +154,9 @@ public:
         InNewWindow,
         InTargetWindow,
     };
-    // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
-    Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
+    // Reopens the given closed tab or window, or else the one closed most recently, once it is read. on_reopened hears of
+    // the tab that it activated, or of null if there is nothing to reopen.
+    void reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow, Function<void(Tab*)> on_reopened = {});
     void open_file();
     static void choose_file_to_open(QWidget*, WebView::IsPrivate, Function<void(URL::URL)> on_chosen);
     // A picker goes away with its parent, unanswered.
@@ -389,6 +390,7 @@ private:
     void update_cpu_painting_bars() const;
     void on_recently_closed_entries_changed() const;
     void did_clear_history_since(UnixDateTime);
+    Tab* reopen_closed_unit(ClosedSessionUnit, BrowserWindow* target_window, WebView::IsPrivate, ReopenClosedWindow);
     void create_session_store(ByteString const& data_directory, bool persists_sessions);
     void create_history_store(ByteString const& data_directory, bool uses_sql_database);
     void quit_for_signal();
@@ -433,8 +435,12 @@ private:
 #if defined(LADYBIRD_HAS_SPARKLE)
     OwnPtr<SoftwareUpdater> m_software_updater;
 #endif
-    OwnPtr<SessionStore> m_session_store;
-    OwnPtr<SessionStore> m_private_session_store;
+    // The databases of this process are read and written on a thread of its own, or here if there is none.
+    Database::Worker* storage_worker();
+    // NB: Declared before the stores, which have it do their work until they are gone.
+    RefPtr<Database::Worker> m_storage_worker;
+    OwnPtr<BackgroundSessionStore> m_session_store;
+    OwnPtr<BackgroundSessionStore> m_private_session_store;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
     OwnPtr<BookmarkStore> m_bookmark_store;

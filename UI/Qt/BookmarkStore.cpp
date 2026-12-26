@@ -198,9 +198,9 @@ static Vector<BookmarkItem> create_default_bookmarks()
     };
 }
 
-BookmarkStore BookmarkStore::create(ByteString bookmarks_path, WebView::FaviconStore& favicon_store)
+BookmarkStore BookmarkStore::create(ByteString bookmarks_path, WebView::FaviconStore& favicon_store, Database::Worker* worker)
 {
-    BookmarkStore store { move(bookmarks_path), favicon_store };
+    BookmarkStore store { move(bookmarks_path), favicon_store, worker };
 
     if (!FileSystem::exists(store.m_bookmarks_path)) {
         store.m_items = create_default_bookmarks();
@@ -225,8 +225,9 @@ BookmarkStore BookmarkStore::create(ByteString bookmarks_path, WebView::FaviconS
     return store;
 }
 
-BookmarkStore::BookmarkStore(ByteString bookmarks_path, WebView::FaviconStore& favicon_store)
+BookmarkStore::BookmarkStore(ByteString bookmarks_path, WebView::FaviconStore& favicon_store, Database::Worker* worker)
     : m_bookmarks_path(move(bookmarks_path))
+    , m_storage_worker(worker)
     , m_favicon_store(favicon_store)
 {
 }
@@ -639,10 +640,8 @@ void BookmarkStore::persist_bookmarks()
 {
     auto root = serialize_store();
 
-    if (!m_bookmarks_path.is_empty()) {
-        if (auto result = WebView::write_json_file(m_bookmarks_path, root); result.is_error())
-            warnln("Unable to persist Ladybird bookmarks: {}", result.error());
-    }
+    if (!m_bookmarks_path.is_empty())
+        WebView::write_json_file_later(m_storage_worker, m_bookmarks_path, root, "Ladybird bookmarks"sv);
 }
 
 void BookmarkStore::notify_observers()

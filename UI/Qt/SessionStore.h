@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/Error.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
@@ -13,7 +14,6 @@
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
-#include <LibCore/Timer.h>
 #include <LibDatabase/Database.h>
 #include <LibURL/URL.h>
 #include <LibWebView/SessionHistory.h>
@@ -99,8 +99,8 @@ struct RestoredSessionWindow {
     Optional<SessionWindowGeometry> geometry;
 };
 
-// Persists live windows and tabs plus a bounded recently-closed stack. State updates coalesce; lifecycle mutations
-// write through. At startup, recovery hands the windows the last run left open to the frontend, or to the closed stack,
+// Persists live windows and tabs plus a bounded recently-closed stack. State updates coalesce until flush_dirty_state();
+// lifecycle mutations write through. BackgroundSessionStore runs it off the event loop, and decides when it flushes. At startup, recovery hands the windows the last run left open to the frontend, or to the closed stack,
 // as its launch policy says.
 class SessionStore {
     AK_MAKE_NONCOPYABLE(SessionStore);
@@ -169,12 +169,17 @@ public:
 
     ~SessionStore();
 
-    ErrorOr<SessionWindowId> window_opened();
+    // These may run on another thread than everything else here.
+    ErrorOr<SessionWindowId> reserve_window_id() { return m_session_id_allocator.allocate(); }
+    ErrorOr<SessionTabId> reserve_tab_id() { return m_tab_id_allocator.allocate(); }
+
+    ErrorOr<SessionWindowId> window_opened(Optional<SessionWindowId> reserved_id = {});
     ErrorOr<void> window_closing(WindowClosing);
     void window_detached(SessionWindowId);
     void window_activated(SessionWindowId);
     void window_geometry_changed(SessionWindowId, SessionWindowGeometry);
-    ErrorOr<SessionTabId> tab_opened(TabOpened, Optional<ReopenedTab> = {});
+    // A tab that is reopened keeps the ID that it had.
+    ErrorOr<SessionTabId> tab_opened(TabOpened, Optional<ReopenedTab> = {}, Optional<SessionTabId> reserved_id = {});
     void update_tab_state(TabStateUpdate);
     ErrorOr<void> tab_closed(TabClosed);
     void tab_detached(SessionTabId);
@@ -217,12 +222,16 @@ public:
     Optional<WebView::SessionHistorySnapshot> load_tab_history(SessionTabId);
 
     void flush_dirty_state();
+    // Whether flush_dirty_state() has something to write.
+    bool has_dirty_state() const;
+    // Changes whenever the closed units do.
+    u64 closed_units_revision() const { return m_transient_storage.closed_units_revision(); }
 
     // Fired when a flush completes a previously failed close.
     Function<void()> on_closed_units_changed;
 
 private:
-    // Monotonic within one serialized writer.
+    // Monotonic within one serialized writer, and safe to allocate from on any thread.
     class IdAllocator {
     public:
         explicit IdAllocator(i64 last_used = 0)
@@ -299,6 +308,12 @@ private:
         Optional<WebView::SessionHistorySnapshot> history;
         bool dirty { false };
         bool pinned { false };
+        // What the tab's own row holds, if it is known.
+        struct StoredRow {
+            URL::URL url;
+            size_t current_used_step_index { 0 };
+        };
+        Optional<StoredRow> stored_row {};
     };
 
     struct OpenWindow {
@@ -548,6 +563,7 @@ private:
         }
 
         bool has_closed_units() const { return !m_closed_units.is_empty(); }
+        u64 closed_units_revision() const { return m_closed_units_revision; }
         void set_closed_units(Vector<ClosedUnit>);
         void append_closed_unit(ClosedUnit);
         Vector<ClosedUnit> const& closed_units() const { return m_closed_units; }
@@ -563,12 +579,14 @@ private:
 
         // Oldest first by close sequence; reopen consumes from the back.
         Vector<ClosedUnit> m_closed_units;
+        u64 m_closed_units_revision { 0 };
     };
 
     explicit SessionStore(Optional<PersistedStorage>);
 
     ErrorOr<void> run_startup_recovery(UnixDateTime recovered_at, SessionLaunchPolicy);
     ErrorOr<void> flush_tab(SessionTabId, OpenTab const&);
+    bool rows_hold(SessionTabId, OpenTab const&);
     ErrorOr<void> drain_window_metadata();
     WindowMetadataWrite window_metadata_write(SessionWindowId, OpenWindow const&) const;
     Optional<WindowMetadataWrite> remaining_window_write(SessionWindowId, SessionTabId closing_tab) const;
@@ -586,7 +604,6 @@ private:
 
     Optional<PersistedStorage> m_persisted_storage;
     TransientStorage m_transient_storage;
-    RefPtr<Core::Timer> m_flush_timer;
     Vector<PendingTabClose> m_pending_tab_closes;
     Vector<PendingWindowClose> m_pending_window_closes;
     Optional<PendingClearClosedUnits> m_pending_clear_closed_units;

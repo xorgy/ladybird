@@ -74,6 +74,7 @@ add_library(ladybird_impl STATIC
     ScreenshotSelectionOverlay.cpp
     ScreenshotViewer.cpp
     SessionHistorySnapshotStorage.cpp
+    BackgroundSessionStore.cpp
     SessionStore.cpp
     SelectDropdown.cpp
     SiteSettingsPopover.cpp

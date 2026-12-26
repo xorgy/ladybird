@@ -811,7 +811,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_settings = adopt_own(*new WebView::Settings(WebView::Settings::create_from_json(state.settings_json)));
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
+    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store, storage_worker()));
 
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
     WebView::CrashReport::set_sandbox_is_disabled(m_browser_options.disable_sandbox);
@@ -1042,13 +1042,14 @@ Application::~Application()
         // Only a normal exit gets this far, after every window is gone. A crash, or the Hub going away, ends this
         // process at once, so it never records a clean exit.
         if (m_session_store) {
-            m_session_store->flush_dirty_state();
             auto after_exit = SessionStore::AfterExit::KeepPinnedTabs;
             if (m_restart != Restart::None)
                 after_exit = SessionStore::AfterExit::Restart;
             else if (Application::settings().restore_previous_session())
                 after_exit = SessionStore::AfterExit::KeepEverything;
             m_session_store->mark_clean_exit(after_exit);
+            // NB: The process may end before anything else waits for this.
+            m_session_store->finish();
         }
 
         // NB: The views go along with the windows that showed them, and their timers need the QApplication.
@@ -1486,6 +1487,19 @@ SessionLaunchPolicy Application::launch_restore_policy() const
     return SessionLaunchPolicy::PinnedOnly;
 }
 
+Database::Worker* Application::storage_worker()
+{
+    if (!m_storage_worker) {
+        if (auto worker = Database::Worker::create(); worker.is_error()) {
+            warnln("Unable to start the thread for databases, so the event loop waits for them: {}", worker.error());
+        } else {
+            m_storage_worker = worker.release_value();
+            m_storage_worker->set_name("history and bookmarks"sv);
+        }
+    }
+    return m_storage_worker.ptr();
+}
+
 void Application::create_session_store(ByteString const& data_directory, bool persists_sessions)
 {
     auto session_store = [&]() -> ErrorOr<NonnullOwnPtr<SessionStore>> {
@@ -1500,14 +1514,15 @@ void Application::create_session_store(ByteString const& data_directory, bool pe
     }();
     if (session_store.is_error()) {
         dbgln("Sessions will not be persisted this session: {}", session_store.error());
-        m_session_store = SessionStore::create();
+        m_session_store = make<BackgroundSessionStore>(SessionStore::create());
     } else {
-        m_session_store = session_store.release_value();
+        m_session_store = make<BackgroundSessionStore>(session_store.release_value(), storage_worker());
     }
 
     m_session_store->on_closed_units_changed = [this] {
         on_recently_closed_entries_changed();
     };
+
 
 #if !defined(AK_OS_WINDOWS)
     // A run stopped by SIGINT or SIGTERM ends like a quit, rather than like a crash: It saves the session, leaves its
@@ -1548,8 +1563,17 @@ void Application::create_history_store(ByteString const& data_directory, bool us
             return false;
         if (TRY(WebView::HistoryStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
             return false;
-        m_favicon_store = TRY(WebView::FaviconStore::create(database));
-        m_history_store = TRY(WebView::HistoryStore::create(database));
+        auto* worker = storage_worker();
+        if (!worker) {
+            m_favicon_store = TRY(WebView::FaviconStore::create(database));
+            m_history_store = TRY(WebView::HistoryStore::create(database));
+            return true;
+        }
+        // NB: The event loop reads over a connection of its own, which no writer makes wait.
+        auto writer = TRY(Database::Database::create(data_directory, "History"sv));
+        m_favicon_store = TRY(WebView::FaviconStore::create(database, writer, *worker));
+        m_history_store = TRY(WebView::HistoryStore::create(database, writer, *worker));
+        TRY(writer->set_busy_timeout(Database::Worker::busy_timeout_in_milliseconds));
         return true;
     }();
     if (!created.is_error() && created.value()) {
@@ -1604,14 +1628,14 @@ void Application::remove_unreferenced_favicons(HashTable<String> referenced_hash
     m_favicon_store->remove_unreferenced_favicons(referenced_hashes);
 }
 
-SessionStore& Application::session_store(WebView::IsPrivate is_private)
+BackgroundSessionStore& Application::session_store(WebView::IsPrivate is_private)
 {
     if (is_private == WebView::IsPrivate::No)
         return *s_the->m_session_store;
 
     // NB: Private windows keep nothing for the next run, and the next private session starts with nothing.
     if (!s_the->m_private_session_store)
-        s_the->m_private_session_store = SessionStore::create();
+        s_the->m_private_session_store = make<BackgroundSessionStore>(SessionStore::create());
     return *s_the->m_private_session_store;
 }
 
@@ -1630,10 +1654,8 @@ void Application::did_clear_history_since(UnixDateTime since)
         HubConnection::the().async_history_pages_removed(false, removed_urls);
     }
     for (auto* store : { m_session_store.ptr(), m_private_session_store.ptr() }) {
-        if (!store)
-            continue;
-        if (auto result = store->remove_entries_accessed_since(since); result.is_error())
-            dbgln("Unable to remove closed session entries: {}", result.error());
+        if (store)
+            store->remove_entries_accessed_since(since);
     }
     on_recently_closed_entries_changed();
 }
@@ -1732,11 +1754,15 @@ void Application::offer_to_restore_unexpectedly_closed_tabs()
         // NB: The units are listed most recently closed first, and reopening them oldest first keeps their order.
         for (size_t i = unit_ids.size(); i > 0; --i) {
             auto reopen_closed_window = new_tab_page && i == unit_ids.size() ? ReopenClosedWindow::InTargetWindow : ReopenClosedWindow::InNewWindow;
-            Application::the().reopen_recently_closed_tab(window, unit_ids[i - 1], reopen_closed_window);
+            Function<void(Tab*)> on_reopened;
+            if (i == 1) {
+                on_reopened = [window, new_tab_page](Tab*) {
+                    if (window && new_tab_page && window->tab_count() > 1)
+                        window->close_tab_without_keeping_it(window->tab_index(new_tab_page));
+                };
+            }
+            Application::the().reopen_recently_closed_tab(window, unit_ids[i - 1], reopen_closed_window, AK::move(on_reopened));
         }
-
-        if (new_tab_page && window->tab_count() > 1)
-            window->close_tab_without_keeping_it(window->tab_index(new_tab_page));
     };
     auto question = tab_count == 1 ? QStringLiteral("Restore the tab you had open?") : qformatted("Restore the {} tabs you had open?", tab_count);
     Vector<PageCard::Button> buttons;
@@ -1918,20 +1944,25 @@ void Application::focus_location_editor()
         tab->focus_location_editor();
 }
 
-Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
+void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window, Function<void(Tab*)> on_reopened)
 {
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
     auto& session = target_window ? target_window->session() : session_store(WebView::IsPrivate::No);
-    auto closed_unit = unit_id.has_value() ? session.take_closed_unit(*unit_id) : session.take_most_recently_closed();
-    if (closed_unit.is_error()) {
-        dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());
-        return nullptr;
-    }
-    if (!closed_unit.value().has_value())
-        return nullptr;
+    session.take_closed_unit(unit_id, [this, had_target_window = target_window != nullptr, target_window = QPointer<BrowserWindow>(target_window), is_private, reopen_closed_window, on_reopened = move(on_reopened)](auto closed_unit) {
+        Tab* tab = nullptr;
+        if (closed_unit.is_error())
+            dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());
+        // NB: Neither a browser that quits nor a private session that is over gets a window again. The rows of what was
+        //     taken stay with the closed ones.
+        else if (closed_unit.value().has_value() && !m_quit_is_finishing && (target_window || !had_target_window || is_private == WebView::IsPrivate::No))
+            tab = reopen_closed_unit(closed_unit.value().release_value(), target_window, is_private, reopen_closed_window);
+        if (on_reopened)
+            on_reopened(tab);
+    });
+}
 
-    auto unit = closed_unit.value().release_value();
-
+Tab* Application::reopen_closed_unit(ClosedSessionUnit unit, BrowserWindow* target_window, WebView::IsPrivate is_private, ReopenClosedWindow reopen_closed_window)
+{
     auto* window = target_window;
     bool restoring_to_source_window = false;
     if (!unit.was_window && unit.source_window_id.has_value()) {
@@ -1987,8 +2018,6 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
     }
 
     update_reopen_recently_closed_actions();
-    if (auto* hub = HubConnection::the_if_connected(); hub && is_private == WebView::IsPrivate::No)
-        hub->async_closed_tabs_changed();
     return tab_to_activate;
 }
 

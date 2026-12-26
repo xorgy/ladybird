@@ -8,7 +8,7 @@ add_library(QtTestMain OBJECT
 )
 target_link_libraries(QtTestMain PRIVATE AK LibCore LibTest Qt::Core Qt::Gui Qt::Widgets)
 ladybird_test_suite(UI/Qt NO_TEST CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>")
-target_link_libraries(TestUIQt PRIVATE LibCore LibDatabase LibFileSystem LibGfx LibIPC LibURL LibWeb LibWebCommon LibWebView ladybird_impl)
+target_link_libraries(TestUIQt PRIVATE LibCore LibDatabase LibFileSystem LibGfx LibIPC LibThreading LibURL LibWeb LibWebCommon LibWebView ladybird_impl)
 
 add_library(QtEventLoopTestMain OBJECT
     QtEventLoopTestMain.cpp
@@ -27,6 +27,7 @@ ladybird_test("TestFullscreenDebounce.cpp" UI/Qt
 )
 
 set(TEST_SOURCES
+    TestBackgroundSessionStore.cpp
     TestBackingStoreRelease.cpp
     TestBookmarkStore.cpp
     TestChromeIcons.cpp

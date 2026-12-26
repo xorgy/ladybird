@@ -670,10 +670,21 @@ void Tab::ensure_loaded()
         return;
     }
 
-    if (!history.has_value() && m_session_tab_id.has_value())
-        history = m_window->session().load_tab_history(*m_session_tab_id);
+    if (history.has_value() || !m_session_tab_id.has_value()) {
+        restore_history_or_navigate(AK::move(history), deferred_url);
+        return;
+    }
+    m_window->session().load_tab_history(*m_session_tab_id, [tab = QPointer<Tab>(this), deferred_url, initial_url = view().url(), load_count = view().requested_load_count()](auto history) {
+        // NB: Something may have loaded another page in the tab since.
+        if (tab && !tab->m_is_loading && tab->view().url() == initial_url && tab->view().requested_load_count() == load_count)
+            tab->restore_history_or_navigate(AK::move(history), deferred_url);
+    });
+}
+
+void Tab::restore_history_or_navigate(Optional<WebView::SessionHistorySnapshot> history, URL::URL const& url)
+{
     if (!history.has_value() || view().restore_session_history_from_snapshot(history.release_value()).is_error())
-        navigate(deferred_url);
+        navigate(url);
 }
 
 URL::URL Tab::url() const

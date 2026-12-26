@@ -5,10 +5,8 @@
  */
 
 #include <AK/Array.h>
-#include <AK/Checked.h>
 #include <AK/NumericLimits.h>
 #include <AK/QuickSort.h>
-#include <LibCore/Timer.h>
 #include <LibDatabase/ResultRow.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
@@ -39,7 +37,6 @@ static constexpr u32 UNCLEAN_EXITS_THAT_STOP_LAUNCH_RESTORE = 2;
 static constexpr u32 MAX_CLOSED_TABS = 25;
 static constexpr u32 MAX_CLOSED_WINDOWS = 5;
 static constexpr size_t MAX_ACTIVE_URL_BYTES = 8uz * 1024 * 1024;
-static constexpr int FLUSH_TIMER_INTERVAL_MILLISECONDS = 30'000;
 
 static i64 index_as_i64(size_t index)
 {
@@ -397,12 +394,6 @@ ErrorOr<NonnullOwnPtr<SessionStore>> SessionStore::create(Database::Database& da
     auto persisted_storage = TRY(PersistedStorage::create(database));
     auto store = adopt_own(*new SessionStore(move(persisted_storage)));
     TRY(store->run_startup_recovery(UnixDateTime::now(), policy));
-
-    store->m_flush_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(FLUSH_TIMER_INTERVAL_MILLISECONDS), [store = store.ptr()]() {
-        store->flush_dirty_state();
-    });
-    store->m_flush_timer->start();
-
     return store;
 }
 
@@ -418,8 +409,6 @@ SessionStore::SessionStore(Optional<PersistedStorage> persisted_storage)
 
 SessionStore::~SessionStore()
 {
-    if (m_flush_timer)
-        m_flush_timer->stop();
     on_closed_units_changed = nullptr;
     flush_dirty_state();
 }
@@ -498,6 +487,7 @@ void SessionStore::TransientStorage::mark_tab_flushed(SessionTabId tab_id, size_
         return;
 
     tab->value.dirty = false;
+    tab->value.stored_row = OpenTab::StoredRow { .url = tab->value.url, .current_used_step_index = current_used_step_index };
     tab->value.current_used_step_index = current_used_step_index;
     tab->value.history.clear();
 }
@@ -626,6 +616,7 @@ void SessionStore::TransientStorage::mark_window_metadata_clean(SessionWindowId 
 void SessionStore::TransientStorage::set_closed_units(Vector<ClosedUnit> closed_units)
 {
     m_closed_units = move(closed_units);
+    ++m_closed_units_revision;
 }
 
 void SessionStore::TransientStorage::append_closed_unit(ClosedUnit unit)
@@ -643,13 +634,16 @@ void SessionStore::TransientStorage::append_closed_unit(ClosedUnit unit)
         --insertion_index;
     }
     m_closed_units.insert(insertion_index, move(unit));
+    ++m_closed_units_revision;
 }
 
 Optional<SessionStore::ClosedUnit> SessionStore::TransientStorage::take_closed_unit(SessionWindowId unit_id)
 {
     for (size_t i = 0; i < m_closed_units.size(); ++i) {
-        if (m_closed_units[i].session_id == unit_id)
+        if (m_closed_units[i].session_id == unit_id) {
+            ++m_closed_units_revision;
             return m_closed_units.take(i);
+        }
     }
     return {};
 }
@@ -664,6 +658,7 @@ void SessionStore::TransientStorage::prune_closed_units(UnitKind kind, u32 max_u
     for (size_t i = 0; count > max_units && i < m_closed_units.size();) {
         if (m_closed_units[i].kind == kind) {
             m_closed_units.remove(i);
+            ++m_closed_units_revision;
             --count;
         } else {
             ++i;
@@ -680,6 +675,8 @@ Vector<SessionWindowId> SessionStore::TransientStorage::remove_closed_units_sinc
         removed_units.append(unit.session_id);
         return true;
     });
+    if (!removed_units.is_empty())
+        ++m_closed_units_revision;
     return removed_units;
 }
 
@@ -1242,12 +1239,12 @@ ErrorOr<SessionStore::IdAllocator> SessionStore::IdAllocator::create_from_maximu
 
 ErrorOr<i64> SessionStore::IdAllocator::allocate()
 {
-    Checked<i64> next_id = m_last_used;
-    next_id += 1;
-    if (next_id.has_overflow())
-        return Error::from_string_literal("Id allocator has exhausted its id space");
-    m_last_used = next_id.value();
-    return m_last_used;
+    auto last_used = atomic_load(&m_last_used, AK::MemoryOrder::memory_order_relaxed);
+    do {
+        if (last_used == NumericLimits<i64>::max())
+            return Error::from_string_literal("Id allocator has exhausted its id space");
+    } while (!atomic_compare_exchange_strong(&m_last_used, last_used, last_used + 1, AK::MemoryOrder::memory_order_relaxed));
+    return last_used + 1;
 }
 
 ErrorOr<SessionStore::IdAllocators> SessionStore::PersistedStorage::create_id_allocators()
@@ -1613,7 +1610,9 @@ static bool session_history_entry_descriptors_match(Web::HTML::SessionHistoryEnt
         && a.navigation_api_key == b.navigation_api_key
         && a.navigation_api_id == b.navigation_api_id
         && a.scroll_restoration_mode == b.scroll_restoration_mode
-        && a.scroll_position_data.viewport_scroll_position == b.scroll_position_data.viewport_scroll_position;
+        && a.scroll_position_data.viewport_scroll_position == b.scroll_position_data.viewport_scroll_position
+        && a.directive_state_id == b.directive_state_id
+        && a.directive_state_value == b.directive_state_value;
 }
 
 static bool session_history_entry_descriptors_match(Vector<Web::HTML::SessionHistoryEntryDescriptor> const& a, Vector<Web::HTML::SessionHistoryEntryDescriptor> const& b)
@@ -1690,8 +1689,9 @@ ErrorOr<void> SessionStore::run_startup_recovery(UnixDateTime recovered_at, Sess
         RestoredSessionWindow restored { .window_id = window.id, .tabs = {}, .active_tab_index = window.active_tab_index, .geometry = window.geometry };
         for (auto& tab : window.tabs) {
             restored.tabs.append({ .tab_id = tab.id, .url = tab.url, .pinned = tab.pinned });
-            (void)m_transient_storage.open_tab(window.id, tab.id,
-                OpenTab { .window_id = window.id, .url = move(tab.url), .current_used_step_index = tab.current_used_step_index, .history = {}, .dirty = false, .pinned = tab.pinned });
+            OpenTab open_tab { .window_id = window.id, .url = tab.url, .current_used_step_index = tab.current_used_step_index, .history = {}, .dirty = false, .pinned = tab.pinned };
+            open_tab.stored_row = OpenTab::StoredRow { .url = move(tab.url), .current_used_step_index = tab.current_used_step_index };
+            (void)m_transient_storage.open_tab(window.id, tab.id, move(open_tab));
         }
         if (auto active_tab_index = index_as_size(window.active_tab_index); active_tab_index.has_value() && *active_tab_index < restored.tabs.size())
             m_transient_storage.set_active_tab(restored.tabs[*active_tab_index].tab_id);
@@ -1821,9 +1821,9 @@ ErrorOr<void> SessionStore::drain_window_metadata()
     return {};
 }
 
-ErrorOr<SessionWindowId> SessionStore::window_opened()
+ErrorOr<SessionWindowId> SessionStore::window_opened(Optional<SessionWindowId> reserved_id)
 {
-    auto window_id = TRY(m_session_id_allocator.allocate());
+    auto window_id = reserved_id.has_value() ? *reserved_id : TRY(reserve_window_id());
     if (m_persisted_storage.has_value()) {
         TRY(m_persisted_storage->insert_open_window(window_id));
         // A window that opens after the last one closed means the closed one no longer counts as left open. The window
@@ -1893,7 +1893,7 @@ void SessionStore::window_activated(SessionWindowId window_id)
     m_transient_storage.set_activation_sequence(window_id, activation_sequence.value());
 }
 
-ErrorOr<SessionTabId> SessionStore::tab_opened(TabOpened opened, Optional<ReopenedTab> reopened)
+ErrorOr<SessionTabId> SessionStore::tab_opened(TabOpened opened, Optional<ReopenedTab> reopened, Optional<SessionTabId> reserved_id)
 {
     // A crash before the tab's first flush must not leave an unparseable URL that
     // startup recovery would treat as row corruption.
@@ -1910,7 +1910,7 @@ ErrorOr<SessionTabId> SessionStore::tab_opened(TabOpened opened, Optional<Reopen
     if (!m_persisted_storage.has_value())
         reopened.clear();
 
-    auto tab_id = reopened.has_value() ? reopened->tab_id : TRY(m_tab_id_allocator.allocate());
+    auto tab_id = reopened.has_value() ? reopened->tab_id : (reserved_id.has_value() ? *reserved_id : TRY(reserve_tab_id()));
     auto current_used_step_index = reopened.has_value() ? reopened->current_used_step_index : 0;
     auto resolved_window_id = opened.window_id.has_value() ? *opened.window_id : TRY(default_window());
     auto const* window = m_transient_storage.find_window(resolved_window_id);
@@ -1997,10 +1997,24 @@ void SessionStore::tab_moved(TabMoved moved)
     (void)drain_window_metadata();
 }
 
+// A page tells of its history again and again as it is, and the tab has none left to compare that with once it is flushed.
+// Its rows are read back instead, which costs no write.
+bool SessionStore::rows_hold(SessionTabId tab_id, OpenTab const& tab)
+{
+    // NB: The pin has its own way to the row, with the order of the window's tabs.
+    if (!tab.stored_row.has_value() || !tab.history.has_value())
+        return false;
+    if (tab.stored_row->url != tab.url || tab.stored_row->current_used_step_index != tab.history->current_used_step_index)
+        return false;
+    auto stored = m_persisted_storage->load_tab_snapshot(tab_id, tab.stored_row->current_used_step_index);
+    return !stored.is_error() && snapshots_match(stored.release_value(), tab.history);
+}
+
 ErrorOr<void> SessionStore::flush_tab(SessionTabId tab_id, OpenTab const& tab)
 {
     auto write = tab_write_for(tab_id, tab, 0);
-    TRY(m_persisted_storage->flush_tab(write));
+    if (!rows_hold(tab_id, tab))
+        TRY(m_persisted_storage->flush_tab(write));
 
     // Retain only the metadata needed to demote the persisted rows.
     m_transient_storage.mark_tab_flushed(tab_id, static_cast<size_t>(write.current_used_step_index));
@@ -2385,8 +2399,9 @@ void SessionStore::application_quit_aborted()
 void SessionStore::mark_clean_exit(AfterExit after_exit)
 {
     m_consecutive_unclean_exits = 0;
-    if (!m_persisted_storage.has_value())
+    if (!m_persisted_storage.has_value()) {
         return;
+    }
     if (after_exit == AfterExit::KeepPinnedTabs) {
         // Which tabs are pinned has to be on disk first, or a tab that was pinned since the last write would go too.
         if (auto result = drain_window_metadata(); result.is_error())
@@ -2578,6 +2593,18 @@ ErrorOr<void> SessionStore::retry_pending_clear_closed_units()
     m_pending_window_closes.remove_all_matching([&](auto const& pending) { return pending_clear.pending_windows.contains_slow(pending.window_id); });
     m_pending_clear_closed_units.clear();
     return {};
+}
+
+bool SessionStore::has_dirty_state() const
+{
+    if (!m_persisted_storage.has_value())
+        return false;
+    if (m_pending_clear_closed_units.has_value() || !m_pending_tab_closes.is_empty() || !m_pending_window_closes.is_empty() || !m_retired_window_metadata.is_empty())
+        return true;
+    bool is_dirty = false;
+    m_transient_storage.for_each_window([&](auto, auto const& window) { is_dirty |= window.metadata_dirty; });
+    m_transient_storage.for_each_tab([&](auto, auto const& tab) { is_dirty |= tab.dirty; });
+    return is_dirty;
 }
 
 void SessionStore::flush_dirty_state()

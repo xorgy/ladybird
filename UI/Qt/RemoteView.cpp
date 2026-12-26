@@ -144,6 +144,7 @@ void RemoteView::load(URL::URL const& url, Web::Bindings::NavigationHistoryBehav
 
 void RemoteView::load_url(Optional<URL::URL> const& url, Web::Bindings::NavigationHistoryBehavior navigation_history_behavior)
 {
+    ++m_requested_load_count;
     if (m_view_id == 0) {
         release_navigation_once_opened();
         m_navigation_once_opened = DeferredLoad { url, navigation_history_behavior };
@@ -154,6 +155,7 @@ void RemoteView::load_url(Optional<URL::URL> const& url, Web::Bindings::Navigati
 
 void RemoteView::load(Web::HTML::PreparedNavigationDescriptor navigation)
 {
+    ++m_requested_load_count;
     if (m_view_id == 0) {
         release_navigation_once_opened();
         m_navigation_once_opened = move(navigation);
@@ -618,10 +620,11 @@ void RemoteView::did_visit_page(URL::URL const& url, Optional<String> const& tit
     if (is_private() == WebView::IsPrivate::Yes)
         return;
     auto& history = Application::history_store();
-    history.record_visit(url, title, UnixDateTime::now(), transition);
     // NB: Extensions hear only of the visits that the history kept.
-    if (auto entry = history.entry_for_url(url); entry.has_value())
-        HubConnection::the().async_history_page_visited({ .url = entry->url, .title = entry->title, .visit_count = entry->visit_count, .last_visit_time = entry->last_visited_time });
+    history.record_visit(url, title, UnixDateTime::now(), transition, [](WebView::HistoryEntry entry) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_history_page_visited({ .url = move(entry.url), .title = move(entry.title), .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time });
+    });
 }
 
 void RemoteView::did_change_visited_page_title(URL::URL const& url, String const& title)
