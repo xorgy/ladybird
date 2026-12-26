@@ -66,6 +66,9 @@ struct WaitStateData {
     commands: VecDeque<Command>,
     exit_requested: bool,
     newest_requested_generation: u32,
+    // Only a flush, an exit, or a freed storage is of use to the decoder thread then, and other commands are not worth
+    // waking it for.
+    is_waiting_for_storage: bool,
 }
 
 // Shared with the decoder's callbacks, which frames held by the client can outlive the session with.
@@ -105,6 +108,7 @@ impl DecoderSession {
             generation: message.generation,
             output_target: None,
             ring: None,
+            unsent_replies: Vec::new(),
         };
         let thread = std::thread::Builder::new()
             .name("Video Decoder".to_string())
@@ -120,11 +124,15 @@ impl DecoderSession {
 
     fn enqueue(&self, command: Command) {
         let mut wait_state = self.wait_state.mutex.lock().unwrap();
+        let mut decoder_thread_needs_waking = !wait_state.is_waiting_for_storage;
         if let Command::Flush { generation } = &command {
             wait_state.newest_requested_generation = *generation;
+            decoder_thread_needs_waking = true;
         }
         wait_state.commands.push_back(command);
-        self.wait_state.condition.notify_all();
+        if decoder_thread_needs_waking {
+            self.wait_state.condition.notify_all();
+        }
     }
 
     fn exit_and_detach(&self) {
@@ -174,9 +182,21 @@ struct DecoderSessionThread {
     // The latest submission's, which output the decoder finishes later is taken with as well.
     output_target: Option<Duration>,
     ring: Option<SharedMemoryMapping>,
+    // Of submissions that the decoder is done with, while several more are there to go on with.
+    unsent_replies: Vec<Reply<SubmitCodedFrameResponse>>,
 }
 
 impl DecoderSessionThread {
+    // A client that submits so few frames at a time waits for each reply.
+    const COMMANDS_LEFT_FOR_REPLIES_TO_WAIT: usize = 2;
+
+    // In the order of the submissions.
+    fn send_replies(&mut self) {
+        for reply in self.unsent_replies.drain(..) {
+            reply.send(SubmitCodedFrameResponse);
+        }
+    }
+
     fn post<Message: EndpointMessage<Endpoint = video_decoder_client::Endpoint>>(&self, message: Message) {
         self.connection.with_target(|connection| connection.post(message));
     }
@@ -185,6 +205,7 @@ impl DecoderSessionThread {
         loop {
             let mut command = None;
             let decode_completed;
+            let commands_left;
             {
                 let mut wait_state = self.wait_state.mutex.lock().unwrap();
                 while wait_state.commands.is_empty() && !wait_state.decode_completed && !wait_state.exit_requested {
@@ -197,6 +218,7 @@ impl DecoderSessionThread {
                 if !wait_state.commands.is_empty() {
                     command = wait_state.commands.pop_front();
                 }
+                commands_left = wait_state.commands.len();
             }
             // Output the decoder finished on its own goes out before the next command, which it does not depend on.
             if decode_completed && self.session_failure.is_none() {
@@ -206,7 +228,7 @@ impl DecoderSessionThread {
                 Some(Command::Submission(mut submission, reply)) => {
                     self.decode_submission(&mut submission);
                     self.report_whether_any_decode_is_in_progress();
-                    reply.send(SubmitCodedFrameResponse);
+                    self.unsent_replies.push(reply);
                 }
                 Some(Command::EndOfStream(reply)) => self.drain_to_end_of_stream(reply),
                 Some(Command::Flush { generation }) => self.apply_flush(generation),
@@ -214,6 +236,9 @@ impl DecoderSessionThread {
                 None => {}
             }
             self.report_whether_any_decode_is_in_progress();
+            if commands_left < Self::COMMANDS_LEFT_FOR_REPLIES_TO_WAIT {
+                self.send_replies();
+            }
         }
         self.decoder = None;
     }
@@ -443,6 +468,8 @@ impl DecoderSessionThread {
                 return TakenOutputs::Exhausted;
             }
 
+            // The client is not told that it waits for storage while it is still owed replies.
+            self.send_replies();
             // Every slot is held by the client, so wait for it to release one. A flush or exit means the frames
             // waiting for one are not wanted anymore.
             let mut wait_state = self.wait_state.mutex.lock().unwrap();
@@ -456,12 +483,14 @@ impl DecoderSessionThread {
                     generation: self.generation,
                 });
             }
+            wait_state.is_waiting_for_storage = true;
             while !wait_state.storage_was_freed
                 && !wait_state.exit_requested
                 && wait_state.newest_requested_generation == self.generation
             {
                 wait_state = self.wait_state.condition.wait(wait_state).unwrap();
             }
+            wait_state.is_waiting_for_storage = false;
             wait_state.storage_was_freed = false;
             if wait_state.exit_requested || wait_state.newest_requested_generation != self.generation {
                 return TakenOutputs::Abandoned;

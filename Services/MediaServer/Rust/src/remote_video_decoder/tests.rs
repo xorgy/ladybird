@@ -1568,6 +1568,7 @@ struct DecoderOfAServerOutOfSlots {
     decoder: Box<dyn VideoDecoder>,
     held_frames: Vec<Arc<VideoFrame>>,
     storage_freed_count: Arc<AtomicUsize>,
+    in_flight: usize,
 }
 
 fn hold_frames_until_the_server_runs_out_of_slots(stream: &[CodedFrame]) -> DecoderOfAServerOutOfSlots {
@@ -1581,11 +1582,13 @@ fn hold_frames_until_the_server_runs_out_of_slots(stream: &[CodedFrame]) -> Deco
 
     let mut held_frames = Vec::new();
     let mut server_ran_out_of_slots = false;
+    let mut submitted_count = 0;
     for coded_frame in &stream[..32] {
         if server_ran_out_of_slots {
             break;
         }
         decoder.receive_coded_data(coded_frame, DecodeIntent::Output).unwrap();
+        submitted_count += 1;
         loop {
             let error = match take_next_output(&mut *decoder) {
                 Ok(frame) => {
@@ -1609,6 +1612,7 @@ fn hold_frames_until_the_server_runs_out_of_slots(stream: &[CodedFrame]) -> Deco
     assert_eq!(storage_freed_count.load(Ordering::SeqCst), 0);
     DecoderOfAServerOutOfSlots {
         decoder,
+        in_flight: submitted_count - held_frames.len(),
         held_frames,
         storage_freed_count,
     }
@@ -1624,6 +1628,7 @@ fn a_server_out_of_slots_is_waited_for_until_a_frame_is_released() {
         mut decoder,
         mut held_frames,
         storage_freed_count,
+        ..
     } = hold_frames_until_the_server_runs_out_of_slots(&stream);
 
     // Nothing has changed for the server, so the answer is the same without waiting.
@@ -1653,6 +1658,7 @@ fn a_frame_released_after_its_decoder_is_gone_still_reports_the_storage_freed() 
         decoder,
         mut held_frames,
         storage_freed_count,
+        ..
     } = hold_frames_until_the_server_runs_out_of_slots(&stream);
 
     drop(decoder);
@@ -2458,3 +2464,62 @@ fn a_task_posted_to_a_connection_event_loop_whose_thread_is_gone_is_neither_run_
 
 #[cfg(cpp_media_libraries)]
 mod real_server;
+
+// Submits what the decoder asks for until it answers that the server is out of slots, and returns how many frames are
+// in flight then. The frames it hands out on the way are held.
+fn submit_until_out_of_slots(
+    decoder: &mut dyn VideoDecoder,
+    stream: &[CodedFrame],
+    held_frames: &mut Vec<Arc<VideoFrame>>,
+    mut in_flight: usize,
+) -> usize {
+    for coded_frame in stream {
+        loop {
+            match take_next_output(decoder) {
+                Ok(frame) => {
+                    held_frames.push(frame);
+                    in_flight -= 1;
+                }
+                Err(error) if error.category() == DecoderErrorCategory::TryAgain => return in_flight,
+                Err(error) => {
+                    assert_eq!(error.category(), DecoderErrorCategory::NeedsMoreInput);
+                    break;
+                }
+            }
+        }
+        decoder.receive_coded_data(coded_frame, DecodeIntent::Output).unwrap();
+        in_flight += 1;
+    }
+    panic!("The server never ran out of slots");
+}
+
+// Once the server is ahead of whoever shows the frames, it is given a whole group and left alone with it. Before that,
+// and after a seek again, it has no more than keeps it busy.
+#[test]
+fn a_server_that_is_ahead_is_given_a_group_of_frames_at_once() {
+    let _guard = set_up();
+    let stream = test_stream();
+    let DecoderOfAServerOutOfSlots {
+        mut decoder,
+        mut held_frames,
+        in_flight,
+        ..
+    } = hold_frames_until_the_server_runs_out_of_slots(&stream);
+
+    held_frames.drain(..4);
+    let in_flight = submit_until_out_of_slots(&mut *decoder, &stream[30..], &mut held_frames, in_flight);
+    // Of a whole group, the server may have decoded as many as there were slots.
+    let freed_slots = 4;
+    assert!(
+        (RemoteVideoDecoder::FRAMES_IN_FLIGHT_AHEAD - freed_slots..=RemoteVideoDecoder::FRAMES_IN_FLIGHT_AHEAD)
+            .contains(&in_flight),
+        "{in_flight} frames are in flight"
+    );
+
+    // A seek drops the frames that were to be shown, and wants its first one as soon as can be.
+    held_frames.clear();
+    decoder.flush();
+    let mut next_frame_index = 0;
+    take_frame(&mut *decoder, &stream, &mut next_frame_index);
+    assert!(next_frame_index <= RemoteVideoDecoder::MAXIMUM_FRAMES_IN_FLIGHT);
+}

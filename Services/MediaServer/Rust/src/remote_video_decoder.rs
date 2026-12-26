@@ -131,9 +131,37 @@ struct State {
     // Set while the server waits for a frame to be released, which our caller is then answered TryAgain for. The server
     // reports nothing else while it waits, so anything it reports for the generation it waited in ends the wait too.
     server_is_waiting_for_storage: bool,
+    // Set once the server has waited for storage in this generation: its decoder is ahead of whoever shows the frames.
+    server_is_ahead: bool,
+    // Whether the caller is being asked for coded frames until a group of them is in flight.
+    group_is_being_submitted: bool,
 }
 
 impl State {
+    // How many frames in flight there may be for the caller to be asked for more. Until the server is ahead, no more
+    // are submitted than keep its decoder busy, as output is wanted soon and a seek may make them useless. From then on
+    // the server is given a group at a time, enough for all the storage that is released at once, and is then left alone
+    // until it has decoded it.
+    fn frames_in_flight_allowed(&self) -> usize {
+        if self.server_is_ahead && self.group_is_being_submitted {
+            return RemoteVideoDecoder::FRAMES_IN_FLIGHT_AHEAD;
+        }
+        RemoteVideoDecoder::MAXIMUM_FRAMES_IN_FLIGHT
+    }
+
+    #[must_use]
+    fn wants_more_input_while_locked(&mut self) -> bool {
+        let in_flight = self.submissions_in_flight_of_current_generation();
+        if in_flight < RemoteVideoDecoder::MAXIMUM_FRAMES_IN_FLIGHT {
+            self.group_is_being_submitted = true;
+        }
+        if in_flight < self.frames_in_flight_allowed() {
+            return true;
+        }
+        self.group_is_being_submitted = false;
+        false
+    }
+
     fn submissions_in_flight_of_current_generation(&self) -> usize {
         let mut count: usize = 0;
         for submission in &self.submissions_in_flight {
@@ -209,6 +237,8 @@ impl SharedState {
                 caller_is_waiting_for_output: false,
                 storage_freed_callback: None,
                 server_is_waiting_for_storage: false,
+                server_is_ahead: false,
+                group_is_being_submitted: false,
             }),
             server_decoder_state_changed: Condvar::new(),
         }
@@ -221,6 +251,7 @@ impl SharedState {
         state.connection = ThreadSafeWeakRef::default();
         let forgotten_outputs = std::mem::take(&mut state.outputs);
         state.server_is_waiting_for_storage = false;
+        state.server_is_ahead = false;
         state.submissions_in_flight.clear();
         state.failures_the_server_may_report = 1;
         state.server_decoder_has_any_decode_in_progress = false;
@@ -330,6 +361,8 @@ static CURRENT_CONNECTION: Mutex<Option<ThreadSafeWeakRef<VideoDecoderClientConn
 struct CallerWakeup {
     has_something_to_take: bool,
     storage_was_freed: bool,
+    // Whether a caller that waits for output has nothing to do yet.
+    lets_caller_wait_on: bool,
 }
 
 // The connection thread's hold on the connection, with what other threads reach it through.
@@ -571,7 +604,9 @@ impl VideoDecoderClientConnection {
             }
             let any_decode_was_in_progress = locked_state.has_any_decode_in_progress_while_locked();
             let wakeup = callback(&mut locked_state);
-            state.server_decoder_state_changed.notify_all();
+            if !wakeup.lets_caller_wait_on {
+                state.server_decoder_state_changed.notify_all();
+            }
             if wakeup.has_something_to_take {
                 locked_state.tell_caller_of_new_state_while_locked(DecodeCompletion::ProducedOutput);
             } else if any_decode_was_in_progress && !locked_state.has_any_decode_in_progress_while_locked() {
@@ -656,6 +691,7 @@ impl video_decoder_client::Handler for Arc<VideoDecoderClientConnection> {
             CallerWakeup {
                 has_something_to_take: true,
                 storage_was_freed,
+                ..CallerWakeup::default()
             }
         });
         drop(frame);
@@ -669,6 +705,7 @@ impl video_decoder_client::Handler for Arc<VideoDecoderClientConnection> {
         self.with_decoder(message.decoder_id, |state| {
             if message.generation == state.generation {
                 state.server_is_waiting_for_storage = true;
+                state.server_is_ahead = true;
             }
             CallerWakeup::default()
         });
@@ -734,6 +771,7 @@ impl video_decoder_client::Handler for Arc<VideoDecoderClientConnection> {
             CallerWakeup {
                 has_something_to_take: true,
                 storage_was_freed,
+                ..CallerWakeup::default()
             }
         });
         if failed_more_often_than_allowed {
@@ -787,6 +825,8 @@ pub struct RemoteVideoDecoder {
 
 impl RemoteVideoDecoder {
     pub const MAXIMUM_FRAMES_IN_FLIGHT: usize = 2;
+    // Once the server waits for storage: the group of eight that is released at once, and those two.
+    pub const FRAMES_IN_FLIGHT_AHEAD: usize = 10;
 
     #[cfg(test)]
     pub fn set_time_without_progress_until_server_is_stuck(duration: Duration) {
@@ -1252,7 +1292,11 @@ impl VideoDecoder for RemoteVideoDecoder {
                 connection.with_decoder(decoder_id, |state| {
                     state.submissions_in_flight.pop_front();
                     state.note_progress_while_locked();
-                    CallerWakeup::default()
+                    CallerWakeup {
+                        lets_caller_wait_on: state.submissions_in_flight_of_current_generation()
+                            >= Self::MAXIMUM_FRAMES_IN_FLIGHT,
+                        ..CallerWakeup::default()
+                    }
                 });
             });
         });
@@ -1288,6 +1332,7 @@ impl VideoDecoder for RemoteVideoDecoder {
                             CallerWakeup {
                                 has_something_to_take: true,
                                 storage_was_freed,
+                                ..CallerWakeup::default()
                             }
                         });
                     },
@@ -1350,7 +1395,7 @@ impl VideoDecoder for RemoteVideoDecoder {
                             "The decoder has been drained",
                         ));
                     }
-                } else if state.submissions_in_flight_of_current_generation() < Self::MAXIMUM_FRAMES_IN_FLIGHT {
+                } else if state.wants_more_input_while_locked() {
                     return Err(DecoderError::with_description(
                         DecoderErrorCategory::NeedsMoreInput,
                         "The video decoder server has no frame ready",
@@ -1420,6 +1465,7 @@ impl VideoDecoder for RemoteVideoDecoder {
             state.failures_the_server_may_report = 1;
             outputs = std::mem::take(&mut state.outputs);
             state.server_is_waiting_for_storage = false;
+            state.server_is_ahead = false;
             state.note_progress_while_locked();
             state.connection.with_target(|connection| {
                 let _ = connection.connection.post(video_decoder_server::messages::Flush {
