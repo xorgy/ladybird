@@ -58,6 +58,36 @@ TEST_CASE(wake_after_thread_exit)
     worker_loop.clear();
 }
 
+// The event loop of a main thread is never destroyed, while the thread's event queue goes with the thread. A worker that
+// finishes as the process exits finds no event loop then, rather than one whose queue is gone.
+TEST_CASE(weak_reference_to_an_event_loop_that_outlives_its_thread)
+{
+    for (int round = 0; round < 200; ++round) {
+        IGNORE_USE_IN_ESCAPING_LAMBDA RefPtr<Core::WeakEventLoopReference> weak_ref;
+        IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<bool> is_ready { false };
+        IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<bool> has_ended { false };
+
+        auto thread = Threading::Thread::construct("Main"sv, [&] {
+            (void)Core::EventLoop::initialize_for_current_thread();
+            weak_ref = Core::EventLoop::current_weak();
+            is_ready.store(true);
+            return 0;
+        });
+        auto poster = Threading::Thread::construct("Worker"sv, [&] {
+            while (!is_ready.load()) { }
+            while (weak_ref->deferred_invoke([] { })) { }
+            has_ended.store(true);
+            return 0;
+        });
+        poster->start();
+        thread->start();
+        MUST(thread->join());
+        MUST(poster->join());
+        EXPECT(has_ended.load());
+        EXPECT(!weak_ref->take().is_alive());
+    }
+}
+
 TEST_CASE(quit_event_loop_from_another_thread)
 {
     Core::EventLoop main_loop;

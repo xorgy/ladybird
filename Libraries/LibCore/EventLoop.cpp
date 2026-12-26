@@ -67,6 +67,13 @@ NonnullRefPtr<WeakEventLoopReference> EventLoop::current_weak()
     return *event_loop.m_weak;
 }
 
+void EventLoop::thread_event_queue_will_be_destroyed(Badge<ThreadEventQueue>)
+{
+    // NB: This waits for a thread that is posting to the event loop now.
+    if (auto* event_loop = current_event_loop(); event_loop && event_loop->m_weak)
+        event_loop->m_weak->revoke();
+}
+
 void EventLoop::quit(int code)
 {
     m_impl->quit(code);

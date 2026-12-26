@@ -9,6 +9,7 @@
 #include <AK/Once.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementation.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Promise.h>
@@ -135,6 +136,8 @@ ThreadEventQueue::ThreadEventQueue()
 
 ThreadEventQueue::~ThreadEventQueue()
 {
+    // A thread pool's worker can finish what this thread asked of it while the process exits.
+    EventLoop::thread_event_queue_will_be_destroyed({});
     discard_pending_events();
 }
 

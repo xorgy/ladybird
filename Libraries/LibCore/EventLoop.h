@@ -9,6 +9,7 @@
 #pragma once
 
 #include <AK/AtomicRefCounted.h>
+#include <AK/Badge.h>
 #include <AK/Forward.h>
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
@@ -94,6 +95,10 @@ public:
     static bool is_running();
     static EventLoop& current();
     static NonnullRefPtr<WeakEventLoopReference> current_weak();
+
+    // The event queue of the current thread is about to be destroyed: from now on, the weak references to the thread's
+    // event loop find none. An event loop can outlive its thread's queue, as that of a main thread is never destroyed.
+    static void thread_event_queue_will_be_destroyed(Badge<ThreadEventQueue>);
 
     EventLoopImplementation& impl() { return *m_impl; }
 
