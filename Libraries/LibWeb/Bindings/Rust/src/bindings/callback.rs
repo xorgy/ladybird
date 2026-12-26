@@ -28,7 +28,7 @@ use crate::bindings::world::{
 use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::environments::{
-    clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
+    AtScriptSite, ScriptSite, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
     prepare_to_run_a_callback, prepare_to_run_script, run_in_realm_of_world,
 };
 use crate::html::microtask_queue::verify_script_is_allowed;
@@ -317,6 +317,7 @@ impl CallbackTypeData {
             //            If this throws an exception, set completion to the completion value representing the thrown exception and jump to the step labeled return.
 
             // 11. Let callResult be Call(F, thisArg, jsArgs).
+            let _site = AtScriptSite::enter(ScriptSite::Callback);
             let call_result = call(vm, Value::from_object(function_object), this_argument, arguments);
 
             // 12. If callResult is an abrupt completion, set completion to callResult and jump to the step labeled return.
@@ -434,6 +435,7 @@ impl CallbackTypeData {
             // FIXME: 11. Let esArgs be the result of converting args to an ECMAScript arguments list. If this throws an exception, set completion to the completion value representing the thrown exception and jump to the step labeled return.
 
             // 12. Let callResult be Call(X, thisArg, esArgs).
+            let _site = AtScriptSite::enter(ScriptSite::Callback);
             // 13. If callResult is an abrupt completion, set completion to callResult and jump to the step labeled return.
             // 14. Set completion to the result of converting callResult.[[Value]] to an IDL value of the same type as the operation’s return type.
             call(vm, function, this_argument, arguments).and_then(|value| convert(vm, value))

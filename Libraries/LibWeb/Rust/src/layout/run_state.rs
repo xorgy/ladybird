@@ -218,6 +218,11 @@ impl LayoutScratch {
         &self.prepared_inline_content_memos
     }
 
+    /// See [`super::fc_run_cache::FcRunCacheStore::give_up_fragments`].
+    pub(super) fn give_up_fragments(&mut self, slot_count: usize, dead: &mut fragment_tree::DeadFragments) {
+        self.fc_run_cache_store.give_up_fragments(slot_count, dead);
+    }
+
     /// Brings the run memos up to date with what the arena's writes since the last call did to their boxes.
     pub(super) fn apply_memo_invalidations(&mut self, arena: &mut LayoutNodeArena) {
         let slot_count = arena.slot_capacity();

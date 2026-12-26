@@ -41,6 +41,44 @@ unsafe extern "C" {
     fn web_html_is_scripting_disabled(settings_object: *mut c_void) -> bool;
     /// Whether the process hosts the pages of an extension.
     fn web_extensions_process_hosts_extension_pages() -> bool;
+
+    /// Makes the place the site that a report of a long event loop step names, a Core::LoopSite, and answers whether
+    /// the thread is to leave it again.
+    fn web_html_enter_loop_site(site: ScriptSite) -> bool;
+    fn web_html_leave_loop_site();
+}
+
+/// Where the event loop runs script, as reports of its long steps name it. LibWeb's C++ matches the numbers.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub(crate) enum ScriptSite {
+    ClassicScript,
+    ModuleScript,
+    Callback,
+    Microtasks,
+}
+
+/// Holds the event loop's site for as long as it lives.
+pub(crate) struct AtScriptSite {
+    entered: bool,
+}
+
+impl AtScriptSite {
+    pub(crate) fn enter(site: ScriptSite) -> Self {
+        Self {
+            // SAFETY: It takes a number, and may be called on every thread.
+            entered: unsafe { web_html_enter_loop_site(site) },
+        }
+    }
+}
+
+impl Drop for AtScriptSite {
+    fn drop(&mut self) {
+        if self.entered {
+            // SAFETY: This thread entered the site.
+            unsafe { web_html_leave_loop_site() };
+        }
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#realm-execution-context

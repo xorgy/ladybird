@@ -65,6 +65,7 @@
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/CommitMessages.h>
 #include <LibWeb/DOM/CustomEvent.h>
+#include <LibWeb/DOM/DepartedDocument.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentObserver.h>
@@ -123,6 +124,7 @@
 #include <LibWeb/HTML/HTMLTitleElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/History.h>
+#include <LibWeb/HTML/LoadReport.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/MessageEvent.h>
@@ -328,6 +330,7 @@ GC::Ref<Document> Document::create_and_initialize(Type type, Utf16FlyString cons
     auto referrer = initialization.referrer.map(to_rust);
     auto fetch_timing_info = navigation_params.fetch_timing_info;
     auto const* new_window = initialization.window.get_pointer<HTML::NewWindow>();
+    auto transfer_times = fetch_timing_info ? fetch_timing_info->transfer_times() : Requests::TransferTimes {};
 
     GC::Ptr<Document> document;
     URL::RustIntegration::lend_origin_to_ffi(initialization.origin, [&](URL::FFI::FfiOrigin const& origin) {
@@ -353,6 +356,9 @@ GC::Ref<Document> Document::create_and_initialize(Type type, Utf16FlyString cons
     // AD-HOC: Retain the transport of the adopted response body, so aborting the document cancels its main resource,
     //         which is not in its fetch group.
     document->m_ongoing_navigation_fetch = inline_content_body_delivery ? move(inline_content_body_delivery) : navigation_params.body_delivery();
+    if (navigation_params.navigable && navigation_params.navigable->is_top_level_traversable()
+        && initialization.creation_url.scheme().is_one_of("http"sv, "https"sv))
+        HTML::load_report_begin(*document, transfer_times);
     return *document;
 }
 
@@ -688,6 +694,8 @@ void Document::finalize()
     stop_compositor_animation_timers();
     if (m_layout_node_arena)
         m_layout_node_arena->stop_reporting_box_presence({});
+    // NB: What is left of a tree that waited is torn down here.
+    m_layout_waits_to_be_taken_apart = false;
     tear_down_layout_tree();
     if (m_layout_node_arena) {
         Layout::RustFFI::document_host_clear_callbacks(m_layout_node_arena->host());
@@ -1052,6 +1060,38 @@ void Document::tear_down_layout_tree()
     m_hit_test_items_on_screen = {};
     m_has_paint_state = false;
     set_needs_full_layout_tree_update();
+}
+
+// Ends what of the destroyed document's layout and painting still acts, as tear_down_layout_tree() and letting go of its
+// frames do, and leaves the dead tree for DepartedDocument.h.
+void Document::depart()
+{
+    {
+        Layout::ForcedReadScope read { *this };
+        Layout::RustFFI::render_state_end_frames_of_departed_document(m_layout_node_arena->host(), read);
+    }
+    m_hit_test_items_on_screen = {};
+    m_has_paint_state = false;
+    m_layout_waits_to_be_taken_apart = true;
+    document_departed(*this);
+}
+
+u32 Document::departed_layout_rows() const
+{
+    return m_layout_node_arena ? Layout::RustFFI::render_state_live_slot_count(m_layout_node_arena->host()) : 0;
+}
+
+bool Document::take_apart_departed_layout(size_t rows)
+{
+    // NB: The scope below reads the layout of this document, which would have the rest of it taken apart first.
+    m_layout_waits_to_be_taken_apart = false;
+    Layout::ForcedReadScope read { *this };
+    if (Layout::RustFFI::render_state_take_apart_layout_tree(m_layout_node_arena->host(), read, rows)) {
+        m_layout_waits_to_be_taken_apart = true;
+        return true;
+    }
+    set_needs_full_layout_tree_update();
+    return false;
 }
 
 void Document::tear_down_layout_tree_for_svg_image_document()
@@ -3230,6 +3270,7 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         return;
 
     case ForgetNavigationFetch:
+        HTML::load_report_loaded(*this);
         m_ongoing_navigation_fetch = nullptr;
         return;
     case ReportContainerStateOfChildNavigables:
@@ -3330,13 +3371,24 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         if (auto window = this->window(); window && &window->associated_document() == this)
             HTML::MessagePort::disentangle_ports_of_environment(window->relevant_settings_object());
         return;
-    case TearDownRendering:
+    case TearDownPageRendering:
+        if (m_style_computer && m_layout_node_arena && departed_documents_wait()) {
+            depart();
+            return;
+        }
+        [[fallthrough]];
+    case TearDownRendering: {
+        auto const began = MonotonicTime::now();
+        auto const rows = operation == TearDownPageRendering ? departed_layout_rows() : 0;
         tear_down_layout_tree();
         // AD-HOC: A destroyed document presents no frame again, so it lets go of the frames it presented and published,
         //         which would otherwise keep its whole layout and paint state alive until it is collected.
         if (m_layout_node_arena)
             Layout::RustFFI::document_host_release_frames_of_destroyed_document(m_layout_node_arena->host());
+        if (operation == TearDownPageRendering)
+            document_was_taken_apart_at_once(rows, (MonotonicTime::now() - began).to_microseconds());
         return;
+    }
     case RemoveTasks:
         HTML::main_thread_event_loop().task_queue().remove_tasks_matching([this](auto& task) {
             return task.document() == this && !task.is_kept_while_unrunnable();
@@ -3623,7 +3675,8 @@ void Document::did_stop_being_active_document_in_navigable()
     page().active_media_session_tracker().document_became_inactive(*this);
 
     stop_compositor_animation_timers();
-    tear_down_layout_tree();
+    if (!m_layout_waits_to_be_taken_apart)
+        tear_down_layout_tree();
     WebExtensions::document_stopped_being_active(*this);
 
     schedule_html_parser_end_check();

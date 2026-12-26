@@ -2025,6 +2025,31 @@ fn effective_containing_block(pass: &LayoutPass<'_>, link: &PendingLink) -> crat
     containing_block
 }
 
+/// Fragments that no layout reuses any more, let go of a few at a time: dropping the root of a tree frees all of it at
+/// once, which takes milliseconds for a large page.
+#[derive(Default)]
+pub(crate) struct DeadFragments(Vec<std::sync::Arc<Fragment>>);
+
+impl DeadFragments {
+    pub(crate) fn add(&mut self, fragment: std::sync::Arc<Fragment>) {
+        self.0.push(fragment);
+    }
+
+    /// Lets go of `count` fragments, and answers whether any are left. The children of one that nothing else holds are
+    /// let go of after it.
+    pub(crate) fn let_go_of(&mut self, count: usize) -> bool {
+        for _ in 0..count {
+            let Some(fragment) = self.0.pop() else {
+                return false;
+            };
+            if let Some(fragment) = std::sync::Arc::into_inner(fragment) {
+                self.0.extend(fragment.children.into_iter().map(|link| link.fragment));
+            }
+        }
+        !self.0.is_empty()
+    }
+}
+
 /// What a run hands its parent of its root: the root's fragment, and what goes past the run toward boxes outside it.
 /// A box its parent takes as it was committed hands its committed fragment the same way, with nothing past it.
 #[derive(Clone)]
@@ -3401,3 +3426,36 @@ const _: () = {
     const fn assert_send_and_sync<T: Send + Sync>() {}
     assert_send_and_sync::<CompletedPassFragments>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn dead_fragments_go_a_few_at_a_time_and_leave_what_others_hold() {
+        let node = crate::layout::node_data::NodeSlotId::INVALID;
+        let holding = |children: Vec<FragmentLink>| {
+            let mut link = FragmentLink::for_test(node);
+            Arc::get_mut(&mut link.fragment).unwrap().children = children.into();
+            link
+        };
+        let kept = holding(vec![FragmentLink::for_test(node)]);
+        let kept_fragment = kept.fragment.clone();
+        let leaves: Vec<_> = (0..8).map(|_| FragmentLink::for_test(node)).collect();
+        let watched: Vec<_> = leaves.iter().map(|leaf| Arc::downgrade(&leaf.fragment)).collect();
+        let alive = || watched.iter().filter(|leaf| leaf.strong_count() != 0).count();
+        let mut dead = DeadFragments::default();
+        dead.add(holding(vec![kept, holding(leaves)]).fragment);
+        assert!(dead.let_go_of(4));
+        assert_eq!(alive(), 6, "the root, the one above the leaves, and two of these went");
+        assert!(!dead.let_go_of(usize::MAX));
+        assert_eq!(alive(), 0);
+        assert_eq!(Arc::strong_count(&kept_fragment), 1);
+        assert_eq!(
+            kept_fragment.children.len(),
+            1,
+            "a fragment that something else holds stays whole"
+        );
+    }
+}

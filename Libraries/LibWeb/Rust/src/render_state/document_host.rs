@@ -690,6 +690,11 @@ impl DocumentHost {
             .and_then(|hover_move| hover_move.target)
     }
 
+    /// The lanes of the document's last frame present nothing more, as the document is destroyed.
+    pub(crate) fn retire_lanes_of_destroyed_document(&self) {
+        super::clock::retire_lanes(self.document);
+    }
+
     /// Lets go of what the document keeps to present and read its frames: the lanes of its last frame, with the fork of
     /// the render state they tick on, the rows the host read, and the changes to its visual contexts that its next
     /// frame would have shown. For a destroyed document, which presents no frame again: until its document is

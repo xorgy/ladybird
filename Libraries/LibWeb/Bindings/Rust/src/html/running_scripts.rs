@@ -27,7 +27,9 @@ use crate::bindings::promise::{
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::html::environments::{clean_up_after_running_script, prepare_to_run_script};
+use crate::html::environments::{
+    AtScriptSite, ScriptSite, clean_up_after_running_script, prepare_to_run_script,
+};
 use crate::html::exception_reporting::{OmitError, report_an_exception, report_an_exception_for_script};
 use crate::html::microtask_queue::{perform_a_microtask_checkpoint, verify_script_is_allowed};
 use crate::html::scripts::javascript_state_of;
@@ -103,6 +105,7 @@ pub(crate) fn run_a_classic_script(
         let record = state
             .script_record()
             .expect("a classic script without an error to rethrow has a record");
+        let _site = AtScriptSite::enter(ScriptSite::ClassicScript);
         vm.run_script(record, lexical_environment_override)
 
         // FIXME: If ScriptEvaluation does not complete because the user agent has aborted the running script, leave
@@ -373,6 +376,7 @@ pub(crate) fn run_a_module_script(vm: &Vm, script: NonNull<c_void>, prevent_erro
         // NOTE: This step will recursively evaluate all of the module's dependencies.
         //       If Evaluate fails to complete as a result of the user agent aborting the running script, then set
         //       evaluationPromise to a promise rejected with a new "QuotaExceededError" DOMException.
+        let site = AtScriptSite::enter(ScriptSite::ModuleScript);
         let evaluation_promise = match record.evaluate(vm) {
             Ok(promise) => promise,
             Err(_) => {
@@ -381,6 +385,8 @@ pub(crate) fn run_a_module_script(vm: &Vm, script: NonNull<c_void>, prevent_erro
                 create_rejected_promise(vm, realm, Value::from_object(error))
             }
         };
+
+        drop(site);
 
         // AD-HOC: Pop the execution context mentioned above.
         assert_eq!(

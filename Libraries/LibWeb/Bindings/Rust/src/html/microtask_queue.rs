@@ -27,7 +27,7 @@ use crate::dom::mutation_observer::notify_mutation_observers;
 use crate::html::async_wait_hooks::install_async_wait_hooks;
 use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
-    agent_data, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
+    AtScriptSite, ScriptSite, agent_data, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
     prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, run_in_realm_of_world,
     set_up_agent_data,
 };
@@ -370,6 +370,8 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
     // 2. Set the event loop's performing a microtask checkpoint to true.
     state.performing_a_microtask_checkpoint.set(true);
 
+    let site = (state.microtask_queue_size.get() > 0).then(|| AtScriptSite::enter(ScriptSite::Microtasks));
+
     // 3. While the event loop's microtask queue is not empty:
     // AD-HOC: The script these would run was aborted, and nothing in the agent runs anymore.
     while !vm.interrupt_requested() {
@@ -390,6 +392,8 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
         // 4. Set the event loop's currently running task back to null.
         state.running_a_microtask.set(false);
     }
+
+    drop(site);
 
     // 4. For each environment settings object settingsObject whose responsible event loop is this event loop, notify
     //    about rejected promises given settingsObject's global object.

@@ -41,6 +41,7 @@ set(TEST_SOURCES
     TestSessionHistoryEntry.cpp
     TestSharedCompiledStyleSheet.cpp
     TestSimpleRealm.cpp
+    TestSlowTaskSampler.cpp
     TestStyleEngineBridge.cpp
     TestWindowProxyWorld.cpp
     TestWrapperWorld.cpp

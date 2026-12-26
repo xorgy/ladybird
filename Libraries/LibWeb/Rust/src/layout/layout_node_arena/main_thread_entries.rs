@@ -213,3 +213,56 @@ pub unsafe extern "C" fn render_state_tear_down_layout_tree(
         host.ask(read, |state| state.arena_handle_mut().drop_layout_memos());
     });
 }
+
+/// Ends the frames of `host`'s document, which was destroyed: the frame in flight lands, the host is paid the layout round
+/// it ran, and the lanes that present frames beside the host's go. The layout tree stays, for
+/// [`render_state_take_apart_layout_tree`].
+///
+/// # Safety
+///
+/// As [`render_state_tear_down_layout_tree`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn render_state_end_frames_of_departed_document(
+    host: &DocumentHost,
+    read: &crate::render_state::BegunRead,
+) {
+    crate::abort_on_panic(|| {
+        host.take_frame_in_with(read);
+        if let Some(round) = host.take_flown_round() {
+            // SAFETY: Guaranteed by the caller.
+            round.pay(&unsafe { main_thread(host) }, host, read);
+        }
+        host.retire_lanes_of_destroyed_document();
+    });
+}
+
+/// Frees about `rows` rows of the layout tree of `host`'s document, whose frames ended, and answers whether any are left.
+/// The rows the host presented go first: while they share the tree's chunks, each row that is cleared copies its chunk.
+/// The memos of the layout passes go with the rows they are of, and what is left of them with the last row.
+/// The fragments the last memos held go after that, `rows` of them at a time.
+///
+/// # Safety
+///
+/// As [`render_state_tear_down_layout_tree`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn render_state_take_apart_layout_tree(
+    host: &DocumentHost,
+    read: &crate::render_state::BegunRead,
+    rows: usize,
+) -> bool {
+    crate::abort_on_panic(|| {
+        if let Some(is_left) = host.ask(read, |state| state.arena_handle_mut().let_go_of_dead_fragments(rows)) {
+            return is_left;
+        }
+        host.let_go_of_rows();
+        // SAFETY: Guaranteed by the caller.
+        if unsafe { write_and_pay(host, read, LayoutWrite::TakeApart { rows }) } {
+            // The memos of the rows that went own much of what layout made for them.
+            host.ask(read, |state| state.arena_handle_mut().drop_memos_of_freed_boxes());
+            return true;
+        }
+        host.ask(read, |state| state.arena_handle_mut().drop_layout_memos_but_fragments());
+        host.release_frames_of_destroyed_document();
+        host.ask(read, |state| state.arena_handle_mut().let_go_of_dead_fragments(rows)) == Some(true)
+    })
+}

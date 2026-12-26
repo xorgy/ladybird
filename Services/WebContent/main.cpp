@@ -13,6 +13,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/InheritedHandles.h>
 #include <LibCore/LocalServer.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
@@ -40,6 +41,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/EventLoop/SlowTaskSampler.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
@@ -417,7 +419,11 @@ NO_STACK_PROTECTOR ErrorOr<int> ladybird_main(Main::Arguments arguments)
     install_crash_signal_handlers();
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+    // NB: A page whose main thread waits for good looks like a slow one from outside. This names what it is in.
+    Core::LoopStep::watch_current_thread();
+    IPC::Transport::report_long_loop_steps_on_arrival();
     auto process_state = TRY(initialize_process(arguments));
+    Web::HTML::sample_slow_tasks();
     return event_loop.exec();
 }
 

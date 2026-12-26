@@ -181,6 +181,8 @@ impl HostTables {
 pub(crate) struct ArenaHandle {
     arena: LayoutNodeArena,
     layout_scratch: super::run_state::LayoutScratch,
+    /// What is left of the fragments of a departed document, whose layout tree and memos are gone.
+    dead_fragments: Option<super::fragment_tree::DeadFragments>,
 }
 
 impl ArenaHandle {
@@ -188,6 +190,7 @@ impl ArenaHandle {
         Self {
             arena: LayoutNodeArena::new(),
             layout_scratch: Default::default(),
+            dead_fragments: None,
         }
     }
 
@@ -200,6 +203,7 @@ impl ArenaHandle {
         Self {
             arena: self.arena.fork(engine),
             layout_scratch: self.layout_scratch.fork(),
+            dead_fragments: None,
         }
     }
 
@@ -217,6 +221,29 @@ impl ArenaHandle {
         self.layout_scratch.layout_trace = layout_trace;
         // NB: This covers the slots of the arena again, as a pass leaves them covered, and lets go of the notes the
         //     arena kept for the memos.
+        self.layout_scratch.apply_memo_invalidations(&mut self.arena);
+    }
+
+    /// As [`Self::drop_layout_memos`], but keeps the fragments the memos held for [`Self::let_go_of_dead_fragments`].
+    pub(crate) fn drop_layout_memos_but_fragments(&mut self) {
+        let mut dead = super::fragment_tree::DeadFragments::default();
+        self.layout_scratch
+            .give_up_fragments(self.arena.slot_capacity(), &mut dead);
+        self.drop_layout_memos();
+        self.dead_fragments = Some(dead);
+    }
+
+    /// Lets go of `count` of the fragments kept, and answers whether any are left, or nothing where none were kept.
+    pub(crate) fn let_go_of_dead_fragments(&mut self, count: usize) -> Option<bool> {
+        let is_left = self.dead_fragments.as_mut()?.let_go_of(count);
+        if !is_left {
+            self.dead_fragments = None;
+        }
+        Some(is_left)
+    }
+
+    /// Lets go of the memos of the boxes that left the arena since the layout stage last did.
+    pub(crate) fn drop_memos_of_freed_boxes(&mut self) {
         self.layout_scratch.apply_memo_invalidations(&mut self.arena);
     }
 

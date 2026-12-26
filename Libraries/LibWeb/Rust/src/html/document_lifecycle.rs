@@ -114,6 +114,7 @@ pub enum DocumentLifecycleOperation {
     TellObserversDocumentBecameInactive,
     DisentanglePorts,
     TearDownRendering,
+    TearDownPageRendering,
     RemoveTasks,
     TellResizeObserversDocumentWasDestroyed,
     DestroyNavigablesOfContainers,
@@ -578,7 +579,12 @@ fn destroy(main_thread: &mut MainThread<'_>, document: NodeRef) {
 
     // AD-HOC: Destruction does not go through did_stop_being_active_document_in_navigable().
     //         Tear the layout tree down now instead of holding it until finalization.
-    run(main_thread, document, Operation::TearDownRendering);
+    let teardown = if page_becomes_garbage {
+        Operation::TearDownPageRendering
+    } else {
+        Operation::TearDownRendering
+    };
+    run(main_thread, document, teardown);
 
     // 6. Remove any tasks whose document is document from any task queue (without running those tasks).
     // AD-HOC: Except for a task that's kept while unrunnable, since its element can still be adopted into a document

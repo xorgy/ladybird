@@ -496,6 +496,12 @@ public:
     void invalidate_layout_tree(InvalidateLayoutTreeReason);
 
     void tear_down_layout_tree_for_svg_image_document();
+    // The rows of the layout tree of this destroyed document that are left, see DepartedDocument.h.
+    [[nodiscard]] u32 departed_layout_rows() const;
+    // Frees about `rows` more of them, and the rest of what layout and painting kept once none is left. Answers whether
+    // anything is left.
+    bool take_apart_departed_layout(size_t rows);
+    [[nodiscard]] bool layout_waits_to_be_taken_apart() const { return m_layout_waits_to_be_taken_apart; }
 
     Layout::NodeWithStyle const* layout_node(Layout::BegunRead const& read) const;
     Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read);
@@ -1282,6 +1288,7 @@ private:
     // The layout node arena reports the presence of the viewport's box, the layout tree's root, as it builds it.
     [[nodiscard]] bool has_layout_root() const { return has_layout_box(); }
     void tear_down_layout_tree();
+    void depart();
     void process_pending_top_layer_layout_changes(Layout::BegunRead const& read);
 
     void update_active_element();
@@ -1355,6 +1362,7 @@ private:
     GC::Ref<DOM::EventTarget> m_relevant_global_event_target;
 
     RefPtr<Layout::NodeArena> m_layout_node_arena;
+    bool m_layout_waits_to_be_taken_apart { false };
     NonnullOwnPtr<CommitMessages> m_commit_messages;
     // Whether the document has built a layout tree since it last tore one down.
     bool m_has_paint_state { false };

@@ -415,6 +415,9 @@ pub(crate) enum LayoutWrite<'a> {
     PrepareSubtreeForDetach { root: NodeSlotId },
     /// Prepares the rows of the subtree `root` heads for leaving the layout tree, detaches it and frees it.
     RetireSubtree { root: NodeSlotId },
+    /// Frees whole subtrees of the layout tree of a document that is gone, from its end, until about `rows` rows went. The
+    /// answer is whether any are left.
+    TakeApart { rows: usize },
 }
 
 /// What a write answers: whether the subtree it dropped was attached, and what it owes the host.
@@ -474,6 +477,7 @@ impl LayoutWrite<'_> {
                 super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
                 false
             }
+            Self::TakeApart { rows } => arena.take_apart_from_the_end(host_calls, rows),
             Self::RetireSubtree { root } => {
                 if arena.slot_is_live(root) {
                     host_calls.retire_subtree(arena, root);
@@ -766,6 +770,43 @@ mod tests {
         arena
             .free_subtree(node)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+    }
+
+    #[test]
+    fn a_tree_is_taken_apart_from_its_end_in_pieces_of_whole_subtrees() {
+        let mut arena = LayoutNodeArena::new();
+        let root = arena.allocate_for_test().slot;
+        let mut parents = Vec::new();
+        for _ in 0..10 {
+            let parent = arena.allocate_for_test().slot;
+            arena.insert_child(root, parent, NodeSlotId::INVALID);
+            for _ in 0..9 {
+                let child = arena.allocate_for_test().slot;
+                arena.insert_child(parent, child, NodeSlotId::INVALID);
+            }
+            parents.push(parent);
+        }
+        arena.set_layout_root(root);
+        let take = |arena: &mut LayoutNodeArena, rows| {
+            let written = LayoutWrite::TakeApart { rows }.apply(arena);
+            written.host_work.pay(&crate::stage::MainThread::for_test());
+            written.was_attached
+        };
+        assert_eq!(arena.live_slot_count(), 101);
+        assert!(take(&mut arena, 25));
+        assert_eq!(arena.live_slot_count(), 71, "three subtrees of ten rows went");
+        assert!(parents[7..].iter().all(|&parent| !arena.slot_is_live(parent)));
+        assert!(parents[..7].iter().all(|&parent| arena.slot_is_live(parent)));
+        assert!(take(&mut arena, 5), "a subtree too large for a piece goes in parts");
+        assert_eq!(arena.live_slot_count(), 66);
+        assert!(arena.slot_is_live(parents[6]));
+        let mut pieces = 1;
+        while take(&mut arena, 25) {
+            pieces += 1;
+            assert!(pieces < 10, "every piece frees rows");
+        }
+        assert_eq!(arena.live_slot_count(), 0);
+        assert!(!take(&mut arena, 25), "nothing is left to take apart");
     }
 
     #[test]

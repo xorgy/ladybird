@@ -77,6 +77,7 @@ set(SOURCES
     DOM/CustomEvent.cpp
     DOM/Document.cpp
     DOM/DocumentBindingsExports.cpp
+    DOM/DepartedDocument.cpp
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
@@ -162,6 +163,7 @@ set(SOURCES
     HTML/EventLoop/ClockPlan.cpp
     HTML/EventLoop/EventLoop.cpp
     HTML/EventLoop/FrameCompletion.cpp
+    HTML/EventLoop/SlowTaskSampler.cpp
     HTML/EventLoop/Task.cpp
     HTML/EventLoop/TaskQueue.cpp
     HTML/EventSource.cpp
@@ -190,6 +192,7 @@ set(SOURCES
     HTML/HTMLVideoElement.cpp
     HTML/ImageBitmap.cpp
     HTML/LinkHeaders.cpp
+    HTML/LoadReport.cpp
     HTML/LocalNavigable.cpp
     HTML/LocalTraversableNavigable.cpp
     HTML/Location.cpp

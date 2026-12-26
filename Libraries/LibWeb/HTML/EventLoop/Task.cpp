@@ -7,6 +7,7 @@
 
 #include <AK/Diagnostics.h>
 #include <AK/IDAllocator.h>
+#include <LibCore/LoopStep.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Node.h>
@@ -78,6 +79,8 @@ void Task::execute()
 {
     auto scope_guard = SVG::ScopedSVGImageDocument::create_if_needed(document(), SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage);
 
+    // NB: The detail is the number of the task source.
+    Core::LoopStep step { "HTML::Task"sv, Core::LoopStep::Kind::Part, static_cast<i32>(to_underlying(m_source)) };
     m_steps->function()();
 }
 

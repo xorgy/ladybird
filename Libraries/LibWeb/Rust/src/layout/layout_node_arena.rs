@@ -5812,6 +5812,44 @@ impl LayoutNodeArena {
         });
     }
 
+    /// Whether the subtree `root` heads has more than `rows` rows. It looks at no more than that.
+    fn layout_subtree_has_more_rows_than(&self, root: NodeSlotId, rows: usize) -> bool {
+        let mut next = Some(root);
+        for _ in 0..rows {
+            let Some(node) = next else {
+                return false;
+            };
+            next = self.next_node_in_layout_subtree_in_pre_order(root, node);
+        }
+        next.is_some()
+    }
+
+    /// Frees whole subtrees of no more than `rows` rows from the end of the layout tree, until at least that many rows
+    /// went or none is left. Answers whether any are.
+    pub(crate) fn take_apart_from_the_end(&mut self, host_calls: HostCalls<'_>, rows: usize) -> bool {
+        let root = self.layout_root();
+        let mut parent = root;
+        let mut freed = 0;
+        while freed < rows && self.slot_is_live(root) {
+            let last_child = self.data(parent).last_child.get();
+            let (piece, next_parent) = if last_child.is_invalid() {
+                (parent, self.data(parent).parent.get())
+            } else if self.layout_subtree_has_more_rows_than(last_child, rows) {
+                parent = last_child;
+                continue;
+            } else {
+                (last_child, parent)
+            };
+            let live = self.live_slot_count();
+            prepare_subtree_for_detach(host_calls, self, piece);
+            self.detach_from_parent(piece);
+            host_calls.free_subtree(self, piece);
+            freed += (live - self.live_slot_count()) as usize;
+            parent = next_parent;
+        }
+        self.slot_is_live(root)
+    }
+
     /// The node a pre-order walk of the layout subtree under `root` visits after `current`, read from the links as they
     /// are once `current` is visited, so that a walk with this cursor may write each node it visits.
     pub(crate) fn next_node_in_layout_subtree_in_pre_order(

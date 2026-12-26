@@ -9,7 +9,9 @@
 #include <AK/Debug.h>
 #include <AK/JsonObject.h>
 #include <AK/TemporaryChange.h>
+#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapAccess.h>
@@ -18,6 +20,7 @@
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
+#include <LibWeb/DOM/DepartedDocument.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/EventTiming/EventTiming.h>
@@ -28,6 +31,7 @@
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
 #include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
+#include <LibWeb/HTML/LoadReport.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -1642,6 +1646,9 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         if (CSS::web_css_font_computer_should_defer_initial_paint(document->font_computer()))
             continue;
         web_rust_paint_timing_mark_paint_timing(*document);
+        load_report_painted(*document);
+        if (document->has_reported_first_contentful_paint())
+            DOM::document_painted_content(*document);
     }
 
     // https://w3c.github.io/event-timing/#sec-modifications-HTML
@@ -2260,6 +2267,8 @@ void web_html_run_microtask_steps(GC::Function<void()>&, DOM::Document const* de
 void web_html_notify_about_rejected_promises(EventLoop&);
 void web_html_notify_about_rejected_promises_of_settings_object(EnvironmentSettingsObject&);
 void web_html_flush_rendering_pending();
+bool web_html_enter_loop_site(u8 site);
+void web_html_leave_loop_site();
 DOM::Document* web_html_decoded_svg_responsible_document(EnvironmentSettingsObject&);
 void web_html_run_in_decoded_svg_document(DOM::Document&, void* context, void (*steps)(void*));
 }
@@ -2279,6 +2288,18 @@ void queue_a_microtask(GC::Ptr<DOM::Document const> document, GC::Ref<GC::Functi
     // NB: The document of a microtask only matters for running it in a decoded SVG document.
     auto const* decoded_svg_document = document && document->is_decoded_svg() ? document.ptr() : nullptr;
     web_html_queue_a_microtask(*steps, decoded_svg_document);
+}
+
+// NB: The numbers are those of ScriptSite in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs.
+bool web_html_enter_loop_site(u8 site)
+{
+    static constexpr Array names { "script"sv, "module"sv, "callback"sv, "microtasks"sv };
+    return Core::LoopSite::enter(names[site]);
+}
+
+void web_html_leave_loop_site()
+{
+    Core::LoopSite::leave();
 }
 
 void perform_a_microtask_checkpoint()

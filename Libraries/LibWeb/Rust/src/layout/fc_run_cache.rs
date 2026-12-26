@@ -831,6 +831,29 @@ impl FcRunCacheStore {
         })
     }
 
+    /// Moves the fragments of the runs stored for the first `slot_count` slots to `dead`, for a document that lays out
+    /// no more.
+    pub(crate) fn give_up_fragments(&mut self, slot_count: usize, dead: &mut super::fragment_tree::DeadFragments) {
+        for slot in 0..slot_count {
+            if !self.slot_holds_entries(slot as u32) {
+                continue;
+            }
+            let Some(entries) = self.slots.row_mut(slot).map(std::mem::take) else {
+                continue;
+            };
+            for entry in entries
+                .latest
+                .into_iter()
+                .chain(entries.committed)
+                .chain(entries.earlier)
+            {
+                if let Some(root) = std::sync::Arc::into_inner(entry).and_then(|entry| entry.result.fragment) {
+                    dead.add(root.fragment);
+                }
+            }
+        }
+    }
+
     pub(crate) fn remove_entry(&mut self, slot: u32) {
         self.slots.reset_row_where(slot as usize, |entries| {
             entries.latest.is_some() || entries.committed.is_some() || !entries.earlier.is_empty()
