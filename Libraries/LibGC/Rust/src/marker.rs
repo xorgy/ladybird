@@ -20,8 +20,9 @@ use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
-use std::sync::{Barrier, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
+use ak::long_wait::{Barrier, LongWait, Site};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::allocator::{Allocator, RememberedCells};
@@ -42,6 +43,10 @@ const LOOKS_FOR_WORK_BEFORE_PARKING: u32 = 128;
 
 /// How many cells a marker visits between looks at whether a marker that parked could take some of its work.
 const VISITS_BETWEEN_WAKE_CHECKS: u32 = 64;
+
+/// Where markers wait for each other, by what for.
+static WORK_SITE: Site = Site::new("gc-work");
+static ROUND_SITE: Site = Site::new("gc-round");
 
 /// Where the marker finds what it needs in LibGC's cells, type infos and NaN-boxed values.
 #[repr(C)]
@@ -721,6 +726,8 @@ impl Marker {
         // NB: A marker with work stores its cells before it looks at who parked, see wake_parked_markers(), and this one
         //     says it parked before it looks for cells, so that one of them sees what the other did.
         fence(Ordering::SeqCst);
+        // NB: A helper looks again after a while too: where a wake was lost, the owner may wait for the round to end.
+        let mut long_wait = LongWait::new(&WORK_SITE);
         let found_work = loop {
             if self.has_visible_work() {
                 break true;
@@ -733,7 +740,15 @@ impl Marker {
             } else {
                 &job.helpers_wakeup
             };
-            guard = wakeup.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            guard = long_wait.wait(wakeup, guard, |()| {
+                format!(
+                    "OWNER={} IDLE={} OF={} HELPERS_PARKED={}",
+                    u8::from(self.is_owner),
+                    job.idle_markers.load(Ordering::SeqCst),
+                    job.markers.len(),
+                    job.parked_helpers.load(Ordering::SeqCst)
+                )
+            });
             fence(Ordering::SeqCst);
         };
         if self.is_owner {
@@ -854,7 +869,7 @@ unsafe fn mark_in_parallel_from_pool(data: *const (), index: usize) {
 /// # Safety
 ///
 /// `marker` must be the marker the visitor was created for, on its thread, and `cell` a cell.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_cell(marker: *mut Marker, cell: *const c_void) {
     // SAFETY: The caller passes a live marker.
     unsafe { &*marker }.mark(cell.addr());
@@ -865,7 +880,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_cell(marker: *mut Marker, cell: *c
 /// # Safety
 ///
 /// As for rust_gc_marker_visit_cell(), with `count` values at `values`.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_values(marker: *mut Marker, values: *const u64, count: usize) {
     // SAFETY: The caller passes a live marker and count values.
     unsafe { &*marker }.visit_values(unsafe { ak::slice_from_raw_parts(values, count) });
@@ -878,7 +893,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_values(marker: *mut Marker, values
 ///
 /// As for rust_gc_marker_visit_values(), and the values must be in memory that the cell being visited owns, which
 /// nothing frees, moves or writes until the collection is over: no finalizer, destructor or sweep callback touches it.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_owned_values(marker: *mut Marker, values: *const u64, count: usize) {
     // SAFETY: The caller passes a live marker and count values.
     unsafe { &*marker }.visit_owned_values(unsafe { ak::slice_from_raw_parts(values, count) });
@@ -889,7 +904,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_owned_values(marker: *mut Marker, 
 /// # Safety
 ///
 /// As for rust_gc_marker_visit_cell(), and `slot` must hold a compressed cell pointer or 0.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_member(marker: *mut Marker, slot: *const u32) {
     // SAFETY: The caller passes a live marker and slot.
     unsafe { &*marker }.visit_member(slot);
@@ -902,7 +917,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_member(marker: *mut Marker, slot: 
 ///
 /// As for rust_gc_marker_visit_member(), and the slot must be in memory that the cell being visited owns, which nothing
 /// frees, moves or writes until the collection is over: no finalizer, destructor or sweep callback touches it.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_owned_member(marker: *mut Marker, slot: *const u32) {
     // SAFETY: The caller passes a live marker and slot.
     unsafe { &*marker }.visit_member_of::<true>(slot);
@@ -914,7 +929,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_owned_member(marker: *mut Marker, 
 /// # Safety
 ///
 /// As for rust_gc_marker_visit_owned_member(), and `slot` must hold a pointer to the start of a cell, or null.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_owned_cell_pointer(marker: *mut Marker, slot: *const usize) {
     // SAFETY: The caller passes a live marker and slot.
     unsafe { &*marker }.visit_owned_cell_pointer(slot);
@@ -925,7 +940,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_owned_cell_pointer(marker: *mut Ma
 /// # Safety
 ///
 /// As for rust_gc_marker_visit_cell(), and `slot` must hold a pointer into `cell`, past its start.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_interior_pointer(
     marker: *mut Marker,
     slot: *const usize,
@@ -941,7 +956,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_interior_pointer(
 ///
 /// As for rust_gc_marker_visit_cell(), and `slot` must be in a cell being visited, and point into it, up to one past
 /// its end.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_self_pointer(marker: *mut Marker, slot: *const usize) {
     // SAFETY: The caller passes a live marker.
     unsafe { &*marker }.visit_self_pointer(slot);
@@ -952,7 +967,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_self_pointer(marker: *mut Marker, 
 /// # Safety
 ///
 /// As for rust_gc_marker_visit_cell().
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_pin_cell(marker: *mut Marker, cell: *const c_void) {
     // SAFETY: The caller passes a live marker.
     unsafe { &*marker }.pin(cell.addr());
@@ -964,7 +979,7 @@ pub unsafe extern "C" fn rust_gc_marker_pin_cell(marker: *mut Marker, cell: *con
 /// # Safety
 ///
 /// As for rust_gc_marker_visit_cell(), and `key` and `value` must be cells.
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_ephemeron(marker: *mut Marker, key: *const c_void, value: *const c_void) {
     // SAFETY: The caller passes a live marker.
     unsafe { &*marker }.visit_ephemeron(key.addr(), value.addr(), true);
@@ -976,7 +991,7 @@ pub unsafe extern "C" fn rust_gc_marker_visit_ephemeron(marker: *mut Marker, key
 /// # Safety
 ///
 /// As for rust_gc_marker_visit_ephemeron().
-#[unsafe(no_mangle)]
+#[inline(always)]
 pub unsafe extern "C" fn rust_gc_marker_visit_ephemeron_without_pinning(
     marker: *mut Marker,
     key: *const c_void,
@@ -987,7 +1002,6 @@ pub unsafe extern "C" fn rust_gc_marker_visit_ephemeron_without_pinning(
 }
 
 /// Has the threads that help mark give back the memory they no longer use, see Pool::release_unused_memory().
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_gc_marker_release_unused_helper_memory() {
     abort_on_panic(|| {
         if let Some(pool) = Pool::the() {
@@ -1005,7 +1019,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// # Safety
 ///
 /// The request must be valid as its fields describe. Nothing else may use the heaps until this returns.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_gc_marker_mark(request: *mut MarkRequest) {
     abort_on_panic(|| {
         // SAFETY: The caller passes a valid request.
@@ -1058,7 +1071,7 @@ fn mark(request: &mut MarkRequest, heaps: &[*const c_void], roots: &[*const c_vo
         owner_wakeup: Condvar::new(),
         parked_helpers: AtomicUsize::new(0),
         owner_parked: AtomicBool::new(false),
-        round_done: Barrier::new(marker_count),
+        round_done: Barrier::new(marker_count, &ROUND_SITE),
         another_round: AtomicBool::new(false),
         context: request.context,
         create_visitor: request.create_visitor,

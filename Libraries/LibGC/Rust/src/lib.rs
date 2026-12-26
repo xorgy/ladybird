@@ -23,8 +23,11 @@ mod compaction;
 mod evacuation;
 mod identity_hash;
 mod marker;
+mod marker_choice;
+mod marker_invited;
 mod os;
 mod pool;
+mod pool_invited;
 mod sanitizer;
 
 pub use allocator::{
@@ -53,9 +56,10 @@ pub use identity_hash::{
     IDENTITY_HASH_HASHED, IDENTITY_HASH_MOVED, IDENTITY_HASH_STATE_OFFSET, IdentityHashes, rust_gc_cell_identity_hash,
     rust_gc_identity_hashes_destroy,
 };
-pub use marker::{
-    MarkRequest, Marker, MarkerLayout, rust_gc_marker_mark, rust_gc_marker_pin_cell,
-    rust_gc_marker_release_unused_helper_memory, rust_gc_marker_visit_cell, rust_gc_marker_visit_ephemeron,
-    rust_gc_marker_visit_ephemeron_without_pinning, rust_gc_marker_visit_interior_pointer, rust_gc_marker_visit_member,
-    rust_gc_marker_visit_owned_values, rust_gc_marker_visit_self_pointer, rust_gc_marker_visit_values,
+pub use marker::{MarkRequest, Marker, MarkerLayout};
+pub use marker_choice::{
+    rust_gc_marker_mark, rust_gc_marker_pin_cell, rust_gc_marker_release_unused_helper_memory,
+    rust_gc_marker_visit_cell, rust_gc_marker_visit_ephemeron, rust_gc_marker_visit_ephemeron_without_pinning,
+    rust_gc_marker_visit_interior_pointer, rust_gc_marker_visit_member, rust_gc_marker_visit_owned_values,
+    rust_gc_marker_visit_self_pointer, rust_gc_marker_visit_values,
 };

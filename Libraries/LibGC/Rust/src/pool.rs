@@ -10,9 +10,14 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use ak::long_wait::{LongWait, Site};
+
 /// The most threads that mark a heap, the thread that owns it included, unless LIBGC_MARKER_THREADS asks for another
 /// number. Marking is bound by memory accesses, so more threads than this gain little.
 const DEFAULT_MAX_THREADS: usize = 8;
+
+/// Where the thread that collects waits for the helpers to be done.
+static HELPERS_SITE: Site = Site::new("gc-helpers");
 
 /// The threads that mark a heap, the thread that owns it included.
 pub(crate) fn thread_count() -> usize {
@@ -190,8 +195,11 @@ impl PoolGuard {
         }
         owner();
         let mut state = lock(&pool.state);
+        let mut long_wait = LongWait::new(&HELPERS_SITE);
         while state.helpers_left > 0 {
-            state = pool.helpers_done.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = long_wait.wait(&pool.helpers_done, state, |state| {
+                format!("LEFT={} OF={}", state.helpers_left, pool.helper_count())
+            });
         }
         state.task = None;
     }
