@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use libcompositing_rust::display_list::canvas_2d_recorder::{
     AlphaType, ColorSpace, PendingBatch, Transport, is_valid_canvas_2d_size,
@@ -27,6 +28,7 @@ use libweb_rust::compositor::connection::CompositorConnection;
 
 use crate::compositor_connection::SharedBuffer;
 
+use super::readback_waits::ReadbackWaits;
 use super::stream::{Canvas2DStream, flush, shared_stream};
 
 unsafe extern "C" {
@@ -34,6 +36,8 @@ unsafe extern "C" {
     fn web_canvas_2d_video_frame_hold_unref(hold: *mut c_void);
     fn web_canvas_2d_video_frame_hold_note_sent_to_compositor(hold: *mut c_void);
 }
+
+static READBACK_WAITS: ReadbackWaits = ReadbackWaits::new();
 
 struct ReservedCanvasIds {
     connection_serial: u64,
@@ -81,13 +85,18 @@ fn read_back_pixels(
         .checked_mul(usize::try_from(rect.height).ok()?)?
         .checked_mul(4)?;
     let pixels = SharedBuffer::create(size)?;
+    let asked_at = Instant::now();
     let response = connection.request(ReadBackCanvas2dPixels {
         canvas_id,
         rect,
         alpha_type,
         color_space: color_space.into(),
         pixels: pixels.for_message(),
-    })?;
+    });
+    if let Some(line) = READBACK_WAITS.count(asked_at.elapsed()) {
+        ak::format::write_debug_line(format_args!("{line}"));
+    }
+    let response = response?;
     let IntSize { width, height } = response.size;
     if width <= 0 || height <= 0 {
         return None;

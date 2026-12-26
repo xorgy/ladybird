@@ -8,6 +8,7 @@
 //! through, and the shared memory that they carry.
 
 use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpace};
 use libcompositing_rust::display_list::commands::{CanvasId, ImageFrameResourceId, VideoSinkHandle};
@@ -95,6 +96,15 @@ impl RemoteContext {
             antialias: creation.antialias,
         })?;
         if !response.success {
+            // A page that is refused falls back to something slower or to nothing, and says so nowhere.
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let count = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                let (pid, version) = (std::process::id(), if creation.webgl2 { 2 } else { 1 });
+                ak::format::write_debug_line(format_args!(
+                    "LBLOAD WEBGL DENIED PID={pid} N={count} VERSION={version}"
+                ));
+            }
             return None;
         }
         context.canvas_id.set(Some(response.canvas_id));
