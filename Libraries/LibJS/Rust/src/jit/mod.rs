@@ -231,8 +231,11 @@ impl JitState {
         ladybird_gc_lints,
         expect(gc_container_on_stack, reason = "the VM makes its JIT state before its heap")
     )]
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
         translate::RegisterDump::assert_layout();
+        if options.enabled && !executable_memory::is_available(options.code_memory as usize * 1024 * 1024) {
+            options.enabled = false;
+        }
         let warming_up_dispatch_table = options
             .collects_feedback()
             .then(dispatch_tables::warming_up_dispatch_table);
@@ -525,10 +528,15 @@ impl JitState {
                 let allocator = Rc::new(RefCell::new(CodeAllocator::default()));
                 #[cfg(not(windows))]
                 let allocator = Rc::clone(&self.code_allocator);
-                let memory =
-                    ExecutableMemory::allocate(&allocator, &[&code[..]], &["entry trampoline"], self.options.perf_map)
+                let allocate = |allocator: &Rc<RefCell<CodeAllocator>>| {
+                    ExecutableMemory::allocate(allocator, &[&code[..]], &["entry trampoline"], self.options.perf_map)
                         .pop()
-                        .expect("one code was allocated");
+                        .flatten()
+                };
+                // NB: Code of this VM is about to run, and other VMs may have taken all the memory for code meanwhile.
+                let memory = allocate(&allocator)
+                    .or_else(|| allocate(&Rc::new(RefCell::new(CodeAllocator::without_limit()))))
+                    .expect("mapping JIT code memory failed");
                 // SAFETY: The code is the entry trampoline, with its calling convention.
                 let trampoline = unsafe { core::mem::transmute::<*const u8, EntryTrampoline>(memory.address()) };
                 (memory, trampoline)
@@ -549,6 +557,7 @@ impl JitState {
                     self.options.perf_map,
                 )
                 .pop()
+                .flatten()
             })
             .as_ref()
             .map_or(0, |memory| memory.address() as u64)
@@ -567,6 +576,7 @@ impl JitState {
                     self.options.perf_map,
                 )
                 .pop()
+                .flatten()
             })
             .as_ref()
             .map_or(0, |memory| memory.address() as u64)

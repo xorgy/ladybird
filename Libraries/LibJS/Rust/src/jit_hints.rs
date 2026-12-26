@@ -374,6 +374,8 @@ pub enum RefusalReason {
     DiscardLimit,
     /// The table of JIT entries of the process is full.
     NoEntrySlot,
+    /// There was no memory for its code.
+    NoMemoryForCode,
     /// It is the top-level code of a script or of a module, which ran to its end.
     TopLevelCodeFinished,
     /// It was refused while frames still ran its discarded code, for one of the reasons above that does not persist.
@@ -391,6 +393,7 @@ impl RefusalReason {
             Self::CompileTooLarge
             | Self::DiscardLimit
             | Self::NoEntrySlot
+            | Self::NoMemoryForCode
             | Self::TopLevelCodeFinished
             | Self::RefusedWhileDiscarding
             | Self::Requested => false,

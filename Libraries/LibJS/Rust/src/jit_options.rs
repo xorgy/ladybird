@@ -33,6 +33,9 @@ pub struct Options {
     /// `compile_thread_count()`).
     pub compile_threads: u32,
 
+    /// How many MiB of memory the process may map for code. Functions whose code finds no room stay in the interpreter.
+    pub code_memory: u32,
+
     /// How many function entries a call from compiled code into a function the interpreter runs costs that function's
     /// tier-up budget: code hot enough to be compiled calls it, so it is likely to be hot as well. 1 counts such calls
     /// like any other.
@@ -114,6 +117,8 @@ impl Default for Options {
             warmup: 8,
             sync: false,
             compile_threads: 0,
+            // NB: As much as V8 reserves on x86-64.
+            code_memory: 128,
             callee_boost: 16,
             help: false,
             dump_ir: false,
@@ -208,6 +213,14 @@ const DEFINITIONS: &[Definition] = &[
             bare: None,
         },
         description: "How many threads compile hot functions; 0 starts one per processor core but one.",
+    },
+    Definition {
+        name: "code-memory",
+        setting: Setting::Number {
+            field: |options| &mut options.code_memory,
+            bare: None,
+        },
+        description: "How many MiB of memory the process may map for code; functions without room are not compiled.",
     },
     Definition {
         name: "callee-boost",
@@ -505,7 +518,7 @@ mod tests {
     #[test]
     fn every_option_parses() {
         let options = Options::parse(
-            "threshold=1,warmup=2,sync,compile-threads=9,callee-boost=5,inline-budget=3,inline-max-size=4,inline-depth=0,no-hints,dump-ir,dump-passes,dump-asm,\
+            "threshold=1,warmup=2,sync,compile-threads=9,code-memory=32,callee-boost=5,inline-budget=3,inline-max-size=4,inline-depth=0,no-hints,dump-ir,dump-passes,dump-asm,\
              dump-feedback,verify-ir,log-exits,hint-stats,perf-map,coverage=/tmp/coverage,seed=18446744073709551615,\
              stress-exits=6,stress-osr,stress-registers,random-thresholds,stress-install,stress-invalidate=7,help",
         )
@@ -516,6 +529,7 @@ mod tests {
             warmup: 2,
             sync: true,
             compile_threads: 9,
+            code_memory: 32,
             callee_boost: 5,
             help: true,
             dump_ir: true,
@@ -607,7 +621,7 @@ mod tests {
             assert!(help.contains(&definition.syntax()), "{}", definition.name);
         }
         assert!(help.ends_with(
-            "In effect: LIBJS_JIT=on,threshold=50,warmup=8,compile-threads=0,callee-boost=16,inline-budget=250,inline-max-size=30,inline-depth=5,\
+            "In effect: LIBJS_JIT=on,threshold=50,warmup=8,compile-threads=0,code-memory=128,callee-boost=16,inline-budget=250,inline-max-size=30,inline-depth=5,\
              seed=1,stress-exits=0,stress-invalidate=0\n"
         ));
     }

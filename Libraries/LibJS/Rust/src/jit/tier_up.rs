@@ -443,12 +443,28 @@ fn install(
 
 type SnapshotExecutables = Vec<SnapshotExecutable>;
 
-/// Finishes a compile whose code, if it should be installed, is in `memory`.
+/// Where the code of a finished compile goes.
+enum Placement {
+    /// The code is in this memory.
+    Installed(ExecutableMemory),
+    /// The code was to be installed, but there was no memory for it.
+    NoMemory,
+    /// The code is not to be installed (see `should_install()`).
+    Dropped,
+}
+
+impl Placement {
+    fn in_memory(memory: Option<ExecutableMemory>) -> Self {
+        memory.map_or(Self::NoMemory, Self::Installed)
+    }
+}
+
+/// Finishes a compile whose code went to `placement`.
 fn finish_compile(
     vm: &Vm,
     executable: Gc<Executable>,
     result: CompileResult,
-    memory: Option<ExecutableMemory>,
+    placement: Placement,
     snapshot_executables: SnapshotExecutables,
     sample_slots: SampleSlots,
     defer_gc: &DeferGc<'_>,
@@ -487,8 +503,8 @@ fn finish_compile(
     if let Some(dump) = compiled.dump() {
         ak::warnln!("JIT code for {}:\n{dump}", super::describe_executable(&executable));
     }
-    if let Some(memory) = memory {
-        install(
+    match placement {
+        Placement::Installed(memory) => install(
             vm,
             executable,
             compiled,
@@ -496,7 +512,13 @@ fn finish_compile(
             snapshot_executables,
             sample_slots,
             defer_gc,
-        );
+        ),
+        // NB: Compiling it again would only find no memory again.
+        Placement::NoMemory => {
+            refuse_jit_compile(vm, &executable, RefusalReason::NoMemoryForCode);
+            return;
+        }
+        Placement::Dropped => {}
     }
     if executable.jit_compile_state() != CompileState::Installed {
         executable.set_jit_compile_state(CompileState::None);
@@ -533,23 +555,27 @@ fn compile(vm: &Vm, executable: Gc<Executable>, target: CompileTarget, osr_pc: O
         // NB: Nothing collects garbage while compiling on this thread, so the snapshot's cells stay alive.
         let result = super::compile_queue::compile(&snapshot);
         super::compile_queue::give_back_snapshot(snapshot);
-        let memory = should_install(vm, &result).then(|| {
+        let placement = if should_install(vm, &result) {
             let code = &result.as_ref().expect("the compile succeeded").code;
             let name = super::describe_executable(&executable);
-            ExecutableMemory::allocate(
-                vm.jit.code_allocator(),
-                &[&code[..]],
-                &[name.as_str()],
-                vm.jit.options.perf_map,
+            Placement::in_memory(
+                ExecutableMemory::allocate(
+                    vm.jit.code_allocator(),
+                    &[&code[..]],
+                    &[name.as_str()],
+                    vm.jit.options.perf_map,
+                )
+                .pop()
+                .flatten(),
             )
-            .pop()
-            .expect("one code was allocated")
-        });
+        } else {
+            Placement::Dropped
+        };
         finish_compile(
             vm,
             executable,
             result,
-            memory,
+            placement,
             snapshot_executables.into_inner(),
             sample_slots.into_inner(),
             &defer_gc,
@@ -687,12 +713,16 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
         ExecutableMemory::allocate(vm.jit.code_allocator(), &codes, &name_views, vm.jit.options.perf_map).into_iter();
 
     for ((job, result), install) in finished.into_iter().zip(verdicts) {
-        let memory = install.then(|| memories.next().expect("there is memory for each installed code"));
+        let placement = if install {
+            Placement::in_memory(memories.next().expect("each code to install was asked room for"))
+        } else {
+            Placement::Dropped
+        };
         finish_compile(
             vm,
             job.executable,
             result,
-            memory,
+            placement,
             job.snapshot_executables,
             job.sample_slots,
             defer_gc,

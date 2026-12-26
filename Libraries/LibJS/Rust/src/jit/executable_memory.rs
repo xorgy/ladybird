@@ -12,6 +12,9 @@
 //! the process has threads, keeps every thread from writing them except the one writing code, while it writes. On
 //! macOS, chunks are MAP_JIT mappings whose write protection is toggled per thread instead.
 //!
+//! What a process maps for code is bounded. Code that finds no room is not installed, and its function goes on in the
+//! interpreter.
+//!
 //! On Windows, chunks are only reserved, and pages get committed when code is first written to them, writable and
 //! executable. Windows has nothing that keeps all threads but one from writing a page, and changing the protection of
 //! pages around every write takes two system calls that each interrupt every processor the process runs on, which
@@ -22,6 +25,7 @@
 //! pages that hold other installed code is safe.
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::rc::Rc;
 
 use libjs_jit::artifact::Patch;
@@ -30,6 +34,31 @@ use libjs_jit::artifact::Patch;
 use ak::windows_code_memory;
 
 const CHUNK_SIZE: usize = 1024 * 1024;
+
+/// The most memory that the process maps for code, which every VM of it sets to the same.
+static MOST_BYTES_OF_PROCESS: AtomicUsize = AtomicUsize::new(0);
+
+static BYTES_OF_PROCESS: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells that there was no memory for code, each time that this has happened twice as often.
+fn note_refusal(reason: &str, size: usize) {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    let count = REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        ak::warnln!(
+            "LBJIT REFUSED N={count} PID={} REASON={reason} BYTES={size} MAPPED={}",
+            std::process::id(),
+            BYTES_OF_PROCESS.load(Ordering::Relaxed)
+        );
+    }
+}
+
+/// Whether this process may map memory that generated code can be written to and run in, up to `most_bytes` of it.
+pub fn is_available(most_bytes: usize) -> bool {
+    MOST_BYTES_OF_PROCESS.store(most_bytes, Ordering::Relaxed);
+    Chunk::map(page_size(), most_bytes).is_some()
+}
+
 const ALLOCATION_ALIGNMENT: usize = 64;
 
 /// How much of the start of a chunk holds no code.
@@ -115,7 +144,7 @@ mod protection_key {
     /// Allows (or forbids again) the running thread to write memory with the key.
     pub fn set_writable(key: libc::c_int, writable: bool) {
         let rights = if writable { 0 } else { PKEY_DISABLE_WRITE };
-        // SAFETY: The key was allocated by allocate_key().
+        // SAFETY: The key was allocated by pkey_alloc().
         let result = unsafe { pkey_set(key, rights) };
         assert_eq!(result, 0, "pkey_set() failed");
     }
@@ -127,9 +156,9 @@ unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut libc::c_void, length: libc::size_t);
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_arch = "x86_64")))]
 unsafe extern "C" {
-    /// The compiler runtime's instruction cache flush (a no-op on x86-64).
+    /// The compiler runtime's instruction cache flush.
     fn __clear_cache(start: *mut libc::c_char, end: *mut libc::c_char);
 }
 
@@ -144,7 +173,25 @@ struct Chunk {
 }
 
 impl Chunk {
-    fn map(size: usize) -> Self {
+    /// Maps a chunk, unless the process then had mapped more than `most_bytes`, or the system has no memory for it.
+    fn map(size: usize, most_bytes: usize) -> Option<Self> {
+        let fits = |mapped: usize| mapped.checked_add(size).filter(|&mapped| mapped <= most_bytes);
+        if BYTES_OF_PROCESS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, fits)
+            .is_err()
+        {
+            note_refusal("limit", size);
+            return None;
+        }
+        let chunk = Self::map_from_system(size);
+        if chunk.is_none() {
+            BYTES_OF_PROCESS.fetch_sub(size, Ordering::Relaxed);
+            note_refusal("system", size);
+        }
+        chunk
+    }
+
+    fn map_from_system(size: usize) -> Option<Self> {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: An anonymous mapping has no preconditions.
@@ -158,17 +205,18 @@ impl Chunk {
                     0,
                 )
             };
-            assert!(chunk != libc::MAP_FAILED, "mapping JIT code memory failed");
-            Self {
+            (chunk != libc::MAP_FAILED).then(|| Self {
                 start: chunk.cast(),
                 size,
                 has_protection_key: false,
-            }
+            })
         }
         #[cfg(windows)]
         {
             let chunk = windows_code_memory::reserve(size);
-            assert!(!chunk.is_null(), "reserving JIT code memory failed");
+            if chunk.is_null() {
+                return None;
+            }
             // NB: The range starts at the chunk's first code, whose prologue the unwind info then describes (see
             //     `JitState::entry_trampoline()`).
             let unwind_range = windows_code_memory::CodeRange {
@@ -179,12 +227,12 @@ impl Chunk {
             // SAFETY: The chunk was just reserved, so it has no unwind info yet and no code runs in it.
             let added = unsafe { windows_code_memory::add_unwind_info(chunk, &[unwind_range]) };
             assert!(added, "registering the unwind info of JIT code failed");
-            Self {
+            Some(Self {
                 start: chunk,
                 size,
                 has_protection_key: false,
                 committed_pages: RefCell::new(vec![0; size.div_ceil(page_size()).div_ceil(64)]),
-            }
+            })
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
@@ -199,7 +247,9 @@ impl Chunk {
                     0,
                 )
             };
-            assert!(chunk != libc::MAP_FAILED, "mapping JIT code memory failed");
+            if chunk == libc::MAP_FAILED {
+                return None;
+            }
             #[allow(unused_mut)]
             let mut has_protection_key = false;
             // NB: With a protection key, the pages can be writable without any thread being able to write them, which
@@ -216,11 +266,11 @@ impl Chunk {
                     )
                 } == 0;
             }
-            Self {
+            Some(Self {
                 start: chunk.cast(),
                 size,
                 has_protection_key,
-            }
+            })
         }
     }
 
@@ -345,6 +395,7 @@ impl Drop for Chunk {
             windows_code_memory::delete_unwind_info(self.start);
             windows_code_memory::release(self.start);
         }
+        BYTES_OF_PROCESS.fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
@@ -415,6 +466,7 @@ fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
         // SAFETY: As above.
         let result = unsafe { libc::mprotect(pages, page_end - page_start, libc::PROT_READ | libc::PROT_EXEC) };
         assert_eq!(result, 0, "making JIT code executable failed");
+        #[cfg(not(target_arch = "x86_64"))]
         for write in writes {
             // SAFETY: The destination holds the code that was just written.
             unsafe { __clear_cache(write.destination.cast(), write.destination.add(write.code.len()).cast()) };
@@ -466,10 +518,19 @@ impl FreeBlock {
 pub struct CodeAllocator {
     free_blocks: Vec<FreeBlock>,
     chunks: Vec<Chunk>,
+    has_no_limit: bool,
 }
 
 impl CodeAllocator {
-    fn allocate(&mut self, size: usize) -> *mut u8 {
+    /// For code that has to have room, whatever the process mapped already.
+    pub fn without_limit() -> Self {
+        Self {
+            has_no_limit: true,
+            ..Self::default()
+        }
+    }
+
+    fn allocate(&mut self, size: usize) -> Option<*mut u8> {
         let size = align_up(size, ALLOCATION_ALIGNMENT);
         if let Some(index) = self.free_blocks.iter().position(|block| block.size >= size) {
             let block = &mut self.free_blocks[index];
@@ -481,17 +542,25 @@ impl CodeAllocator {
                 self.free_blocks.remove(index);
             }
             self.chunks[chunk].reuse_pages(address, size);
-            return address;
+            return Some(address);
         }
 
-        let chunk = Chunk::map(CHUNK_SIZE.max(align_up(CHUNK_HEADER_SIZE + size, page_size())));
+        let most_bytes = if self.has_no_limit {
+            usize::MAX
+        } else {
+            MOST_BYTES_OF_PROCESS.load(Ordering::Relaxed)
+        };
+        let chunk = Chunk::map(
+            CHUNK_SIZE.max(align_up(CHUNK_HEADER_SIZE + size, page_size())),
+            most_bytes,
+        )?;
         let start = chunk.start.wrapping_add(CHUNK_HEADER_SIZE);
         let code_size = chunk.size - CHUNK_HEADER_SIZE;
         self.chunks.push(chunk);
         if code_size > size {
             self.free(start.wrapping_add(size), code_size - size);
         }
-        start
+        Some(start)
     }
 
     fn free_code(&mut self, start: *mut u8, size: usize) {
@@ -559,23 +628,24 @@ pub struct ExecutableMemory {
 
 impl ExecutableMemory {
     /// Copies each code into newly allocated executable memory. Pages that more than one of them go to are made
-    /// writable only once. The names describe the codes in /tmp/perf-<pid>.map when `perf_map` is set.
+    /// writable only once. The names describe the codes in /tmp/perf-<pid>.map when `perf_map` is set. There is none for
+    /// a code that found no room.
     pub fn allocate(
         allocator: &Rc<RefCell<CodeAllocator>>,
         codes: &[&[u8]],
         names: &[&str],
         perf_map: bool,
-    ) -> Vec<ExecutableMemory> {
+    ) -> Vec<Option<ExecutableMemory>> {
         assert_eq!(codes.len(), names.len());
-        let memories: Vec<ExecutableMemory> = codes
+        let memories: Vec<Option<ExecutableMemory>> = codes
             .iter()
             .map(|code| {
                 assert!(!code.is_empty());
-                ExecutableMemory {
-                    address: allocator.borrow_mut().allocate(code.len()),
+                Some(ExecutableMemory {
+                    address: allocator.borrow_mut().allocate(code.len())?,
                     size: code.len(),
                     allocator: Rc::clone(allocator),
-                }
+                })
             })
             .collect();
 
@@ -584,6 +654,7 @@ impl ExecutableMemory {
         let mut writes: Vec<(usize, CodeWrite<'_>)> = memories
             .iter()
             .zip(codes)
+            .filter_map(|(memory, code)| Some((memory.as_ref()?, code)))
             .map(|(memory, code)| {
                 let chunk = allocator.borrow().chunk_index_of(memory.address);
                 (
@@ -613,6 +684,9 @@ impl ExecutableMemory {
 
         if perf_map {
             for (memory, name) in memories.iter().zip(names) {
+                let Some(memory) = memory else {
+                    continue;
+                };
                 write_perf_map_entry(memory.address, memory.size, name);
             }
         }
