@@ -1,0 +1,17 @@
+nothing plays: 0/1
+playing: 10/1
+paused, at once: 0/1
+playing again: 10/1
+half as fast again: 15/1
+as fast as before: 10/1
+out of view: 0/1
+in view: 10/1
+invisible: 0/1
+visible: 10/1
+beside a small one of another rate: 10/1
+beside a large one of another rate: 0/1
+only the other: 25/1
+the other is gone: 10/1
+hidden: 0/1
+visible again: 10/1
+unloaded: 0/1

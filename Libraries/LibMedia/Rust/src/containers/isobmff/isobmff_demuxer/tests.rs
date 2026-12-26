@@ -12,8 +12,8 @@ use crate::color::coding_independent_code_points::{
 };
 use crate::color::color_metadata::{ContentLightLevelInformation, MasteringDisplayColorVolume};
 use crate::containers::isobmff::boxes::{
-    Movie, SAMPLE_IS_NON_SYNC_SAMPLE, TrackFragmentContext, TrackFragmentContexts, TrackFragmentSampleDefaults,
-    track_from_track_entry,
+    Movie, SAMPLE_IS_NON_SYNC_SAMPLE, SampleTables, TrackEntry, TrackFragmentContext, TrackFragmentContexts,
+    TrackFragmentSampleDefaults, track_from_track_entry,
 };
 use crate::containers::isobmff::fragment_sample_iterator::FragmentSampleIterator;
 use crate::containers::isobmff::reader::{IsTopLevel, Reader};
@@ -21,6 +21,7 @@ use crate::containers::isobmff::sample_iterator::{SampleIterator, SampleTableIte
 use crate::containers::isobmff::streamer::Streamer;
 use crate::decoder_error::{DecoderErrorCategory, DecoderErrorOr};
 use crate::demuxer::{Demuxer, DemuxerSeekOptions, DemuxerSeekResult, DemuxerTrackReader};
+use crate::frame_rate::FrameRate;
 use crate::incrementally_populated_stream::IncrementallyPopulatedStream;
 use crate::limits::{MAX_CODEC_CONFIGURATION_SIZE, MAX_METADATA_STRING_SIZE};
 use crate::media_stream::{Availability, MediaStream, MediaStreamCursor, ReadBlocked};
@@ -154,6 +155,15 @@ fn append_minimal_track(
     finish_box(bytes, media_information);
     finish_box(bytes, media);
     finish_box(bytes, track);
+}
+
+fn video_frame_rate_of(demuxer: &Arc<dyn Demuxer>) -> Option<FrameRate> {
+    demuxer
+        .get_preferred_track_for_type(TrackType::Video)
+        .unwrap()
+        .unwrap()
+        .video_data()
+        .frame_rate
 }
 
 fn append_movie_extends_box(bytes: &mut Vec<u8>) {
@@ -2371,4 +2381,39 @@ fn avc_mp4_demuxes_to_the_reference_values() {
     assert_eq!(ranges.size(), 1);
     assert_eq!(ranges[0].start, Duration::zero());
     assert_eq!(ranges[0].end, Duration::from_nanoseconds(200_000_000));
+}
+
+#[test]
+fn tracks_state_the_rate_of_their_samples() {
+    for (path, numerator) in [("./avc.mp4", 25), ("./hevc_10bit.mp4", 30)] {
+        let demuxer = create_demuxer(IncrementallyPopulatedStream::create_from_data(&read_test_file(path)));
+        assert_eq!(
+            video_frame_rate_of(&demuxer),
+            Some(FrameRate {
+                numerator,
+                denominator: 1
+            }),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_fragmented_track_states_the_rate_of_its_default_duration() {
+    let mut entry = TrackEntry::default();
+    entry.timescale = 24000;
+    entry.fragment_defaults.sample_duration = 1001;
+    let expected = Some(FrameRate {
+        numerator: 24000,
+        denominator: 1001,
+    });
+    assert_eq!(entry.frame_rate(), expected);
+    // Its own sample table is there, with nothing in it.
+    entry.sample_tables = Arc::new(SampleTables {
+        time_to_sample: Some(Vec::new()),
+        ..Default::default()
+    });
+    assert_eq!(entry.frame_rate(), expected);
+    entry.fragment_defaults.sample_duration = 0;
+    assert_eq!(entry.frame_rate(), None);
 }

@@ -9,6 +9,7 @@ use crate::codec_parameters::ParsedCodec;
 use crate::color::coding_independent_code_points::CodingIndependentCodePoints;
 use crate::color::color_metadata::{ColorMetadata, ContentLightLevelInformation, MasteringDisplayColorVolume};
 use crate::containers::isobmff::box_types::FourCC;
+use crate::frame_rate::FrameRate;
 use crate::insertion_ordered_map::InsertionOrderedMap;
 use crate::track::{AudioData, Kind, Track, VideoData};
 use crate::track_type::TrackType;
@@ -205,6 +206,21 @@ impl TrackEntry {
         }
         self.sample_entries
             .get(sample_description_index.wrapping_sub(1) as usize)
+    }
+
+    /// The constant rate of the samples: from the sample table, or for a fragmented movie from the duration that its
+    /// fragments' samples have unless they say otherwise.
+    pub fn frame_rate(&self) -> Option<FrameRate> {
+        match self.sample_tables.time_to_sample.as_deref() {
+            Some([]) | None => FrameRate::from_exact_frame_duration(
+                u64::from(self.fragment_defaults.sample_duration),
+                u64::from(self.timescale),
+            ),
+            Some(entries) => FrameRate::from_frame_durations(
+                entries.iter().map(|entry| (entry.sample_count, entry.sample_delta)),
+                self.timescale,
+            ),
+        }
     }
 
     pub fn default_sample_entry(&self) -> Option<&SampleEntry> {
@@ -490,6 +506,7 @@ pub fn track_from_track_entry(track_entry: &TrackEntry, is_first_of_type: bool) 
                 content_light_level_information: video.content_light_level_information,
                 maximum_scene_luminance: None,
             },
+            frame_rate: track_entry.frame_rate(),
         });
     } else if track.r#type() == TrackType::Audio
         && let Some(audio) = &sample_entry.audio

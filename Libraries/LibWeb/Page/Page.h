@@ -95,6 +95,7 @@
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
 #include <LibWebCommon/IndexedDB/TransactionChanges.h>
 #include <LibWebCommon/Page/CompositorContextId.h>
+#include <LibWebCommon/Page/ContentFrameRate.h>
 #include <LibWebCommon/Page/ContextMenuForInputEventsTarget.h>
 #include <LibWebCommon/Page/EventResult.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -171,6 +172,11 @@ public:
     void acquire_screen_wake_lock();
     void release_screen_wake_lock();
     bool is_screen_wake_lock_active() const { return m_active_screen_wake_lock_count > 0; }
+
+    // A video began, ended, paused or changed: the rate is worked out anew at the next rendering update, which knows what
+    // is visible, or gone at once if no video moves anymore.
+    void content_frame_rate_inputs_changed();
+    ContentFrameRate content_frame_rate() const { return m_content_frame_rate; }
     bool has_compositor_host() const;
     void ensure_compositor_host();
     void retire_page_compositor_context(OwnPtr<Compositor::CompositorContextHandle>);
@@ -692,7 +698,11 @@ private:
     Optional<ContextMenuRequest> m_context_menu_request;
     InputTraceRecorder m_input_trace;
 
+    void update_content_frame_rate(ReadonlySpan<GC::Root<DOM::Document>> laid_out_documents);
+    void set_content_frame_rate(ContentFrameRate);
+
     size_t m_active_screen_wake_lock_count { 0 };
+    ContentFrameRate m_content_frame_rate;
 
     Optional<Utf16String> m_user_style_sheet_source;
 
@@ -1002,6 +1012,7 @@ public:
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest);
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&, MonotonicTime captured_at)>);
     virtual void page_did_change_screen_wake_lock_state(ScreenWakeLockState) { }
+    virtual void page_did_change_content_frame_rate(ContentFrameRate) { }
 
     virtual void page_did_start_using_gamepads() { }
     virtual void page_did_play_gamepad_effect([[maybe_unused]] Gamepad::GamepadHandle handle, Gamepad::GamepadEffect const&) { }

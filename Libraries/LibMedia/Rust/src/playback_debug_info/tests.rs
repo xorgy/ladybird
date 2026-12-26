@@ -151,6 +151,7 @@ fn video_track() -> Track {
         pixel_width: 640,
         pixel_height: 360,
         color_metadata: ColorMetadata::default(),
+        frame_rate: None,
     });
     track
 }
@@ -165,6 +166,8 @@ fn video_track_bytes(r#type: u8) -> Vec<u8> {
     bytes.extend_from_slice(&360u64.to_ne_bytes());
     // Unspecified cicp, then no mastering display color volume, content light level or maximum scene luminance.
     bytes.extend_from_slice(&[2, 2, 2, 2, 0, 0, 0]);
+    // No frame rate.
+    bytes.extend_from_slice(&[0; 8]);
     bytes
 }
 

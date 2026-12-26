@@ -8,6 +8,7 @@
 use super::*;
 use crate::containers::matroska::document::{AudioTrack, VideoTrack};
 use crate::frame_flags::has_flag;
+use crate::frame_rate::FrameRate;
 use crate::incrementally_populated_stream::IncrementallyPopulatedStream;
 use crate::test_support::read_test_file;
 use crate::test_support::streams::TransientlyAbortingStream;
@@ -382,4 +383,34 @@ fn vp9_in_webm_demuxes_and_seeks_to_the_reference_values() {
             .unwrap(),
         DemuxerSeekResult::KeptCurrentPosition
     );
+}
+
+#[test]
+fn tracks_state_the_rate_of_their_default_duration() {
+    let rate = |numerator, denominator| Some(FrameRate { numerator, denominator });
+    let rate_of = |default_duration: u64| {
+        let mut track_entry = TrackEntry::default();
+        track_entry.set_track_type(MatroskaTrackType::Video);
+        track_entry.set_video_track(VideoTrack::default());
+        track_entry.set_default_duration(default_duration);
+        track_from_track_entry(&track_entry, true).video_data().frame_rate
+    };
+    assert_eq!(rate_of(41_708_333), rate(24000, 1001));
+    assert_eq!(rate_of(41_666_666), rate(24, 1));
+    assert_eq!(rate_of(0), None);
+    for (path, expected) in [
+        ("./avc_in_matroska.mkv", rate(25, 1)),
+        ("./vp9_in_webm.webm", rate(25, 1)),
+        ("./big_buck_bunny_5s.webm", rate(60, 1)),
+        // 16 ms, which is no usual rate, and not what its frames keep.
+        ("./vfr.mkv", None),
+    ] {
+        let stream = IncrementallyPopulatedStream::create_from_data(&read_test_file(path));
+        let track = create_demuxer(stream)
+            .unwrap()
+            .get_preferred_track_for_type(TrackType::Video)
+            .unwrap()
+            .unwrap();
+        assert_eq!(track.video_data().frame_rate, expected, "{path}");
+    }
 }

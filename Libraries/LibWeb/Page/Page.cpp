@@ -134,6 +134,45 @@ void Page::release_screen_wake_lock()
         client().page_did_change_screen_wake_lock_state(ScreenWakeLockState::Released);
 }
 
+void Page::content_frame_rate_inputs_changed()
+{
+    bool any_moves = false;
+    for_each_media_element([&](auto& element) { any_moves |= HTML::shows_moving_video(element); });
+    if (any_moves)
+        client().request_frame();
+    else
+        set_content_frame_rate({});
+}
+
+// The rate of the video that is most of what moves in the page: the largest visible one, unless another that is not much
+// smaller has another rate, which could not be repeated evenly together with it.
+void Page::update_content_frame_rate(ReadonlySpan<GC::Root<DOM::Document>> laid_out_documents)
+{
+    static constexpr double much_smaller = 0.25;
+    Vector<HTML::ShownFrameRate, 4> videos;
+    HTML::ShownFrameRate largest;
+    for_each_media_element([&](auto& element) {
+        auto document_was_laid_out = any_of(laid_out_documents, [&](auto const& document) { return document.ptr() == &element.document(); });
+        auto shown = HTML::shown_frame_rate(element, document_was_laid_out ? HTML::DocumentWasLaidOut::Yes : HTML::DocumentWasLaidOut::No);
+        if (!shown.has_value())
+            return;
+        videos.append(*shown);
+        if (shown->area > largest.area)
+            largest = *shown;
+    });
+    if (any_of(videos, [&](auto const& video) { return video.rate != largest.rate && video.area > largest.area * much_smaller; }))
+        largest = {};
+    set_content_frame_rate(largest.rate.value_or({}));
+}
+
+void Page::set_content_frame_rate(ContentFrameRate rate)
+{
+    if (m_content_frame_rate == rate)
+        return;
+    m_content_frame_rate = rate;
+    client().page_did_change_content_frame_rate(rate);
+}
+
 bool Page::has_compositor_host() const
 {
     return m_client->compositor_host();
@@ -1622,6 +1661,7 @@ void Page::unregister_media_element(UniqueNodeID media_id)
         return candidate_id == media_id;
     });
     m_active_media_session_tracker->media_element_unregistered(media_id);
+    content_frame_rate_inputs_changed();
 }
 
 void Page::for_each_media_element(Function<void(HTML::HTMLMediaElement&)> const& callback)
@@ -1658,6 +1698,7 @@ void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Docu
         auto document_was_laid_out = any_of(laid_out_documents, [&](auto const& document) { return document.ptr() == &media_element.document(); });
         HTML::sync_video_sink_ticking(media_element, document_was_laid_out ? HTML::DocumentWasLaidOut::Yes : HTML::DocumentWasLaidOut::No);
     });
+    update_content_frame_rate(laid_out_documents);
 }
 
 void Page::hold_screenshot_until_finished(Compositing::ScreenshotRequestId request_id, Function<void(Page&)> name_frame_again)

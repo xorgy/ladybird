@@ -407,6 +407,7 @@ unsafe extern "C" {
     fn web_internals_toggle_media_context_menu_picture_in_picture(window: *mut c_void);
     fn web_internals_set_media_context_menu_playback_rate(window: *mut c_void, playback_rate: f64);
     fn web_internals_set_autoplay_policy(policy: usize);
+    fn web_internals_content_frame_rate(window: *mut c_void) -> usize;
     fn web_internals_picture_in_picture_window_state(window: *mut c_void) -> usize;
     safe fn web_internals_audio_capture_is_pending() -> bool;
     fn web_internals_media_element_is_fetching(element: *mut c_void) -> bool;
@@ -3195,6 +3196,11 @@ impl Internals {
         // SAFETY: The policy is lent for the call.
         unsafe { web_internals_set_autoplay_policy(policy.raw_identity()) };
         Ok(())
+    }
+
+    pub(crate) fn content_frame_rate(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        // SAFETY: The window is live, and the callee gives up the string.
+        Ok(unsafe { Utf16String::from_raw_owned(web_internals_content_frame_rate(self.window.as_ptr())) })
     }
 
     pub(crate) fn picture_in_picture_window_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {

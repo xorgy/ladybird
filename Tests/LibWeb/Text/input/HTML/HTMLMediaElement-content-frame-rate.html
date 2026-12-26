@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<div id="spacer"></div>
+<video id="video" width="320" height="240" muted loop></video>
+<video id="other" width="40" height="30" muted loop></video>
+<script>
+    const video = document.getElementById("video");
+    const other = document.getElementById("other");
+
+    // What is visible is known from the next rendering update on.
+    async function logRate(label) {
+        await animationFrame();
+        await animationFrame();
+        println(`${label}: ${internals.contentFrameRate}`);
+    }
+
+    async function play(element, source) {
+        element.src = `../../../Assets/${source}`;
+        const playing = new Promise(resolve => element.addEventListener("playing", resolve, { once: true }));
+        await element.play();
+        await playing;
+    }
+
+    promiseTest(async () => {
+        await logRate("nothing plays");
+        await play(video, "blue-with-second-in-gray-64x36.webm");
+        await logRate("playing");
+
+        video.pause();
+        println(`paused, at once: ${internals.contentFrameRate}`);
+        await video.play();
+        await logRate("playing again");
+
+        video.playbackRate = 1.5;
+        await logRate("half as fast again");
+        video.playbackRate = 1;
+        await logRate("as fast as before");
+
+        spacer.style.height = "5000px";
+        await logRate("out of view");
+        spacer.style.height = "0";
+        await logRate("in view");
+        video.style.visibility = "hidden";
+        await logRate("invisible");
+        video.style.visibility = "";
+        await logRate("visible");
+
+        await play(other, "test-webm.webm");
+        await logRate("beside a small one of another rate");
+        other.width = 320;
+        other.height = 240;
+        await logRate("beside a large one of another rate");
+        video.pause();
+        await logRate("only the other");
+        await video.play();
+        other.remove();
+        await logRate("the other is gone");
+
+        await setSystemVisibilityState("hidden");
+        println(`hidden: ${internals.contentFrameRate}`);
+        await setSystemVisibilityState("visible");
+        await logRate("visible again");
+
+        video.removeAttribute("src");
+        video.load();
+        println(`unloaded: ${internals.contentFrameRate}`);
+    });
+</script>

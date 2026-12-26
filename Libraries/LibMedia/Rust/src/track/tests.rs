@@ -60,6 +60,10 @@ fn video_track() -> Track {
             ),
             ..ColorMetadata::default()
         },
+        frame_rate: Some(FrameRate {
+            numerator: 24000,
+            denominator: 1001,
+        }),
     });
     track
 }
@@ -72,6 +76,8 @@ fn video_track_bytes() -> Vec<u8> {
     // cicp, then no mastering display color volume, content light level or maximum scene luminance.
     bytes.extend_from_slice(&[1, 1, 1, 1]);
     bytes.extend_from_slice(&[0, 0, 0]);
+    bytes.extend_from_slice(&24000u32.to_ne_bytes());
+    bytes.extend_from_slice(&1001u32.to_ne_bytes());
     bytes
 }
 
@@ -123,6 +129,23 @@ fn video_tracks_go_with_their_size_and_color_metadata() {
     let expected = video_track_bytes();
     assert_eq!(encode(&track), expected);
     assert_tracks_are_identical(&decode::<Track>(&expected).unwrap(), &track);
+}
+
+#[test]
+fn a_rate_with_a_zero_in_it_is_none() {
+    let mut track = video_track();
+    let expected = video_track_bytes();
+    let rate_at = expected.len() - 2 * size_of::<u32>();
+    track.set_video_data(VideoData {
+        frame_rate: None,
+        ..*track.video_data()
+    });
+    assert_eq!(encode(&track)[rate_at..], [0; 8]);
+    for zero_at in [rate_at, rate_at + 4] {
+        let mut bytes = expected.clone();
+        bytes[zero_at..zero_at + 4].fill(0);
+        assert_eq!(decode::<Track>(&bytes).unwrap().video_data().frame_rate, None);
+    }
 }
 
 #[test]
@@ -266,7 +289,8 @@ fn audio_tracks_with_an_invalid_channel_are_refused() {
 #[test]
 fn video_tracks_with_invalid_color_metadata_are_refused() {
     let mut bytes = video_track_bytes();
-    let length = bytes.len();
+    // The maximum scene luminance is the last before the frame rate.
+    let length = bytes.len() - 2 * size_of::<u32>();
     bytes.truncate(length - 1);
     bytes.push(1);
     bytes.extend_from_slice(&(-1.0f32).to_ne_bytes());

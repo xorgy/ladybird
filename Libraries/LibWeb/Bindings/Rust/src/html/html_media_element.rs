@@ -575,6 +575,18 @@ fn set_intrinsic_video_dimensions(this: &DomNode, track: &Track) {
     );
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_selected_video_rate(element: &NodeCell, numerator: &mut u32, denominator: &mut u32) -> bool {
+    let Some(track) = selected_video_track(&DomNode::from(element)) else {
+        return false;
+    };
+    if let Some(rate) = track.base().track_in_playback_manager().video_data().frame_rate {
+        *numerator = rate.numerator;
+        *denominator = rate.denominator;
+    }
+    true
+}
+
 fn set_video_dimensions_from_selected_video_track(element: &NodeCell) {
     let this = DomNode::from(element);
     if let Some(video_track) = selected_video_track(&this) {

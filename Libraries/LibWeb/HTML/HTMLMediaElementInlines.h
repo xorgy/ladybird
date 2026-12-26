@@ -23,6 +23,7 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWebCommon/HTML/CORSSettingAttribute.h>
+#include <LibWebCommon/Page/ContentFrameRate.h>
 
 namespace Web::HTML {
 
@@ -98,6 +99,13 @@ enum class DocumentWasLaidOut {
     No,
     Yes,
 };
+struct ShownFrameRate {
+    Optional<ContentFrameRate> rate;
+    double area { 0 };
+};
+bool shows_moving_video(HTMLMediaElement const&);
+Optional<ShownFrameRate> shown_frame_rate(HTMLMediaElement const&, DocumentWasLaidOut);
+
 void sync_video_sink_ticking(HTMLMediaElement const&, DocumentWasLaidOut = DocumentWasLaidOut::Yes);
 void detach_video_sink_edge(HTMLMediaElement&);
 bool video_sink_is_ticking_for_testing(HTMLMediaElement const&);

@@ -8,6 +8,7 @@
 use crate::codec_id::CodecID;
 use crate::codec_parameters::ParsedCodec;
 use crate::color::color_metadata::ColorMetadata;
+use crate::frame_rate::FrameRate;
 use crate::track_type::TrackType;
 use ak::Utf16View;
 use libaudio_rust::sample_specification::SampleSpecification;
@@ -19,6 +20,8 @@ pub struct VideoData {
     pub pixel_width: u64,
     pub pixel_height: u64,
     pub color_metadata: ColorMetadata,
+    /// None if the container does not state a constant one.
+    pub frame_rate: Option<FrameRate>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,6 +188,11 @@ impl Encode for Track {
                 encoder.encode(&video_data.pixel_width)?;
                 encoder.encode(&video_data.pixel_height)?;
                 encoder.encode(&video_data.color_metadata)?;
+                let frame_rate = video_data
+                    .frame_rate
+                    .map_or((0, 0), |rate| (rate.numerator, rate.denominator));
+                encoder.encode(&frame_rate.0)?;
+                encoder.encode(&frame_rate.1)?;
             }
             TrackType::Audio => {
                 encoder.encode(&self.audio_data().sample_specification)?;
@@ -213,6 +221,11 @@ impl Decode for Track {
                     pixel_width: decoder.decode::<u64>()?,
                     pixel_height: decoder.decode::<u64>()?,
                     color_metadata: decoder.decode::<ColorMetadata>()?,
+                    frame_rate: {
+                        let numerator = decoder.decode::<u32>()?;
+                        let denominator = decoder.decode::<u32>()?;
+                        (numerator != 0 && denominator != 0).then_some(FrameRate { numerator, denominator })
+                    },
                 };
                 track.set_video_data(video_data);
             }

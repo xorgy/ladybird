@@ -28,6 +28,7 @@ pub mod demuxer_registry;
 pub mod demuxer_scan_state;
 pub mod demuxer_scan_thread;
 pub mod frame_flags;
+pub mod frame_rate;
 pub mod gfx;
 pub mod incrementally_populated_stream;
 pub mod insertion_ordered_map;

@@ -9,6 +9,7 @@ use crate::codec_parameters::ParsedCodec;
 use crate::codecs::flac;
 use crate::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr, try_copy_bytes, try_zeroed_bytes};
 use crate::decoder_try_alloc;
+use crate::frame_rate::FrameRate;
 use crate::media_stream::{MediaStreamCursor, SharedCursor};
 use crate::track::{self, AudioData, Track, VideoData};
 use crate::track_type::TrackType;
@@ -596,6 +597,10 @@ impl StreamIdentification {
                 pixel_width: u64::from(self.pixel_width),
                 pixel_height: u64::from(self.pixel_height),
                 color_metadata: Default::default(),
+                frame_rate: FrameRate::from_exact_frame_duration(
+                    u64::from(self.frame_rate_denominator),
+                    u64::from(self.frame_rate_numerator),
+                ),
             });
             return track;
         }

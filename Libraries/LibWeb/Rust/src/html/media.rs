@@ -1909,6 +1909,8 @@ pub(crate) fn set_playback_rate(main_thread: &mut MainThread<'_>, element: NodeR
         #[allow(clippy::cast_possible_truncation)]
         playback_manager.set_playback_rate(new_value as f32);
     }
+    // Refresh the page frame rate now that the effective playback speed has changed.
+    step(main_thread, element, MediaStep::UpdateScreenWakeLock);
 
     MediaException::None
 }

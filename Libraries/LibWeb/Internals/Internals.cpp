@@ -721,6 +721,12 @@ static GC::Ref<WebIDL::Promise> is_known_hsts_host(HTML::Window& window, Utf16St
     return promise;
 }
 
+static Utf16String content_frame_rate(HTML::Window& window)
+{
+    auto rate = window.page().content_frame_rate();
+    return Utf16String::formatted("{}/{}", rate.numerator, rate.denominator);
+}
+
 static Utf16String picture_in_picture_window_state(HTML::Window& window)
 {
     auto const& controller = window.page().picture_in_picture_controller();
@@ -1326,6 +1332,7 @@ void web_internals_copy_context_menu_image(HTML::Window&);
 void web_internals_toggle_media_context_menu_picture_in_picture(HTML::Window&);
 void web_internals_set_media_context_menu_playback_rate(HTML::Window&, double playback_rate);
 void web_internals_set_autoplay_policy(FlatPtr policy);
+FlatPtr web_internals_content_frame_rate(HTML::Window&);
 FlatPtr web_internals_picture_in_picture_window_state(HTML::Window&);
 bool web_internals_audio_capture_is_pending();
 bool web_internals_media_element_is_fetching(GC::Cell& element);
@@ -1756,6 +1763,11 @@ void web_internals_set_media_context_menu_playback_rate(HTML::Window& window, do
 void web_internals_set_autoplay_policy(FlatPtr policy)
 {
     set_autoplay_policy(Utf16String::from_raw(policy));
+}
+
+FlatPtr web_internals_content_frame_rate(HTML::Window& window)
+{
+    return content_frame_rate(window).into_raw();
 }
 
 FlatPtr web_internals_picture_in_picture_window_state(HTML::Window& window)

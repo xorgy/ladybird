@@ -684,6 +684,7 @@ impl LiveDemuxer {
                 pixel_width: size.width() as u64,
                 pixel_height: size.height() as u64,
                 color_metadata: Default::default(),
+                frame_rate: None,
             });
         }
         state.video_track_is_known = true;

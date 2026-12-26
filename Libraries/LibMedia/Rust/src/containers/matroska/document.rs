@@ -13,6 +13,7 @@ use crate::color::coding_independent_code_points::{
     CodingIndependentCodePoints, ColorPrimaries, MatrixCoefficients, TransferCharacteristics, VideoFullRangeFlag,
 };
 use crate::color::color_metadata::{ColorMetadata, ContentLightLevelInformation, MasteringDisplayColorVolume};
+use crate::frame_rate::FrameRate;
 use crate::insertion_ordered_map::InsertionOrderedMap;
 use crate::track::{self, Track, VideoData};
 use crate::track_type;
@@ -615,6 +616,8 @@ pub fn track_from_track_entry(track_entry: &TrackEntry, is_first_of_type: bool) 
             pixel_width: video_track.pixel_width,
             pixel_height: video_track.pixel_height,
             color_metadata,
+            // Nanoseconds, which muxers round, some of them to microseconds.
+            frame_rate: FrameRate::from_rounded_frame_duration(track_entry.default_duration() as f64 / 1e9, 1e-6),
         });
     }
 

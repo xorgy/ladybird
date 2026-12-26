@@ -29,6 +29,7 @@
 #include <LibWeb/HTML/CORSSettingAttribute.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
+#include <AK/IntegralMath.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLTrackElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
@@ -72,6 +73,7 @@ enum class TextTrackEventTask : u8 {
 
 extern "C" {
 // Defined in Bindings/Rust/src/html/html_media_element.rs.
+bool web_rust_selected_video_rate(DOM::Node const*, u32&, u32&);
 void* web_rust_html_media_element_buffered(DOM::Node const*);
 void* web_rust_html_media_element_seekable(DOM::Node const*);
 void web_rust_html_media_element_play(DOM::Node const*, WebIDL::Promise*);
@@ -772,8 +774,54 @@ static bool should_hold_screen_wake_lock(HTMLMediaElement const& element)
     return is_media_potentially_playing(element);
 }
 
+bool shows_moving_video(HTMLMediaElement const& element)
+{
+    // NB: A Picture-in-Picture video is shown in a window that isn't this page's.
+    u32 numerator = 0;
+    u32 denominator = 0;
+    return is<HTMLVideoElement>(element)
+        && web_rust_selected_video_rate(&element, numerator, denominator)
+        && !element.document().hidden()
+        && !element.is_picture_in_picture_element()
+        && media_ready_state(element) >= MediaReadyState::HaveCurrentData
+        && is_media_potentially_playing(element);
+}
+
+Optional<ShownFrameRate> shown_frame_rate(HTMLMediaElement const& element, DocumentWasLaidOut document_was_laid_out)
+{
+    if (!shows_moving_video(element) || document_was_laid_out == DocumentWasLaidOut::No)
+        return {};
+    Layout::ForcedReadScope read { element.document() };
+    auto const* layout_node = element.layout_node(read);
+    if (!layout_node || !Painting::has_committed_box(*layout_node) || !Painting::is_visible(*layout_node))
+        return {};
+    auto rect = Painting::bounding_client_rect(*layout_node, Painting::viewport_mapping(element.document()));
+    rect.intersect({ {}, element.document().viewport_rect().size() });
+    if (rect.is_empty())
+        return {};
+
+    ShownFrameRate shown { .rate = {}, .area = rect.width().to_double() * rect.height().to_double() };
+    u32 rate_numerator = 0;
+    u32 rate_denominator = 0;
+    web_rust_selected_video_rate(&element, rate_numerator, rate_denominator);
+    // Played at another speed, the frames last another time. Rates come in steps of a thousandth, which keeps a rate such
+    // as 24000/1001 at 1.25 exact.
+    auto speed = static_cast<u64>(round(clamp(media_playback_rate(element), 0.0, 16.0) * 1000));
+    if (rate_numerator == 0 || rate_denominator == 0 || speed == 0)
+        return shown;
+    auto numerator = static_cast<u64>(rate_numerator) * speed;
+    auto denominator = static_cast<u64>(rate_denominator) * 1000;
+    auto divisor = AK::gcd(numerator, denominator);
+    numerator /= divisor;
+    denominator /= divisor;
+    if (numerator <= NumericLimits<u32>::max() && denominator <= NumericLimits<u32>::max())
+        shown.rate = ContentFrameRate { static_cast<u32>(numerator), static_cast<u32>(denominator) };
+    return shown;
+}
+
 void update_screen_wake_lock(HTMLMediaElement& element)
 {
+    element.document().page().content_frame_rate_inputs_changed();
     if (should_hold_screen_wake_lock(element)) {
         if (!presentation(element).screen_wake_lock.has_value())
             presentation(element).screen_wake_lock.emplace(element.document().page());
