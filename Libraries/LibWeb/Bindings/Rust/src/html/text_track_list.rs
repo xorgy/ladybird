@@ -171,6 +171,23 @@ impl TextTrackList {
             None => tracks.len(),
         };
         tracks.insert(index, track);
+        drop(tracks);
+        if self.media_element.is_some() {
+            let element = self.media_element();
+            media_steps(
+                element.on_main_thread(),
+                element.cell(),
+                MediaSteps::UpdatePlaybackTimer,
+                0.0,
+            );
+        }
+    }
+
+    pub(crate) fn has_enabled_track(&self) -> bool {
+        self.text_tracks
+            .borrow()
+            .iter()
+            .any(|track| track.mode_value() != TextTrackMode::Disabled)
     }
 
     pub(crate) fn remove_track(&self, vm: &Vm, track: Ref<TextTrack>) {

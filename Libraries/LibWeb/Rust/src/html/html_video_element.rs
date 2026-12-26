@@ -686,8 +686,11 @@ fn run_the_video_frame_request_callbacks(main_thread: &mut MainThread<'_>, video
         }
     }
 
-    // NB: The video may present the frame for the callbacks in a later rendering update.
-    request_rendering_update_for_video_frame_callbacks(main_thread, video);
+    // When idle, wait for a state change to request the next frame.
+    let media = media_core(&video);
+    if media.potentially_playing() || media.has(MEDIA_SEEKING) {
+        request_rendering_update_for_video_frame_callbacks(main_thread, video);
+    }
 }
 
 /// Whether a callback being run is at the index, and its callback, or none if it was canceled.
@@ -704,12 +707,7 @@ pub(crate) fn request_rendering_update_for_video_frame_callbacks(main_thread: &m
     if !has_video_frame_request_callbacks(video) {
         return;
     }
-    let core = media_core(&video);
-    let may_present_a_frame =
-        core.potentially_playing() || core.has(MEDIA_SEEKING) || core.ready_state.get() < HAVE_CURRENT_DATA;
-    if may_present_a_frame {
-        step(main_thread, video, MediaStep::RequestFrame);
-    }
+    step(main_thread, video, MediaStep::RequestFrame);
 }
 
 #[unsafe(no_mangle)]

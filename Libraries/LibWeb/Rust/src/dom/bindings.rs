@@ -6540,6 +6540,7 @@ pub enum MediaSteps {
     InternalPauseSteps,
     /// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
     TextTrackModeChanged,
+    UpdatePlaybackTimer,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-load
     Load,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
@@ -6565,6 +6566,9 @@ pub fn media_steps(cx: impl OnMainThread, this: &NodeCell, steps: MediaSteps, va
     match steps {
         MediaSteps::InternalPlaySteps => media::play_element(&mut main_thread, element),
         MediaSteps::InternalPauseSteps => media::pause_element(&mut main_thread, element),
+        MediaSteps::UpdatePlaybackTimer => {
+            media::start_or_stop_playback_position_update_timer(&mut main_thread, element)
+        }
         MediaSteps::TextTrackModeChanged => media::text_track_mode_changed(&mut main_thread, element),
         MediaSteps::Load => return media::load(&mut main_thread, element),
         MediaSteps::SetCurrentTime => media::set_current_time(&mut main_thread, element, value),

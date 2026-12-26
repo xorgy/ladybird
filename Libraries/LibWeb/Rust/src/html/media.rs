@@ -909,10 +909,20 @@ fn upon_current_playback_position_possibly_changed(main_thread: &mut MainThread<
     );
 }
 
-fn start_or_stop_playback_position_update_timer(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    const PLAYBACK_POSITION_UPDATE_INTERVAL_MS: f64 = 20.0;
+const TIME_UPDATE_THRESHOLD_MS: i64 = 200;
+
+pub(crate) fn start_or_stop_playback_position_update_timer(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let interval = if playback_manager(main_thread, element).is_some_and(|manager| manager.is_playing()) {
-        PLAYBACK_POSITION_UPDATE_INTERVAL_MS
+        // Check at cue precision until the first timeupdate and whenever cues are enabled.
+        let last = media_core(&element).last_time_update_event_time_ns.get();
+        let recent = last >= 0
+            && MonotonicTime::now() - MonotonicTime::from_nanoseconds(last)
+                <= Duration::from_milliseconds(TIME_UPDATE_THRESHOLD_MS);
+        if recent && !(ops().has_enabled_track)(element.cell()) {
+            250.0
+        } else {
+            20.0
+        }
     } else {
         0.0
     };
@@ -936,7 +946,8 @@ pub(crate) fn queue_time_update_event_if_due(main_thread: &mut MainThread<'_>, e
 
     let now = MonotonicTime::now();
     let last = core.last_time_update_event_time_ns.get();
-    if last >= 0 && now - MonotonicTime::from_nanoseconds(last) <= Duration::from_milliseconds(250) {
+    if last >= 0 && now - MonotonicTime::from_nanoseconds(last) <= Duration::from_milliseconds(TIME_UPDATE_THRESHOLD_MS)
+    {
         return;
     }
 
@@ -2181,6 +2192,7 @@ pub(super) fn media_stream_playback(element: &NodeRef) -> Option<Rc<dyn MediaStr
 
 /// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
 pub(crate) fn text_track_mode_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    start_or_stop_playback_position_update_timer(main_thread, element);
     // Whenever a text track that is in a media element's list of text tracks has its text track mode change value, the
     // user agent must run the following steps for the media element:
 
@@ -3041,6 +3053,7 @@ pub extern "C" fn rust_html_media_current_time(element: EntryNode<'_>) -> f64 {
 pub extern "C" fn rust_html_media_upon_current_playback_position_possibly_changed(element: EntryNode<'_>) {
     let (mut main_thread, element) = element.enter();
     upon_current_playback_position_possibly_changed(&mut main_thread, element);
+    start_or_stop_playback_position_update_timer(&mut main_thread, element);
 }
 
 fn dispatch_time_update_event(main_thread: &mut MainThread<'_>, element: NodeRef) {

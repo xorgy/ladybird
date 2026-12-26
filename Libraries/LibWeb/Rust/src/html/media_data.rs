@@ -212,6 +212,7 @@ pub struct MediaElementOps {
     pub select_a_video_track_if_none_is_selected: fn(element: &NodeCell),
     pub has_video_track: fn(element: &NodeCell) -> bool,
     pub remove_all_audio_and_video_tracks: fn(element: &NodeCell),
+    pub has_enabled_track: fn(element: &NodeCell) -> bool,
     pub time_marches_on: fn(element: &NodeCell, reason: TimeMarchesOnReason),
     /// Unsets the text track cue active flag of the cues of the text tracks of the element.
     pub unset_active_flag_of_cues: fn(element: &NodeCell),

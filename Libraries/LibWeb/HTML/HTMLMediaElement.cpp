@@ -548,21 +548,23 @@ bool run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argume
     case Step::UpdatePendingActivity:
         update_media_pending_activity(self);
         return false;
-    case Step::SetPlaybackPositionUpdateTimer:
+    case Step::SetPlaybackPositionUpdateTimer: {
         if (argument == 0) {
             if (presentation(self).playback_position_update_timer)
                 presentation(self).playback_position_update_timer->stop();
             return false;
         }
+        auto interval = AK::Duration::from_milliseconds(static_cast<i64>(argument));
         if (!presentation(self).playback_position_update_timer) {
-            auto interval = AK::Duration::from_milliseconds(static_cast<i64>(argument));
             presentation(self).playback_position_update_timer = Core::Timer::create_repeating(interval, GC::weak_callback(self, [](auto& element) {
                 DOM::RustFFI::rust_html_media_upon_current_playback_position_possibly_changed(&element);
             }));
         }
-        if (!presentation(self).playback_position_update_timer->is_active())
-            presentation(self).playback_position_update_timer->start();
+        auto& timer = presentation(self).playback_position_update_timer;
+        if (!timer->is_active() || timer->interval() != interval)
+            timer->restart(interval);
         return false;
+    }
     case Step::SeekableRangesChanged:
         if (presentation(self).controls)
             presentation(self).controls->seekable_ranges_changed();

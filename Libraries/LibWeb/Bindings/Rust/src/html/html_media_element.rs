@@ -112,6 +112,7 @@ pub(crate) fn register() {
         select_a_video_track_if_none_is_selected,
         has_video_track,
         remove_all_audio_and_video_tracks,
+        has_enabled_track: |element| text_track_list(element).has_enabled_track(),
         time_marches_on: |element, reason| text_track_list(element).time_marches_on(Vm::of_this_thread(), reason),
         unset_active_flag_of_cues: |element| text_track_list(element).unset_active_flag_of_cues(),
         text_track_tasks_removed: |element| {
