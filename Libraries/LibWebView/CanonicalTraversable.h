@@ -19,6 +19,7 @@
 #include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
+#include <LibCore/Forward.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
@@ -318,6 +319,11 @@ private:
         size_t next_group { 0 };
         Function<void(bool)> close_preflight;
         RefPtr<ResponsivenessWatch> responsiveness_watch;
+        // Runs while a page that the user leaves owes its answer.
+        RefPtr<Core::Timer> answer_timer;
+        bool asked_whether_page_responds { false };
+        // The user answered the prompt of a page to leave it.
+        bool user_chose_to_leave { false };
         Web::HTML::UnloadPromptShown unload_prompt_shown { Web::HTML::UnloadPromptShown::No };
         Web::HTML::CheckIfUnloadingIsCanceledResult final_status { Web::HTML::CheckIfUnloadingIsCanceledResult::Continue };
         Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete;
@@ -330,6 +336,9 @@ private:
     void did_receive_beforeunload_check_result(Web::HTML::CrossProcessId check_id, size_t next_group, Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown);
     void watch_page_for_close(Web::HTML::CrossProcessId check_id, PendingBeforeunloadCheck&);
     void dispatch_next_beforeunload_group(Web::HTML::CrossProcessId check_id);
+    void limit_wait_for_beforeunload(Web::HTML::CrossProcessId check_id, PendingBeforeunloadCheck&);
+    void beforeunload_answer_is_overdue(Web::HTML::CrossProcessId check_id, size_t next_group);
+    bool user_waits_for_beforeunload(Web::HTML::CrossProcessId check_id, PendingBeforeunloadCheck const&) const;
 
     struct Dialog {
         // Only compared. The dialog ends when this page goes away.

@@ -655,6 +655,25 @@ void WebContentClient::unregister_embedded_page(Web::PageId page_id)
     close_server_if_unused();
 }
 
+bool WebContentClient::serves_only(CanonicalTraversable const& traversable) const
+{
+    for (auto const& [page_id, page] : m_pages) {
+        if (page->is_open() && page->has_traversable() && &page->traversable() != &traversable)
+            return false;
+    }
+    return !WorkerAgentManager::the().hosts_shared_worker(*this);
+}
+
+void WebContentClient::end_as_user_leaves_unresponsive_page()
+{
+    m_was_left_unresponsive = true;
+    // NB: The loss is handled once the process has gone, as that of any other. Losing the connection does the same.
+    if (auto result = Application::process_manager().terminate_child(child_id(), Core::Process::TerminationMode::Forceful); result.is_error()) {
+        warnln("Failed to end unresponsive process {}: {}", pid(), result.error());
+        Core::deferred_invoke([self = NonnullRefPtr(*this)] { self->shutdown(); });
+    }
+}
+
 // Whether a page of this process holds part of a tab in the browsing context group of the traversable's tab.
 bool WebContentClient::holds_part_of_a_tab_in_the_group_of(CanonicalTraversable const& traversable)
 {
@@ -906,22 +925,27 @@ void WebContentClient::did_lose_process()
 
     // The views are told deferred, and looked up by ID, in case they are destroyed before then.
     auto crash_reason = ViewImplementation::WebContentCrashReason::ProcessCrash;
-    if (m_rejected_ipc)
+    if (m_was_left_unresponsive)
+        crash_reason = ViewImplementation::WebContentCrashReason::LeftUnresponsive;
+    else if (m_rejected_ipc)
         crash_reason = ViewImplementation::WebContentCrashReason::RejectedIPC;
     else if (m_exceeded_memory_limit)
         crash_reason = ViewImplementation::WebContentCrashReason::ExceededMemoryLimit;
     for (auto& lost : lost_pages) {
         if (!lost.view_id.has_value())
             continue;
-        if (lost.crash_state.has_value())
+        // NB: The browser ended a process that was left, so that is no crash of the tab to tell of, nor to offer a report
+        //     of. The owner of an owned view still has to hear that its page is gone.
+        auto goes_on_elsewhere = lost.crash_state.has_value() && crash_reason == ViewImplementation::WebContentCrashReason::LeftUnresponsive;
+        if (lost.crash_state.has_value() && !goes_on_elsewhere)
             m_crashed_view_ids.append(*lost.view_id);
-        Core::deferred_invoke([view_id = *lost.view_id, crash_state = move(lost.crash_state), crash_reason]() mutable {
+        Core::deferred_invoke([view_id = *lost.view_id, crash_state = move(lost.crash_state), crash_reason, goes_on_elsewhere]() mutable {
             auto view = ViewImplementation::find_view_by_id(view_id);
             if (!view.has_value())
                 return;
             if (crash_state.has_value())
                 view->handle_web_content_process_crash(crash_reason, crash_state.release_value());
-            if (view->on_web_content_crashed)
+            if (view->on_web_content_crashed && !goes_on_elsewhere)
                 view->on_web_content_crashed(crash_reason);
         });
     }

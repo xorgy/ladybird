@@ -363,6 +363,7 @@ public:
     void reload_for_webdriver_bidi(BypassCache, Utf16String navigation_id);
     void stop_loading();
     bool is_loading() const { return m_is_loading; }
+    bool is_debugger_paused() const { return m_debugger_paused; }
 
     bool crash_overlay_active() const { return m_crash_state.has_value(); }
     String crash_overlay_failed_url() const;
@@ -902,6 +903,8 @@ public:
         ProcessCrash,
         RejectedIPC,
         ExceededMemoryLimit,
+        // The browser ended the process as the user left its page, which did not answer. Nothing tells of it.
+        LeftUnresponsive,
     };
     Function<void(WebContentCrashReason)> on_web_content_crashed;
     Function<void(bool)> on_crash_overlay_state_change;
@@ -1103,6 +1106,8 @@ protected:
     void handle_web_content_process_crash(WebContentCrashReason, CrashState);
     void did_save_crash_report(ByteString report_name);
     [[nodiscard]] bool respawn_web_content_process_after_crash();
+    void close_after_failed_respawn();
+    void go_on_from_unresponsive_page(CrashState);
     void prepare_for_navigation_after_crash(Optional<NavigationToRetry> navigation_to_retry = {});
     void set_crash_state(Optional<CrashState>);
 

@@ -10,6 +10,7 @@
 #include <AK/StringBuilder.h>
 #include <AK/TemporaryChange.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibURL/Site.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
@@ -2000,13 +2001,14 @@ bool CanonicalTraversable::update_nonchanging_navigable_history_step_state(Apply
     if (!endpoint || !endpoint->is_open())
         return false;
     add_history_operation_completion_endpoint(operation, *endpoint);
+    run.will_update_nonchanging_navigable(navigable_id, *endpoint);
     endpoint->async_update_nonchanging_navigable_history_state(navigable_id,
         history_object_length_and_index.script_history_length, history_object_length_and_index.script_history_index,
-        endpoint->history_requests().track([weak_this = make_weak_ptr<CanonicalTraversable>(), operation_id = operation.operation_id, endpoint](IPC::ReplyOr<void> reply) {
+        endpoint->history_requests().track([weak_this = make_weak_ptr<CanonicalTraversable>(), operation_id = operation.operation_id, navigable_id, endpoint](IPC::ReplyOr<void> reply) {
             if (!weak_this || ((reply.is_error() || !endpoint->is_open()) && !weak_this->display_page()->is_open()))
                 return;
             if (auto* run = weak_this->find_history_step_run(operation_id))
-                run->nonchanging_navigable_updated();
+                run->nonchanging_navigable_updated(navigable_id);
         }));
     return true;
 }
@@ -3224,6 +3226,14 @@ void CanonicalTraversable::request_close_preflight(Function<void(bool)> on_compl
     on_complete(false);
 }
 
+static void stop_waiting(auto& pending_check)
+{
+    pending_check.responsiveness_watch = nullptr;
+    if (auto timer = move(pending_check.answer_timer))
+        timer->stop();
+    pending_check.asked_whether_page_responds = false;
+}
+
 void CanonicalTraversable::open_dialog(WebContentPage& origin, Web::PendingDialog kind, Utf16String const& message, DialogReply reply, Optional<Web::HTML::CrossProcessId> check_id)
 {
     // Only a beforeunload prompt takes the place of an open dialog, whose page then goes on without an answer.
@@ -3238,7 +3248,7 @@ void CanonicalTraversable::open_dialog(WebContentPage& origin, Web::PendingDialo
     if (check_id.has_value()) {
         // While the prompt is open we are waiting for the user.
         if (auto check = m_pending_beforeunload_checks.find(*check_id); check != m_pending_beforeunload_checks.end())
-            check->value.responsiveness_watch = nullptr;
+            stop_waiting(check->value);
     }
 }
 
@@ -3262,11 +3272,21 @@ void CanonicalTraversable::close_dialog(Web::PendingDialog kind, bool accepted, 
 bool CanonicalTraversable::answer_beforeunload_prompt(Web::HTML::CrossProcessId check_id, bool accepted)
 {
     auto check = m_pending_beforeunload_checks.find(check_id);
-    if (check == m_pending_beforeunload_checks.end() || !check->value.is_for_close())
+    if (check == m_pending_beforeunload_checks.end())
         return accepted;
 
     auto& pending = check->value;
+    if (!pending.is_for_close()) {
+        // The user chose to leave, so the page gets no longer to do so than before it asked. Where they stay, nothing
+        // waits for the page that they could want instead of it.
+        if (accepted) {
+            pending.user_chose_to_leave = true;
+            limit_wait_for_beforeunload(check_id, pending);
+        }
+        return accepted;
+    }
     watch_page_for_close(check_id, pending);
+    limit_wait_for_beforeunload(check_id, pending);
     if (!pending.close_preflight) {
         // Keep the user's answer even if the page stops responding before it sends its result.
         pending.unload_prompt_shown = Web::HTML::UnloadPromptShown::Yes;
@@ -3325,13 +3345,99 @@ void CanonicalTraversable::watch_page_for_close(Web::HTML::CrossProcessId check_
     });
 }
 
+// How long a page that the user leaves may take to say that it lets them. A page that listens for beforeunload may have
+// something to ask first, so it gets longer to come around, as do one that has not said yet whether it listens, and one
+// that holds what the user typed, which it may save as it unloads. A page with both would most likely ask, and leaving it
+// loses what was typed, so it gets as long as a closing page, until the user answered.
+static constexpr auto beforeunload_answer_limit = AK::Duration::from_seconds(1);
+static constexpr auto beforeunload_answer_limit_with_handler_or_user_edits = AK::Duration::from_seconds(5);
+static constexpr auto beforeunload_answer_limit_with_handler_and_user_edits = ResponsivenessWatch::check_interval;
+// How long the page then gets to say what it is in, see IPC::Transport::report_long_loop_steps_on_arrival().
+static constexpr auto last_words_limit = AK::Duration::from_milliseconds(250);
+
+void CanonicalTraversable::limit_wait_for_beforeunload(Web::HTML::CrossProcessId check_id, PendingBeforeunloadCheck& check)
+{
+    auto const& page = *check.groups[check.next_group - 1].endpoint;
+    auto limit = beforeunload_answer_limit;
+    if (page.needs_beforeunload_check() && page.had_user_edits() && !check.user_chose_to_leave)
+        limit = beforeunload_answer_limit_with_handler_and_user_edits;
+    else if (page.needs_beforeunload_check() || page.had_user_edits())
+        limit = beforeunload_answer_limit_with_handler_or_user_edits;
+    check.asked_whether_page_responds = false;
+    check.answer_timer = Core::Timer::create_single_shot(limit, [weak_this = make_weak_ptr<CanonicalTraversable>(), check_id, next_group = check.next_group] {
+        if (weak_this)
+            weak_this->beforeunload_answer_is_overdue(check_id, next_group);
+    });
+    check.answer_timer->start();
+}
+
+// Whether the user, rather than a page, started what waits for the check.
+bool CanonicalTraversable::user_waits_for_beforeunload(Web::HTML::CrossProcessId check_id, PendingBeforeunloadCheck const& check) const
+{
+    if (check.navigation_id.has_value()) {
+        auto navigation = navigation_with_id(*check.navigation_id);
+        return navigation && navigation->started_in_browser_ui == StartedInBrowserUI::Yes;
+    }
+    for (auto const& [operation_id, operation] : m_history_operations) {
+        if (operation->beforeunload_check_id == check_id) {
+            if (auto const* reload = operation->parameters.get_pointer<Web::ReloadHistoryOperationParameters>())
+                return reload->user_involvement == Web::HTML::UserNavigationInvolvement::BrowserUI;
+            return operation->is_browser_traversal();
+        }
+    }
+    return false;
+}
+
+// A page whose main thread hangs would keep the tab, whatever the user asks for next, so it does not get to.
+void CanonicalTraversable::beforeunload_answer_is_overdue(Web::HTML::CrossProcessId check_id, size_t next_group)
+{
+    auto entry = m_pending_beforeunload_checks.find(check_id);
+    if (entry == m_pending_beforeunload_checks.end() || entry->value.next_group != next_group)
+        return;
+    auto& check = entry->value;
+    NonnullRefPtr page = *check.groups[next_group - 1].endpoint;
+    if (!page->is_open())
+        return;
+    if (check.is_for_close()) {
+        did_receive_beforeunload_check_result(check_id, next_group, Web::HTML::CheckIfUnloadingIsCanceledResult::Continue, Web::HTML::UnloadPromptShown::No);
+        return;
+    }
+
+    // NB: A page that stands in for one that was lost has nothing to lose, and just started.
+    if (!user_waits_for_beforeunload(check_id, check) || page == m_page_standing_in_for_lost_document)
+        return;
+    // The user is being asked something, or the developer holds the page, so it is not the page that takes long.
+    if (auto view = this->view(); has_open_dialog() || (view.has_value() && view->is_debugger_paused())) {
+        limit_wait_for_beforeunload(check_id, check);
+        return;
+    }
+    // FIXME: Leave a page whose process serves another tab as well, which loses as much as this one. It is waited for as
+    //        long as it takes.
+    auto& process = page->client();
+    if (!process.serves_only(*this))
+        return;
+
+    if (!check.asked_whether_page_responds) {
+        check.asked_whether_page_responds = true;
+        page->async_check_responsiveness([](IPC::ReplyOr<void>) { });
+        check.answer_timer->restart(last_words_limit);
+        return;
+    }
+
+    // Few enough happen for each to be worth a line, but not without a bound.
+    static u64 s_count = 0;
+    if (++s_count <= 16 || is_power_of_two(s_count))
+        warnln("LBIPC UNANSWERED C={} PID={} WAIT=leave FOR=WebContentServer::RunBeforeunloadCheckResponse HANDLER={} EDITS={} LEFT=1", s_count, process.pid(), page->has_reported_beforeunload_handler(), page->had_user_edits());
+    process.end_as_user_leaves_unresponsive_page();
+}
+
 void CanonicalTraversable::dispatch_next_beforeunload_group(Web::HTML::CrossProcessId check_id)
 {
     auto check = m_pending_beforeunload_checks.find(check_id);
     if (check == m_pending_beforeunload_checks.end())
         return;
 
-    check->value.responsiveness_watch = nullptr;
+    stop_waiting(check->value);
 
     // 7. For each document of documentsToFireBeforeunload, queue a global task on the navigation and traversal task
     //    source given document's relevant global object to run the steps:
@@ -3383,6 +3489,7 @@ void CanonicalTraversable::dispatch_next_beforeunload_group(Web::HTML::CrossProc
                 if (preflight)
                     preflight(false);
             }));
+        limit_wait_for_beforeunload(check_id, check->value);
         return;
     }
 

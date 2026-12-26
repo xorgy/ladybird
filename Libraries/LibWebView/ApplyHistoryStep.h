@@ -12,8 +12,10 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
+#include <AK/Time.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
+#include <LibCore/Forward.h>
 #include <LibCore/Promise.h>
 #include <LibWebCommon/Bindings/NavigationType.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
@@ -160,7 +162,16 @@ public:
     ChangingNavigable* changing_navigable(Web::HTML::CrossProcessId) const;
 
     void after_document_populated(ChangingNavigable&, bool update_only);
-    void nonchanging_navigable_updated();
+    // The page that hosts the navigable was asked to update it. The run hears of its answer once: a late one, after the
+    // run gave up waiting for it, changes nothing.
+    void will_update_nonchanging_navigable(Web::HTML::CrossProcessId, WebContentPage&);
+    void nonchanging_navigable_updated(Web::HTML::CrossProcessId);
+    // AD-HOC: Step 19 waits for every nonchanging navigable's page without end, so one page whose event loop never
+    //         runs the update holds the traversal queue, and every later navigation of the tab, for ever. The run
+    //         waits this long, which is far past one task of a responsive page, and then commits its step without
+    //         the pages that have not answered.
+    static constexpr AK::Duration nonchanging_update_deadline = AK::Duration::from_seconds(1);
+    void nonchanging_update_deadline_expired();
     // The run goes on once its continuations are processed again.
     void end_changing_navigable_job(ChangingNavigable&);
     void process_changing_navigable_continuations();
@@ -168,6 +179,7 @@ public:
 private:
     void continue_after_unload_check();
     void update_nonchanging_navigables();
+    void arm_nonchanging_update_deadline();
     void set_current_session_history_step();
     void append_the_claimed_target_entry_again(CanonicalNavigable&, CanonicalSessionHistoryEntry& claimed_target_entry);
 
@@ -204,6 +216,9 @@ private:
     ChangingNavigable* m_continuation_being_applied { nullptr };
     HashTable<Web::HTML::CrossProcessId> m_navigables_that_must_wait_before_handling_sync_navigation;
     size_t m_completed_nonchanging_jobs { 0 };
+    HashMap<Web::HTML::CrossProcessId, NonnullRefPtr<WebContentPage>> m_pages_updating_nonchanging_navigables;
+    // Armed only while step 19 waits for a page's update.
+    RefPtr<Core::Timer> m_nonchanging_update_deadline;
 
     // AD-HOC: The generation that orders the runs' commits of the current step (whatwg/html#12576).
     u64 m_generation;

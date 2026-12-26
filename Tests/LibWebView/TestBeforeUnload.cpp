@@ -10,6 +10,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibCore/System.h>
+#include <LibCore/Timer.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
@@ -368,6 +369,37 @@ TEST_CASE(before_unload_in_remote_frame)
     VERIFY(close_prompts == 2);
 }
 
+// A navigation to another site brings a page of another process in the place of the one that was asked: the close asks
+// that one too, rather than being dropped. The first navigation of a browser asked to close while it starts is one.
+TEST_CASE(a_close_asked_as_another_page_takes_the_place_of_the_one_asked_goes_on)
+{
+    Test::HeadlessTestEnvironment environment { "TestBeforeUnload"sv };
+
+    auto app = TRY_OR_FAIL(environment.create_application());
+    Test::PageServer server { [](StringView) { return Test::PageResponse { .body = "<!DOCTYPE html><title>page</title>"sv }; } };
+
+    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));
+    auto view = WebView::HeadlessWebView::create(move(theme), { 800, 600 });
+
+    size_t loads_finished = 0;
+    view->on_load_finish = [&](auto const&) { ++loads_finished; };
+
+    for (int round = 0; round < 40; ++round) {
+        auto url = server.url(round % 2 == 0 ? "127.0.0.1"sv : "localhost"sv, "/"sv);
+        view->load_from_browser_ui(url);
+
+        Optional<bool> approved;
+        auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(round), [&] {
+            view->request_close_preflight([&](bool result) { approved = result; });
+        });
+        timer->start();
+        Core::EventLoop::current().spin_until([&] { return approved.has_value(); });
+        EXPECT(*approved);
+        Core::EventLoop::current().spin_until([&] { return view->url() == url; });
+    }
+}
+
 TEST_CASE(tab_close_waits_only_once_for_unresponsive_nested_frames)
 {
     Test::HeadlessTestEnvironment environment { "TestUnresponsiveFrameOnClose"sv };
@@ -524,6 +556,258 @@ TEST_CASE(tab_close_does_not_wait_for_an_unresponsive_display_page)
         MUST(Core::System::kill(pid, SIGCONT));
         VERIFY(closed);
     }
+}
+
+namespace {
+
+// A page server, and a tab at one of its pages whose process stops when a test says so, as one whose main thread waits
+// for good does.
+struct TabAtServer {
+    static constexpr auto plain = "<!DOCTYPE html><title>plain</title>"sv;
+    static constexpr auto spins = "<!DOCTYPE html><title>spins</title><script>onload = () => setTimeout(() => { document.title = 'spinning'; setTimeout(() => { for (;;); }); })</script>"sv;
+    static constexpr auto opens_a_window = "<!DOCTYPE html><title>opens</title><body style='height:600px' onclick=\"window.open('/popup')\">"sv;
+    static constexpr auto holds_the_user = "<!DOCTYPE html><title>holds</title><body style='height:600px' onclick=\"document.title='activated'\"><script>onbeforeunload = e => e.preventDefault()</script>"sv;
+
+    static constexpr auto types = "<!DOCTYPE html><title>types</title><input autofocus oninput=\"document.title='typed'\">"sv;
+
+    static StringView page_at(StringView path)
+    {
+        if (path == "/holds"sv)
+            return holds_the_user;
+        if (path == "/opens"sv)
+            return opens_a_window;
+        if (path == "/spins"sv)
+            return spins;
+        if (path == "/types"sv)
+            return types;
+        return plain;
+    }
+
+    explicit TabAtServer(StringView path)
+    {
+        auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+        view = WebView::HeadlessWebView::create(MUST(Gfx::load_system_theme(theme_path.string())), { 800, 600 });
+        view->on_load_finish = [this](auto const&) { ++loads_finished; };
+        VERIFY(Test::spin_until([&] { return loads_finished == 1; }));
+        VERIFY(leave_for(server.url("127.0.0.1"sv, path), AK::Duration::from_seconds(20)));
+        view->on_web_content_crashed = [this](auto) { ++crashes_told; };
+    }
+
+    pid_t pid() const { return view->page().client().pid(); }
+    void stop() { MUST(Core::System::kill(pid(), SIGSTOP)); }
+
+    bool is_at(URL::URL const& url) const { return view->url() == url && !view->is_loading(); }
+
+    // Types the address, and tells whether its page loaded within the time.
+    bool leave_for(URL::URL const& url, AK::Duration within)
+    {
+        auto loads_before = loads_finished;
+        view->load_from_browser_ui(url);
+        return Test::spin_until([&] { return loads_finished > loads_before && is_at(url); }, within);
+    }
+
+    Test::PageServer server { [](StringView path) { return Test::PageResponse { .body = page_at(path) }; } };
+    OwnPtr<WebView::HeadlessWebView> view;
+    size_t loads_finished { 0 };
+    size_t crashes_told { 0 };
+};
+
+bool process_is_gone(pid_t pid)
+{
+    return Test::spin_until([&] { return Core::System::kill(pid, 0).is_error(); });
+}
+
+}
+
+TEST_CASE(a_typed_address_leaves_an_unresponsive_page)
+{
+    Test::HeadlessTestEnvironment environment { "TestLeaveUnresponsivePage"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+
+    // The second address is of the same origin, so the page there would go to the process that does not respond.
+    for (auto host : { "localhost"sv, "127.0.0.1"sv }) {
+        TabAtServer tab { "/plain"sv };
+        auto pid = tab.pid();
+        tab.stop();
+        auto url = tab.server.url(host, "/next"sv);
+        EXPECT(tab.leave_for(url, AK::Duration::from_seconds(4)));
+        EXPECT(process_is_gone(pid));
+        EXPECT(tab.pid() != pid);
+        EXPECT(!tab.view->crash_overlay_active());
+        EXPECT_EQ(tab.crashes_told, 0u);
+
+        // The tab goes on as any other, and its history holds the page it left.
+        EXPECT(tab.leave_for(tab.server.url(host, "/last"sv), AK::Duration::from_seconds(10)));
+        tab.view->traverse_the_history_by_delta(-2);
+        EXPECT(Test::spin_until([&] { return tab.is_at(tab.server.url("127.0.0.1"sv, "/plain"sv)); }));
+    }
+}
+
+// NB: Unlike in a stopped process, the other threads go on, and the one that takes in messages says what the main thread
+//     is in before the process ends.
+TEST_CASE(a_typed_address_leaves_a_page_whose_main_thread_alone_is_stuck)
+{
+    Test::HeadlessTestEnvironment environment { "TestLeaveStuckMainThread"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    TabAtServer tab { "/plain"sv };
+    bool spinning = false;
+    tab.view->on_title_change = [&](auto const& title) { spinning |= title == "spinning"sv; };
+    tab.view->load_from_browser_ui(tab.server.url("127.0.0.1"sv, "/spins"sv));
+    EXPECT(Test::spin_until([&] { return spinning; }));
+    auto pid = tab.pid();
+    EXPECT(tab.leave_for(tab.server.url("localhost"sv, "/next"sv), AK::Duration::from_seconds(4)));
+    EXPECT(process_is_gone(pid));
+}
+
+TEST_CASE(going_back_and_reloading_leave_an_unresponsive_page)
+{
+    Test::HeadlessTestEnvironment environment { "TestTraverseUnresponsivePage"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    TabAtServer tab { "/first"sv };
+    auto first = tab.view->url();
+    auto second = tab.server.url("localhost"sv, "/second"sv);
+    EXPECT(tab.leave_for(second, AK::Duration::from_seconds(10)));
+
+    auto pid = tab.pid();
+    tab.stop();
+    auto loads_before = tab.loads_finished;
+    tab.view->reload();
+    EXPECT(Test::spin_until([&] { return tab.loads_finished > loads_before && tab.is_at(second); }, AK::Duration::from_seconds(5)));
+    EXPECT(process_is_gone(pid));
+
+    pid = tab.pid();
+    tab.stop();
+    tab.view->traverse_the_history_by_delta(-1);
+    EXPECT(Test::spin_until([&] { return tab.is_at(first); }, AK::Duration::from_seconds(5)));
+    EXPECT(process_is_gone(pid));
+    EXPECT_EQ(tab.crashes_told, 0u);
+}
+
+TEST_CASE(a_page_that_answers_late_or_asks_the_user_is_waited_for)
+{
+    Test::HeadlessTestEnvironment environment { "TestLateBeforeUnloadAnswer"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+
+    {
+        // It comes around in time.
+        TabAtServer tab { "/plain"sv };
+        auto pid = tab.pid();
+        tab.stop();
+        auto resume = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(500), [&] { MUST(Core::System::kill(pid, SIGCONT)); });
+        resume->start();
+        EXPECT(tab.leave_for(tab.server.url("127.0.0.1"sv, "/next"sv), AK::Duration::from_seconds(4)));
+        EXPECT_EQ(tab.pid(), pid);
+    }
+
+    // A page with a beforeunload handler may have something to ask, so it gets longer, but not for ever.
+    TabAtServer tab { "/holds"sv };
+    auto pid = tab.pid();
+    auto next = tab.server.url("localhost"sv, "/next"sv);
+    tab.stop();
+    EXPECT(!tab.leave_for(next, AK::Duration::from_seconds(3)));
+    EXPECT(!Core::System::kill(pid, 0).is_error());
+    EXPECT(Test::spin_until([&] { return tab.is_at(next); }, AK::Duration::from_seconds(6)));
+    EXPECT(process_is_gone(pid));
+
+    // Once it asked, only the user takes long.
+    auto holds = tab.server.url("127.0.0.1"sv, "/holds"sv);
+    EXPECT(tab.leave_for(holds, AK::Duration::from_seconds(10)));
+    bool activated = false;
+    tab.view->on_title_change = [&](auto const& title) { activated = title == "activated"sv; };
+    click(*tab.view);
+    EXPECT(Test::spin_until([&] { return activated; }));
+    Function<void(bool)> answer;
+    tab.view->on_request_before_unload = [&](auto const&, auto respond) { answer = move(respond); };
+    pid = tab.pid();
+    EXPECT(!tab.leave_for(next, AK::Duration::from_seconds(8)));
+    EXPECT(answer);
+    EXPECT_EQ(tab.pid(), pid);
+    answer(true);
+    EXPECT(Test::spin_until([&] { return tab.is_at(next); }));
+}
+
+TEST_CASE(a_page_that_stops_after_the_user_chose_to_leave_is_left)
+{
+    Test::HeadlessTestEnvironment environment { "TestLeaveAfterPrompt"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    TabAtServer tab { "/holds"sv };
+    bool activated = false;
+    tab.view->on_title_change = [&](auto const& title) { activated = title == "activated"sv; };
+    click(*tab.view);
+    EXPECT(Test::spin_until([&] { return activated; }));
+    Function<void(bool)> answer;
+    tab.view->on_request_before_unload = [&](auto const&, auto respond) { answer = move(respond); };
+    auto pid = tab.pid();
+    auto next = tab.server.url("localhost"sv, "/next"sv);
+    tab.view->load_from_browser_ui(next);
+    EXPECT(Test::spin_until([&] { return !!answer; }));
+    tab.stop();
+    answer(true);
+    EXPECT(Test::spin_until([&] { return tab.is_at(next); }, AK::Duration::from_seconds(9)));
+    EXPECT(process_is_gone(pid));
+    EXPECT_EQ(tab.crashes_told, 0u);
+}
+
+TEST_CASE(a_page_that_holds_what_the_user_typed_gets_longer_to_answer)
+{
+    Test::HeadlessTestEnvironment environment { "TestLeaveTypedText"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    TabAtServer tab { "/types"sv };
+    tab.view->enqueue_input_event(Web::KeyEvent { .type = Web::KeyEvent::Type::KeyDown, .key = Web::UIEvents::Key_A, .modifiers = Web::UIEvents::Mod_None, .code_point = 'a', .repeat = false, .browser_data = nullptr });
+    EXPECT(Test::spin_until([&] { return tab.view->page().had_user_edits(); }));
+    EXPECT(!tab.view->page().needs_beforeunload_check());
+    auto pid = tab.pid();
+    tab.stop();
+    auto resume = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(2000), [&] { MUST(Core::System::kill(pid, SIGCONT)); });
+    resume->start();
+    EXPECT(tab.leave_for(tab.server.url("127.0.0.1"sv, "/next"sv), AK::Duration::from_seconds(8)));
+    EXPECT_EQ(tab.pid(), pid);
+}
+
+TEST_CASE(leaving_an_unresponsive_page_lets_the_screen_sleep)
+{
+    Test::HeadlessTestEnvironment environment { "TestLeaveWakeLock"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    TabAtServer tab { "/plain"sv };
+    auto state = Web::ScreenWakeLockState::Released;
+    tab.view->on_screen_wake_lock_state_changed = [&](auto changed) { state = changed; };
+    // As the page says while a video plays.
+    static_cast<WebContentClientPageStub&>(tab.view->page()).did_change_screen_wake_lock_state(Web::ScreenWakeLockState::Acquired);
+    EXPECT(state == Web::ScreenWakeLockState::Acquired);
+    auto pid = tab.pid();
+    tab.stop();
+    tab.view->reload();
+    // What the page held ends with its process, not only once another page is displayed.
+    EXPECT(Test::spin_until([&] { return tab.pid() != pid; }, AK::Duration::from_seconds(5)));
+    EXPECT(state == Web::ScreenWakeLockState::Released);
+}
+
+// FIXME: The tab should be left here as well, without taking the other one with it.
+TEST_CASE(leaving_an_unresponsive_page_does_not_end_the_process_of_another_tab)
+{
+    Test::HeadlessTestEnvironment environment { "TestLeaveSharedUnresponsivePage"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    TabAtServer tab { "/opens"sv };
+    auto view_count = [] {
+        size_t count = 0;
+        WebView::ViewImplementation::for_each_view([&](auto&) {
+            ++count;
+            return IterationDecision::Continue;
+        });
+        return count;
+    };
+    auto views = view_count();
+    click(*tab.view);
+    EXPECT(Test::spin_until([&] { return view_count() > views; }));
+
+    auto pid = tab.pid();
+    auto next = tab.server.url("localhost"sv, "/next"sv);
+    tab.stop();
+    EXPECT(!tab.leave_for(next, AK::Duration::from_seconds(3)));
+    EXPECT(!Core::System::kill(pid, 0).is_error());
+    MUST(Core::System::kill(pid, SIGCONT));
+    EXPECT(Test::spin_until([&] { return tab.is_at(next); }));
+    EXPECT_EQ(tab.crashes_told, 0u);
 }
 
 TEST_CASE(sidebar_denies_fullscreen_and_retries_a_canceled_navigation)

@@ -5046,9 +5046,17 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
         if (request.page_id != new_page_id)
             stale_close_preflight_requests.append(request_id);
     }
+    // A close that asked the outgoing page asks the one that took its place: told that the page refused, it would be
+    // dropped, as one asked for while the browser starts was, when the first navigation of the tab brings another process.
     for (auto request_id : stale_close_preflight_requests) {
-        if (auto request = m_pending_close_preflight_requests.take(request_id); request.has_value())
-            request->on_complete(false);
+        if (auto request = m_pending_close_preflight_requests.take(request_id); request.has_value()) {
+            Core::deferred_invoke([weak_this = make_weak_ptr(), on_complete = move(request->on_complete)] mutable {
+                if (weak_this)
+                    weak_this->request_close_preflight(move(on_complete));
+                else
+                    on_complete(false);
+            });
+        }
     }
 
     // Only the outgoing page can take its screenshot.
@@ -5790,6 +5798,15 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         request.value->on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "WebContent crashed while waiting for navigation"sv));
     }
 
+    // Nothing of the page that is gone plays, captures or keeps the screen awake anymore.
+    reset_page_media_state();
+
+    if (crash_reason == WebContentCrashReason::LeftUnresponsive) {
+        m_webdriver_commands_awaiting_crash = move(pending_crash_commands);
+        go_on_from_unresponsive_page(move(crash_state));
+        return;
+    }
+
     enum class RecoveryMode {
         ShowOverlay,
         Restore,
@@ -5824,18 +5841,9 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
     if (Core::EventLoop::current().was_exit_requested())
         return;
 
-    // Closing the tab can destroy this view, so it's closed on a later turn of the event loop.
     if (!respawn_web_content_process_after_crash()) {
-        if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
-            Application::the().cancel_screenshot(*request_id);
-        if (auto pending_screenshot = move(m_pending_screenshot))
-            pending_screenshot->reject(Error::from_string_literal("The tab closed before taking the screenshot"));
         m_webdriver_commands_awaiting_crash = move(pending_crash_commands);
-        finish_closing_browsing_context();
-        Core::deferred_invoke([weak_view = make_weak_ptr()] {
-            if (weak_view && weak_view->on_close)
-                weak_view->on_close();
-        });
+        close_after_failed_respawn();
         return;
     }
 
@@ -5853,6 +5861,41 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         traversable().abandon_history_operations();
     }
 
+    for (auto command_id : pending_crash_commands)
+        complete_webdriver_input_command(command_id, JsonValue {});
+}
+
+// Closing the tab can destroy this view, so it's closed on a later turn of the event loop.
+void ViewImplementation::close_after_failed_respawn()
+{
+    if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
+        Application::the().cancel_screenshot(*request_id);
+    if (auto pending_screenshot = move(m_pending_screenshot))
+        pending_screenshot->reject(Error::from_string_literal("The tab closed before taking the screenshot"));
+    finish_closing_browsing_context();
+    Core::deferred_invoke([weak_view = make_weak_ptr()] {
+        if (weak_view && weak_view->on_close)
+            weak_view->on_close();
+    });
+}
+
+// The user left a page whose process did not answer, and was ended for it. The navigation or traversal that waited for the
+// page starts over from the page of a new process that stands in for it.
+void ViewImplementation::go_on_from_unresponsive_page(CrashState state)
+{
+    if (Core::EventLoop::current().was_exit_requested())
+        return;
+    if (!respawn_web_content_process_after_crash()) {
+        close_after_failed_respawn();
+        return;
+    }
+    if (state.navigation_to_retry.has_value()) {
+        traversable().abandon_history_operations();
+        retry_navigation(state.navigation_to_retry.release_value(), Web::Bindings::NavigationHistoryBehavior::Auto);
+    } else {
+        recover_current_session_history_entry_with_history_operation();
+    }
+    auto pending_crash_commands = move(m_webdriver_commands_awaiting_crash);
     for (auto command_id : pending_crash_commands)
         complete_webdriver_input_command(command_id, JsonValue {});
 }

@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibWebView/ApplyHistoryStep.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/NavigationLoader.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
 
 namespace WebView {
 
@@ -244,11 +248,74 @@ void ApplyHistoryStep::end_changing_navigable_job(ChangingNavigable& changing_na
     m_completed_change_jobs++;
 }
 
-// NB: The page each update was sent to owes its reply, so an update completes once.
-void ApplyHistoryStep::nonchanging_navigable_updated()
+void ApplyHistoryStep::will_update_nonchanging_navigable(Web::HTML::CrossProcessId navigable_id, WebContentPage& page)
 {
+    m_pages_updating_nonchanging_navigables.set(navigable_id, page);
+}
+
+void ApplyHistoryStep::nonchanging_navigable_updated(Web::HTML::CrossProcessId navigable_id)
+{
+    if (!m_pages_updating_nonchanging_navigables.remove(navigable_id))
+        return;
+
     // 18.4. Increment completedNonchangingJobs.
     m_completed_nonchanging_jobs++;
+
+    // 19. Wait for completedNonchangingJobs to equal totalNonchangingJobs.
+    if (m_completed_nonchanging_jobs == m_nonchanging_navigables_that_still_need_updates.size()) {
+        m_nonchanging_update_deadline = nullptr;
+        set_current_session_history_step();
+    }
+}
+
+void ApplyHistoryStep::arm_nonchanging_update_deadline()
+{
+    if (m_nonchanging_update_deadline)
+        return;
+    m_nonchanging_update_deadline = Core::Timer::create_single_shot(nonchanging_update_deadline, [traversable = m_traversable.make_weak_ptr<CanonicalTraversable>(), operation_id = m_operation_id] {
+        // NB: The run can finish its operation, which frees this timer, so it goes on in a task of its own.
+        Core::deferred_invoke([traversable, operation_id] {
+            if (!traversable)
+                return;
+            if (auto* run = traversable->find_history_step_run(operation_id))
+                run->nonchanging_update_deadline_expired();
+        });
+    });
+    m_nonchanging_update_deadline->start();
+}
+
+void ApplyHistoryStep::nonchanging_update_deadline_expired()
+{
+    // NB: Only a run whose own deadline passed gives up its wait. A run that answered meanwhile has no deadline left.
+    if (!m_nonchanging_update_deadline || m_nonchanging_update_deadline->is_active())
+        return;
+    m_nonchanging_update_deadline = nullptr;
+
+    // Counted across the Hub, so a renderer that never answers cannot fill the journal.
+    static u64 refusals = 0;
+
+    // The run gives up waiting for these pages. The update only sets the navigable's history object length and index,
+    // which the page still applies when its event loop gets to it, in order with any later update for the same
+    // navigable, so the page keeps its documents: retiring it would discard what the user has on screen, for a value it
+    // will still set. A page that is gone ends its updates elsewhere: its request is cancelled, or, for a lost displayed
+    // page, crash recovery applies the step again.
+    size_t overdue = 0;
+    m_pages_updating_nonchanging_navigables.remove_all_matching([&](auto navigable_id, auto const& page) {
+        if (!page->is_open())
+            return false;
+        ++overdue;
+        if (is_power_of_two(++refusals)) {
+            warnln("LADYBIRD HISTORY ACK DEADLINE C={} PID={} OP={} NAVIGABLE={} SEQ={} MS={}", refusals,
+                page->client().pid(), m_operation_id, navigable_id, m_operation_sequence_number,
+                nonchanging_update_deadline.to_milliseconds());
+        }
+        return true;
+    });
+    if (overdue == 0)
+        return;
+
+    // 18.4. Increment completedNonchangingJobs, once for each page that did not answer.
+    m_completed_nonchanging_jobs += overdue;
 
     // 19. Wait for completedNonchangingJobs to equal totalNonchangingJobs.
     if (m_completed_nonchanging_jobs == m_nonchanging_navigables_that_still_need_updates.size())
@@ -454,8 +521,11 @@ void ApplyHistoryStep::update_nonchanging_navigables()
     }
 
     // 19. Wait for completedNonchangingJobs to equal totalNonchangingJobs.
-    if (m_completed_nonchanging_jobs == m_nonchanging_navigables_that_still_need_updates.size())
+    if (m_completed_nonchanging_jobs == m_nonchanging_navigables_that_still_need_updates.size()) {
         set_current_session_history_step();
+        return;
+    }
+    arm_nonchanging_update_deadline();
 }
 
 void ApplyHistoryStep::set_current_session_history_step()

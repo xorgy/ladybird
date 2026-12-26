@@ -302,6 +302,10 @@ bool NavigationLoader::navigation_response_is_current() const
 {
     if (!m_navigable || m_navigable->ongoing_navigation() != m_expected_ongoing_navigation)
         return false;
+    // NB: The response can come after the tab closed and its page's process went, before the navigable does.
+    RefPtr<WebContentPage> page = m_navigable->parent() ? m_navigable->reporting_page() : m_navigable->top_level_traversable().page_hosting(*m_navigable);
+    if (page && !page->is_open())
+        return false;
     return m_expected_ongoing_navigation.has<Utf16String>() || m_navigable->active_document().id() == m_displayed_document_id;
 }
 

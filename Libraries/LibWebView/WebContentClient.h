@@ -158,6 +158,12 @@ public:
     virtual void did_misbehave(StringView message_name, StringView reason) override;
     // The process is about to be ended for using more memory than the limit.
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
+
+    // Whether nothing but the tab of the traversable would lose something with the process.
+    bool serves_only(CanonicalTraversable const&) const;
+    // Ends the process, whose main thread does not answer, as the user leaves the page it displays. The tab goes on to
+    // where the user asked for, in another process, instead of showing the crash screen.
+    void end_as_user_leaves_unresponsive_page();
     // A tab that a page of this process belongs to was shown or hidden.
     void did_change_visibility_of_a_tab();
     enum class HTTPCookieAccess : u8 {
@@ -373,6 +379,7 @@ private:
     bool m_rejected_ipc { false };
     RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
     bool m_exceeded_memory_limit { false };
+    bool m_was_left_unresponsive { false };
     // The site of the documents this process hosts, if it has only hosted those of one.
     Optional<Utf16String> m_site_of_hosted_documents;
     Optional<u64> m_image_decoder_client_generation;
