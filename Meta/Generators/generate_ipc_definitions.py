@@ -255,6 +255,9 @@ class Declaration:
     # A struct's fields, an enum's values (by name, or all of them with the numbers C++ gives them), or a variant's
     # alternatives (with a name for Rust).
     members: List[Parameter] = field(default_factory=list)
+    # A file can be neither cloned nor compared, so neither can a type holding one, even inside another type it
+    # declares here (e.g. a Vector of structs that each carry a file).
+    carries_a_file: bool = False
 
     def is_existing_cpp(self) -> bool:
         # The C++ type is defined elsewhere, so only its codec is generated.
@@ -284,8 +287,7 @@ class Declaration:
     def rust_derives(self) -> List[str]:
         derives = ["Clone", "Copy", "Debug", "PartialEq", "Eq"]
         if self.kind != "enum":
-            carries_a_file = any("IPC::File" in member.type for member in self.members)
-            derives = [] if carries_a_file else ["Clone", "Debug", "PartialEq"]
+            derives = [] if self.carries_a_file else ["Clone", "Debug", "PartialEq"]
         for attribute in self.attributes:
             name, _, argument = attribute.partition("=")
             if name == "RustDerive":
@@ -673,6 +675,13 @@ def parse(contents: str) -> Document:
             declaration.members.append(member)
 
         declaration.validate()
+        if declaration.kind != "enum":
+            holders = [existing.name for existing in document.declarations if existing.carries_a_file]
+            declaration.carries_a_file = any(
+                re.search(rf"\b{re.escape(name)}\b", member.type)
+                for member in declaration.members
+                for name in ["IPC::File", *holders]
+            )
         for existing in document.declarations:
             if existing.name == declaration.name:
                 raise RuntimeError(f"Duplicate type: {declaration.name}")
@@ -1084,6 +1093,28 @@ public:
         implementation,
         f"{endpoint.name}Endpoint",
         "static Optional<StringView> name_of_request_that_arrives_raw([[maybe_unused]] i32 message_id)",
+        body.getvalue(),
+    )
+    body = io.StringIO()
+    if endpoint.messages:
+        body.write("\n        switch (message_id) {")
+        for message in endpoint.messages:
+            for name in [message.name, *([message.response_name()] if message.has_response() else [])]:
+                pascal_name = pascal_case(name)
+                body.write(f"""
+        case (int)Messages::{endpoint.name}::MessageID::{pascal_name}:
+            return "{endpoint.name}::{pascal_name}"sv;""")
+        body.write("""
+        default:
+            break;
+        }
+""")
+    body.write('        return "an unknown message"sv;\n')
+    write_method(
+        out,
+        implementation,
+        f"{endpoint.name}Endpoint",
+        "static StringView name_of_message([[maybe_unused]] i32 message_id)",
         body.getvalue(),
     )
     body = io.StringIO()

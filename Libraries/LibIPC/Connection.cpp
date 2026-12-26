@@ -7,15 +7,21 @@
  */
 
 #include <AK/Diagnostics.h>
+#include <AK/HashMap.h>
+#include <AK/MutexProtected.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <AK/TemporaryChange.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/LoopStep.h>
+#include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibIPC/Connection.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Message.h>
 #include <LibIPC/Stub.h>
+
 
 namespace IPC {
 
@@ -91,8 +97,14 @@ ConnectionBase::ConnectionBase(IPC::Stub& local_stub, NonnullOwnPtr<Transport> t
 {
     m_transport->set_up_read_hook([this] {
         NonnullRefPtr protect = *this;
-        drain_messages_from_peer();
+        drain_messages_from_peer(DispatchAfterDrain::Inline);
         handle_messages();
+
+        // A handler may have dropped the last external reference. The transport
+        // owns the hook currently on the stack, so let it return before destroying
+        // the connection. EventReceiver::deferred_invoke retains its receiver.
+        if (ref_count() == 1)
+            deferred_invoke([] { });
     });
 }
 
@@ -144,7 +156,8 @@ void ConnectionBase::send_request(MessageBuffer& request, i32 response_message_i
         time_limit = Core::Timer::create_single_shot(*on_reply.terms().time_limit, [this, request_id] { time_out_request(request_id); });
         time_limit->start();
     }
-    m_unanswered_requests.set(request_id, { endpoint_magic, response_message_id, on_reply.release_callback(), move(time_limit) });
+    m_unanswered_requests.set(request_id, { endpoint_magic, response_message_id, on_reply.release_callback(), move(time_limit), MonotonicTime::now(), false });
+    watch_for_unanswered_requests();
     if (cancellable_request) {
         cancellable_request->did_send([weak_this = make_weak_ptr<ConnectionBase>(), request_id] {
             if (weak_this)
@@ -174,6 +187,81 @@ void ConnectionBase::time_out_request(u64 request_id)
 {
     // NB: The callback can end the connection, and with it the timer that calls this.
     Core::deferred_invoke([on_reply = cancel_request(request_id)] { on_reply(ReplyError::TimedOut); });
+}
+
+static Atomic<i64> s_unanswered_request_report_delay_in_milliseconds { 5000 };
+
+AK::Duration ConnectionBase::unanswered_request_report_delay()
+{
+    return AK::Duration::from_milliseconds(s_unanswered_request_report_delay_in_milliseconds.load(AK::MemoryOrder::memory_order_relaxed));
+}
+
+void ConnectionBase::set_unanswered_request_report_delay_for_testing(AK::Duration delay)
+{
+    s_unanswered_request_report_delay_in_milliseconds.store(delay.to_milliseconds(), AK::MemoryOrder::memory_order_relaxed);
+}
+
+// Counts what goes unanswered by its message, and answers with the count where it is to be reported, at each power of
+// two. A request that may rightly wait for long, as one that asks the user, so hides none of another message.
+static Optional<u64> count_to_report(StringView message_name)
+{
+    static NeverDestroyed<MutexProtected<HashMap<StringView, u64>>> s_counts;
+    // NB: Message names are static strings, and there are only so many.
+    return s_counts->with_locked([&](auto& counts) -> Optional<u64> {
+        auto count = ++counts.ensure(message_name, [] { return 0; });
+        return is_power_of_two(count) ? count : Optional<u64> {};
+    });
+}
+
+void ConnectionBase::report_stall(ByteString const& line)
+{
+    warnln("{}", line);
+}
+
+void ConnectionBase::watch_for_unanswered_requests()
+{
+    if ((m_unanswered_request_timer && m_unanswered_request_timer->is_active()) || !Core::EventLoop::is_running())
+        return;
+    if (!m_unanswered_request_timer)
+        m_unanswered_request_timer = Core::Timer::create_single_shot(unanswered_request_report_delay(), [this] { report_unanswered_requests(); });
+    m_unanswered_request_timer->restart(unanswered_request_report_delay());
+}
+
+void ConnectionBase::report_unanswered_requests()
+{
+    auto delay = unanswered_request_report_delay();
+    auto now = MonotonicTime::now();
+    // NB: The requests are in the order they were sent in.
+    for (auto& [request_id, request] : m_unanswered_requests) {
+        if (request.was_reported || !request.on_reply)
+            continue;
+        auto waited = now - request.sent_at;
+        if (waited < delay) {
+            m_unanswered_request_timer->restart(delay - waited);
+            return;
+        }
+        request.was_reported = true;
+        auto name = name_of_response(request.response_message_id);
+        if (auto count = count_to_report(name); count.has_value())
+            report_stall(ByteString::formatted("LBIPC UNANSWERED C={} PID={} WAIT=async FOR={} ID={} MS={}", *count, Core::System::getpid(), name, request_id, waited.to_milliseconds()));
+    }
+}
+
+void ConnectionBase::report_wait_for_message(StringView awaited_message, AK::Duration waited) const
+{
+    auto count = count_to_report(awaited_message);
+    if (!count.has_value())
+        return;
+    // What the wait passes over tells an answer that is not taken for one from one that never came.
+    auto first_queued = m_unprocessed_messages.is_empty() ? "-"sv : m_unprocessed_messages.first()->message_name();
+    size_t unnumbered_responses = 0;
+    for (auto const& message : m_unprocessed_messages) {
+        if (message->endpoint_magic() != m_local_endpoint_magic && message->request_id() == 0) {
+            if (++unnumbered_responses == 1)
+                first_queued = message->message_name();
+        }
+    }
+    const_cast<ConnectionBase&>(*this).report_stall(ByteString::formatted("LBIPC UNANSWERED C={} PID={} WAIT=sync FOR={} MS={} QUEUED={} UNNUMBERED={} FIRST={}", *count, Core::System::getpid(), awaited_message, waited.to_milliseconds(), m_unprocessed_messages.size(), unnumbered_responses, first_queued));
 }
 
 void ConnectionBase::handle_response(NonnullOwnPtr<Message> response)
@@ -245,7 +333,7 @@ ErrorOr<u64> ConnectionBase::post_sync_request(MessageBuffer& request, i32 respo
     if (result.is_error() && !is_open())
         did_find_transport_closed_during_sync_request();
     TRY(move(result));
-    m_unanswered_requests.set(request_id, { .response_message_id = response_message_id });
+    m_unanswered_requests.set(request_id, { .response_message_id = response_message_id, .sent_at = MonotonicTime::now() });
     return request_id;
 }
 
@@ -364,7 +452,7 @@ void ConnectionBase::dispatch_pending_messages()
 {
     VERIFY(m_owner_thread_id.is_current_thread());
     m_transport->wait_until_incoming_is_current();
-    drain_messages_from_peer();
+    drain_messages_from_peer(DispatchAfterDrain::Inline);
     handle_messages();
 }
 
@@ -380,6 +468,9 @@ void ConnectionBase::handle_messages()
         if (!message)
             continue;
         if (message->endpoint_magic() != m_local_endpoint_magic && message->request_id() == 0) {
+            // NB: Whoever sent the request still waits for this answer.
+            if (auto count = count_to_report(message->message_name()); count.has_value())
+                report_stall(ByteString::formatted("LBIPC UNNUMBERED C={} PID={} RESPONSE={}", *count, Core::System::getpid(), message->message_name()));
             message.clear();
             continue;
         }
@@ -401,28 +492,33 @@ void ConnectionBase::handle_messages()
 
         if (!connection_is_open)
             dbgln("Handling message while connection closed: {}", message->message_name());
-        if (message->endpoint_magic() != m_local_endpoint_magic) {
-            handle_response(message.release_nonnull());
-            continue;
-        }
+        bool is_response = message->endpoint_magic() != m_local_endpoint_magic;
 
         auto request_id = message->request_id();
-        if (request_id != 0)
-            message->set_reply_poster(reply_poster());
-        auto handler_result = m_local_stub.handle(message.release_nonnull());
-        if (handler_result.is_error()) {
-            dbgln("IPC::ConnectionBase::handle_messages: {}", handler_result.error());
-            continue;
+        {
+            Core::LoopStep step { message->message_name(), Core::LoopStep::Kind::Part };
+            if (is_response) {
+                handle_response(message.release_nonnull());
+            } else {
+                if (request_id != 0)
+                    message->set_reply_poster(reply_poster());
+                auto handler_result = m_local_stub.handle(message.release_nonnull());
+                if (handler_result.is_error()) {
+                    dbgln("IPC::ConnectionBase::handle_messages: {}", handler_result.error());
+                    continue;
+                }
+
+                if (!is_open())
+                    continue;
+
+                if (auto response = handler_result.release_value()) {
+                    response->set_request_id(request_id);
+                    if (auto post_result = post_message(*response); post_result.is_error())
+                        dbgln("IPC::ConnectionBase::handle_messages: {}", post_result.error());
+                }
+            }
         }
 
-        if (!is_open())
-            continue;
-
-        if (auto response = handler_result.release_value()) {
-            response->set_request_id(request_id);
-            if (auto post_result = post_message(*response); post_result.is_error())
-                dbgln("IPC::ConnectionBase::handle_messages: {}", post_result.error());
-        }
     }
 }
 
@@ -431,7 +527,7 @@ void ConnectionBase::wait_for_transport_to_become_readable(Optional<MonotonicTim
     m_transport->wait_until_readable(deadline);
 }
 
-ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
+ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer(DispatchAfterDrain dispatch)
 {
     VERIFY(m_owner_thread_id.is_current_thread());
     if (m_died)
@@ -464,7 +560,11 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
         return PeerEOF::Yes;
     }
 
-    if (!m_unprocessed_messages.is_empty()) {
+    // The read hook and explicit dispatch call handle_messages immediately. Nested
+    // dispatch already arranges its own retry when the outer batch unwinds.
+    // Keep the queued dispatch ahead of shutdown on EOF and for synchronous waits.
+    if ((dispatch == DispatchAfterDrain::Deferred || schedule_shutdown == Transport::ShouldShutdown::Yes)
+        && !m_unprocessed_messages.is_empty()) {
         deferred_invoke([this] {
             handle_messages();
         });
@@ -482,7 +582,10 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
 
 OwnPtr<IPC::Message> ConnectionBase::wait_for_response_impl(u32 endpoint_magic, u64 request_id, MayCancel may_cancel, Optional<MonotonicTime> deadline)
 {
-    auto response = wait_for_matching_message([&](auto const& message) { return message.endpoint_magic() == endpoint_magic && message.request_id() == request_id; }, may_cancel, deadline);
+    auto awaited_message = "a response"sv;
+    if (auto request = m_unanswered_requests.find(request_id); request != m_unanswered_requests.end())
+        awaited_message = name_of_message(endpoint_magic, request->value.response_message_id);
+    auto response = wait_for_matching_message([&](auto const& message) { return message.endpoint_magic() == endpoint_magic && message.request_id() == request_id; }, may_cancel, deadline, awaited_message);
     if (!response)
         return {};
     auto request = m_unanswered_requests.take(request_id);
@@ -499,13 +602,15 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_response_impl(u32 endpoint_magic, 
 
 OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel may_cancel, Optional<MonotonicTime> deadline)
 {
-    return wait_for_matching_message([&](auto const& message) { return message.endpoint_magic() == endpoint_magic && message.message_id() == message_id; }, may_cancel, deadline);
+    return wait_for_matching_message([&](auto const& message) { return message.endpoint_magic() == endpoint_magic && message.message_id() == message_id; }, may_cancel, deadline, name_of_message(endpoint_magic, message_id));
 }
 
-OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Message const&)> const& matches, MayCancel may_cancel, Optional<MonotonicTime> deadline)
+OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Message const&)> const& matches, MayCancel may_cancel, Optional<MonotonicTime> deadline, StringView awaited_message)
 {
     VERIFY(m_owner_thread_id.is_current_thread());
     TemporaryChange waiting_for_sync_response { m_is_waiting_for_sync_response, true };
+    // NB: The report of the wait names the message.
+    Core::LoopSite site { "ipc-response"sv };
     bool peer_disconnected_during_wait = false;
 
     // NB: The canceller knows the transport before this thread looks at its flag, so it cannot slip in between that look
@@ -533,6 +638,9 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Mes
         return {};
     };
 
+    auto began_waiting_at = MonotonicTime::now();
+    auto next_report_after = unanswered_request_report_delay();
+
     for (;;) {
         // NB: A response that a cancelled wait leaves behind is not dispatched, as it is not for this endpoint.
         if (canceller && canceller->is_cancelled())
@@ -558,7 +666,12 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Mes
         if (deadline.has_value() && MonotonicTime::now() >= *deadline)
             return {};
 
-        wait_for_transport_to_become_readable(deadline);
+        if (auto waited = MonotonicTime::now() - began_waiting_at; waited >= next_report_after) {
+            report_wait_for_message(awaited_message, waited);
+            next_report_after = waited + waited;
+        }
+        auto report_at = began_waiting_at + next_report_after;
+        wait_for_transport_to_become_readable(deadline.has_value() ? min(*deadline, report_at) : report_at);
         if (drain_messages_from_peer() == PeerEOF::Yes) {
             peer_disconnected_during_wait = true;
             break;

@@ -13,10 +13,12 @@
 #include <AK/MemoryStream.h>
 #include <AK/Queue.h>
 #include <AK/RefPtr.h>
+#include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibIPC/Connection.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
@@ -94,6 +96,7 @@ public:
     using ConnectionBase::MayCancel;
     using ConnectionBase::PeerEOF;
     using ConnectionBase::post_sync_request;
+    using ConnectionBase::wait_for_response_impl;
     using ConnectionBase::wait_for_transport_to_become_readable;
 
     virtual void die() override { ++m_die_count; }
@@ -115,6 +118,9 @@ public:
     {
         return wait_for_specific_endpoint_message_impl(endpoint_magic, message_id, may_cancel, deadline);
     }
+
+    virtual void report_stall(ByteString const& line) override { reported_stalls.append(line); }
+    Vector<ByteString> reported_stalls;
 
 protected:
     OwnPtr<IPC::Message> try_parse_message(IPC::ReceivedMessageBytes const& received_bytes, Queue<IPC::Attachment>&) override
@@ -710,4 +716,52 @@ TEST_CASE(sync_wait_on_a_closed_peer_that_owns_this_process_shuts_down)
 
     while (loop.pump(Core::EventLoop::WaitMode::PollForEvents) != 0)
         ;
+}
+
+// An answer that does not carry the number of its request leaves the caller waiting for good, so it has to say so.
+TEST_CASE(a_response_without_the_number_of_its_request_is_reported_while_the_request_waits)
+{
+    static constexpr u32 PEER_MAGIC = TEST_MAGIC + 1;
+    auto previous_delay = IPC::ConnectionBase::unanswered_request_report_delay();
+    IPC::ConnectionBase::set_unanswered_request_report_delay_for_testing(AK::Duration::from_milliseconds(50));
+    ScopeGuard restore_delay = [&] { IPC::ConnectionBase::set_unanswered_request_report_delay_for_testing(previous_delay); };
+
+    Core::EventLoop loop;
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+    auto request_id = TRY_OR_FAIL(connection->post_sync_request(TestMessage { OTHER_MESSAGE_ID }, TARGET_MESSAGE_ID));
+
+    connection->inject_unprocessed_message(make<TestMessage>(TARGET_MESSAGE_ID, 0, PEER_MAGIC));
+    EXPECT(!connection->wait_for_response_impl(PEER_MAGIC, request_id, TestConnection::MayCancel::No, MonotonicTime::now() + AK::Duration::from_milliseconds(80)));
+    EXPECT_EQ(connection->reported_stalls.size(), 1u);
+    EXPECT(connection->reported_stalls[0].contains("WAIT=sync"sv));
+    EXPECT(connection->reported_stalls[0].contains("UNNUMBERED=1"sv));
+
+    connection->handle_messages();
+    EXPECT_EQ(stub.handle_count(), 0u);
+    EXPECT_EQ(connection->reported_stalls.size(), 2u);
+    EXPECT(connection->reported_stalls[1].starts_with("LBIPC UNNUMBERED"sv));
+}
+
+TEST_CASE(an_asynchronous_request_that_nobody_answers_is_reported_once)
+{
+    auto previous_delay = IPC::ConnectionBase::unanswered_request_report_delay();
+    IPC::ConnectionBase::set_unanswered_request_report_delay_for_testing(AK::Duration::from_milliseconds(50));
+    ScopeGuard restore_delay = [&] { IPC::ConnectionBase::set_unanswered_request_report_delay_for_testing(previous_delay); };
+
+    Core::EventLoop loop;
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+    auto request = TRY_OR_FAIL(TestMessage { OTHER_MESSAGE_ID }.encode());
+    connection->send_request(request, TARGET_MESSAGE_ID, [](auto) { });
+
+    // Long enough for a second report.
+    bool timed_out = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(250), [&] { timed_out = true; });
+    timer->start();
+    loop.spin_until([&] { return timed_out; });
+    EXPECT_EQ(connection->reported_stalls.size(), 1u);
+    EXPECT(connection->reported_stalls[0].contains("WAIT=async"sv));
 }

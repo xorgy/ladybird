@@ -9,10 +9,12 @@ use std::collections::hash_map::Entry;
 #[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use crate::connection::CallError;
 use crate::receive_queue::ReceivedMessage;
-use crate::transport::{lock, time_remaining_until, wait, wait_for};
+use crate::stall;
+use crate::transport::{lock, time_remaining_until, wait_for};
 use crate::wire::{ABANDONED_REQUEST_MESSAGE_ID, DecodeError, EndpointMessage, MessageHeader};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +65,7 @@ pub(crate) enum WaitError {
 pub(crate) struct ResponseSlot {
     request_id: u64,
     key: ResponseKey,
+    response_name: &'static str,
     state: Mutex<SlotState>,
     settled: Condvar,
     #[cfg(all(test, unix))]
@@ -70,10 +73,11 @@ pub(crate) struct ResponseSlot {
 }
 
 impl ResponseSlot {
-    fn new(request_id: u64, key: ResponseKey) -> Self {
+    fn new(request_id: u64, key: ResponseKey, response_name: &'static str) -> Self {
         Self {
             request_id,
             key,
+            response_name,
             state: Mutex::new(SlotState::Waiting),
             settled: Condvar::new(),
             #[cfg(all(test, unix))]
@@ -116,22 +120,29 @@ impl ResponseSlot {
 
     pub(crate) fn wait_until(&self, deadline: Option<ak::time::MonotonicTime>) -> Result<ReceivedMessage, WaitError> {
         let mut state = lock(&self.state);
+        let began_waiting_at = Instant::now();
+        let mut next_report_after = stall::REPORT_DELAY;
         loop {
             if let Some(outcome) = Self::take_outcome(&mut state) {
                 return outcome;
             }
             #[cfg(all(test, unix))]
             self.is_waited_on.store(true, Ordering::Release);
-            state = match deadline {
-                Some(deadline) => {
-                    let Some(remaining) = time_remaining_until(deadline) else {
-                        *state = SlotState::Cancelled;
-                        return Err(WaitError::TimedOut);
-                    };
-                    wait_for(&self.settled, state, remaining).0
-                }
-                None => wait(&self.settled, state),
-            };
+            let mut longest_wait = next_report_after.saturating_sub(began_waiting_at.elapsed());
+            if let Some(deadline) = deadline {
+                let Some(remaining) = time_remaining_until(deadline) else {
+                    *state = SlotState::Cancelled;
+                    return Err(WaitError::TimedOut);
+                };
+                longest_wait = longest_wait.min(remaining);
+            }
+            state = wait_for(&self.settled, state, longest_wait).0;
+
+            let waited = began_waiting_at.elapsed();
+            if waited >= next_report_after && matches!(*state, SlotState::Waiting) {
+                stall::report(stall::Wait::Sync, self.response_name, self.request_id, waited);
+                next_report_after = waited * 2;
+            }
         }
     }
 
@@ -165,6 +176,9 @@ pub(crate) type ResponseCallback =
 /// An asynchronous request whose response has not come.
 pub(crate) struct PendingCall {
     key: ResponseKey,
+    response_name: &'static str,
+    sent_at: Instant,
+    was_reported: bool,
     // None once the request was cancelled. The peer still answers it, or lets go of it.
     pub(crate) on_response: Option<ResponseCallback>,
 }
@@ -190,6 +204,33 @@ struct Slots {
     by_request: HashMap<u64, Waiting>,
     last_request_id: u64,
     is_over: bool,
+    /// When an asynchronous request that waits next has waited for long enough to be reported. There is no timer for
+    /// this: whatever arrives or is sent after that looks.
+    next_call_report_at: Option<Instant>,
+}
+
+impl Slots {
+    fn report_unanswered_calls(&mut self) {
+        let now = Instant::now();
+        if self.next_call_report_at.is_none_or(|at| now < at) {
+            return;
+        }
+        let mut next_report_at = None;
+        for (&request_id, waiting) in &mut self.by_request {
+            let Waiting::Call(call) = waiting else { continue };
+            if call.was_reported {
+                continue;
+            }
+            let report_at = call.sent_at + stall::REPORT_DELAY;
+            if now >= report_at {
+                call.was_reported = true;
+                stall::report(stall::Wait::Async, call.response_name, request_id, now - call.sent_at);
+            } else {
+                next_report_at = Some(next_report_at.map_or(report_at, |at: Instant| at.min(report_at)));
+            }
+        }
+        self.next_call_report_at = next_report_at;
+    }
 }
 
 /// Takes the responses to synchronous requests out of what arrives on a transport, before the transport's owner sees
@@ -202,13 +243,13 @@ pub(crate) struct ResponseRouter {
 
 impl ResponseRouter {
     /// None once the connection is over.
-    pub(crate) fn expect_response(&self, key: ResponseKey) -> Option<Arc<ResponseSlot>> {
+    pub(crate) fn expect_response(&self, key: ResponseKey, response_name: &'static str) -> Option<Arc<ResponseSlot>> {
         let mut slots = lock(&self.slots);
         if slots.is_over {
             return None;
         }
         slots.last_request_id += 1;
-        let slot = Arc::new(ResponseSlot::new(slots.last_request_id, key));
+        let slot = Arc::new(ResponseSlot::new(slots.last_request_id, key, response_name));
         slots
             .by_request
             .insert(slot.request_id, Waiting::Thread(Arc::clone(&slot)));
@@ -217,15 +258,26 @@ impl ResponseRouter {
 
     /// As `expect_response()`, for a response that the dispatcher takes to the callback. Answers with the number the
     /// request has to be sent with.
-    pub(crate) fn expect_call(&self, key: ResponseKey, on_response: ResponseCallback) -> Result<u64, ResponseCallback> {
+    pub(crate) fn expect_call(
+        &self,
+        key: ResponseKey,
+        response_name: &'static str,
+        on_response: ResponseCallback,
+    ) -> Result<u64, ResponseCallback> {
         let mut slots = lock(&self.slots);
         if slots.is_over {
             return Err(on_response);
         }
         slots.last_request_id += 1;
         let request_id = slots.last_request_id;
+        slots.report_unanswered_calls();
+        let sent_at = Instant::now();
+        slots.next_call_report_at.get_or_insert(sent_at + stall::REPORT_DELAY);
         let call = PendingCall {
             key,
+            response_name,
+            sent_at,
+            was_reported: false,
             on_response: Some(on_response),
         };
         slots.by_request.insert(request_id, Waiting::Call(call));
@@ -293,8 +345,10 @@ impl ResponseRouter {
         let Some(header) = MessageHeader::read(message.bytes()) else {
             return Some(message);
         };
+        let mut slots = lock(&self.slots);
+        slots.report_unanswered_calls();
         // NB: The peer numbers its own requests, which can have the number of one of ours.
-        let slot = match lock(&self.slots).by_request.entry(header.request_id) {
+        let slot = match slots.by_request.entry(header.request_id) {
             Entry::Occupied(waiting)
                 if matches!(waiting.get(), Waiting::Thread(_)) && waiting.get().expects(header) =>
             {
@@ -302,6 +356,7 @@ impl ResponseRouter {
             }
             _ => return Some(message),
         };
+        drop(slots);
         if let Waiting::Thread(slot) = slot {
             slot.settle(if header.message_id == ABANDONED_REQUEST_MESSAGE_ID {
                 SlotState::Abandoned
@@ -396,7 +451,7 @@ mod tests {
             Ok(())
         });
         let response = MessageHeader {
-            request_id: first.expect_call(RESPONSE, callback).ok().unwrap(),
+            request_id: first.expect_call(RESPONSE, "Response", callback).ok().unwrap(),
             endpoint_magic: RESPONSE.endpoint_magic,
             message_id: RESPONSE.message_id,
         };
@@ -419,7 +474,7 @@ mod tests {
     #[test]
     fn a_response_goes_to_its_slot_and_is_not_told_of() {
         let routed = routed();
-        let slot = routed.router.expect_response(RESPONSE).unwrap();
+        let slot = routed.router.expect_response(RESPONSE, "Response").unwrap();
         let other = ResponseKey {
             message_id: 3,
             ..RESPONSE
@@ -446,8 +501,8 @@ mod tests {
     #[test]
     fn responses_go_to_the_slots_of_their_requests_in_any_order() {
         let routed = routed();
-        let first = routed.router.expect_response(RESPONSE).unwrap();
-        let second = routed.router.expect_response(RESPONSE).unwrap();
+        let first = routed.router.expect_response(RESPONSE, "Response").unwrap();
+        let second = routed.router.expect_response(RESPONSE, "Response").unwrap();
         routed.peer.post_message(response_to(&second, 2), vec![]).unwrap();
         routed.peer.post_message(response_to(&first, 1), vec![]).unwrap();
         assert_eq!(payload(&first.wait().unwrap()), 1);
@@ -457,12 +512,12 @@ mod tests {
     #[test]
     fn the_response_to_an_abandoned_request_is_dropped() {
         let routed = routed();
-        let gave_up = routed.router.expect_response(RESPONSE).unwrap();
+        let gave_up = routed.router.expect_response(RESPONSE, "Response").unwrap();
         gave_up.cancel();
         assert_eq!(gave_up.wait().err(), Some(WaitError::Cancelled));
-        let abandoned = routed.router.expect_response(RESPONSE).unwrap();
+        let abandoned = routed.router.expect_response(RESPONSE, "Response").unwrap();
         abandoned.cancel();
-        let waiting = routed.router.expect_response(RESPONSE).unwrap();
+        let waiting = routed.router.expect_response(RESPONSE, "Response").unwrap();
         for (slot, number) in [(&gave_up, 1), (&abandoned, 2), (&waiting, 3)] {
             routed.peer.post_message(response_to(slot, number), vec![]).unwrap();
         }
@@ -473,10 +528,10 @@ mod tests {
     #[test]
     fn cancelling_before_the_wait_fails_it_and_drops_the_late_response() {
         let routed = routed();
-        let cancelled = routed.router.expect_response(RESPONSE).unwrap();
+        let cancelled = routed.router.expect_response(RESPONSE, "Response").unwrap();
         cancelled.cancel();
         assert_eq!(cancelled.wait().err(), Some(WaitError::Cancelled));
-        let waiting = routed.router.expect_response(RESPONSE).unwrap();
+        let waiting = routed.router.expect_response(RESPONSE, "Response").unwrap();
         for (slot, number) in [(&cancelled, 1), (&waiting, 2)] {
             routed.peer.post_message(response_to(slot, number), vec![]).unwrap();
         }
@@ -487,7 +542,7 @@ mod tests {
     #[test]
     fn cancelling_ends_a_wait_that_is_under_way_and_drops_the_late_response() {
         let routed = routed();
-        let cancelled = routed.router.expect_response(RESPONSE).unwrap();
+        let cancelled = routed.router.expect_response(RESPONSE, "Response").unwrap();
         let waiter = std::thread::spawn({
             let cancelled = Arc::clone(&cancelled);
             move || cancelled.wait().map(|_| ())
@@ -497,7 +552,7 @@ mod tests {
         }
         cancelled.cancel();
         assert_eq!(waiter.join().unwrap().unwrap_err(), WaitError::Cancelled);
-        let waiting = routed.router.expect_response(RESPONSE).unwrap();
+        let waiting = routed.router.expect_response(RESPONSE, "Response").unwrap();
         for (slot, number) in [(&cancelled, 1), (&waiting, 2)] {
             routed.peer.post_message(response_to(slot, number), vec![]).unwrap();
         }
@@ -508,8 +563,8 @@ mod tests {
     #[test]
     fn cancelling_drops_a_response_that_arrived_and_was_not_taken() {
         let routed = routed();
-        let cancelled = routed.router.expect_response(RESPONSE).unwrap();
-        let waiting = routed.router.expect_response(RESPONSE).unwrap();
+        let cancelled = routed.router.expect_response(RESPONSE, "Response").unwrap();
+        let waiting = routed.router.expect_response(RESPONSE, "Response").unwrap();
         for (slot, number) in [(&cancelled, 1), (&waiting, 2)] {
             routed.peer.post_message(response_to(slot, number), vec![]).unwrap();
         }
@@ -522,11 +577,11 @@ mod tests {
     #[test]
     fn cancelling_after_the_response_was_taken_changes_nothing() {
         let routed = routed();
-        let answered = routed.router.expect_response(RESPONSE).unwrap();
+        let answered = routed.router.expect_response(RESPONSE, "Response").unwrap();
         routed.peer.post_message(response_to(&answered, 1), vec![]).unwrap();
         assert_eq!(payload(&answered.wait().unwrap()), 1);
         answered.cancel();
-        let waiting = routed.router.expect_response(RESPONSE).unwrap();
+        let waiting = routed.router.expect_response(RESPONSE, "Response").unwrap();
         routed.peer.post_message(response_to(&waiting, 2), vec![]).unwrap();
         assert_eq!(payload(&waiting.wait().unwrap()), 2);
     }
@@ -534,9 +589,9 @@ mod tests {
     #[test]
     fn a_request_that_was_not_sent_leaves_no_slot() {
         let routed = routed();
-        let unsent = routed.router.expect_response(RESPONSE).unwrap();
+        let unsent = routed.router.expect_response(RESPONSE, "Response").unwrap();
         routed.router.forget(unsent.request_id());
-        let sent = routed.router.expect_response(RESPONSE).unwrap();
+        let sent = routed.router.expect_response(RESPONSE, "Response").unwrap();
         assert_ne!(sent.request_id(), unsent.request_id());
         routed.peer.post_message(response_to(&sent, 1), vec![]).unwrap();
         assert_eq!(payload(&sent.wait().unwrap()), 1);
@@ -545,23 +600,23 @@ mod tests {
     #[test]
     fn the_peer_leaving_fails_the_slots_that_its_last_messages_did_not_fill() {
         let routed = routed();
-        let answered = routed.router.expect_response(RESPONSE).unwrap();
-        let unanswered = routed.router.expect_response(RESPONSE).unwrap();
+        let answered = routed.router.expect_response(RESPONSE, "Response").unwrap();
+        let unanswered = routed.router.expect_response(RESPONSE, "Response").unwrap();
         routed.peer.post_message(response_to(&answered, 1), vec![]).unwrap();
         routed.peer.close_after_sending_all_pending_messages();
         assert_eq!(unanswered.wait().err(), Some(WaitError::Disconnected));
         assert_eq!(payload(&answered.wait().unwrap()), 1);
-        assert!(routed.router.expect_response(RESPONSE).is_none());
+        assert!(routed.router.expect_response(RESPONSE, "Response").is_none());
     }
 
     #[test]
     fn closing_fails_the_slots() {
         let routed = routed();
-        let slot = routed.router.expect_response(RESPONSE).unwrap();
+        let slot = routed.router.expect_response(RESPONSE, "Response").unwrap();
         let waiter = std::thread::spawn(move || slot.wait().map(|_| ()));
         routed.transport.close();
         assert_eq!(waiter.join().unwrap().unwrap_err(), WaitError::Disconnected);
-        assert!(routed.router.expect_response(RESPONSE).is_none());
+        assert!(routed.router.expect_response(RESPONSE, "Response").is_none());
     }
 
     #[test]
@@ -571,7 +626,7 @@ mod tests {
         assert!(transport.receive().is_none());
         let router = Arc::new(ResponseRouter::default());
         transport.set_response_router(Arc::clone(&router));
-        assert!(router.expect_response(RESPONSE).is_none());
+        assert!(router.expect_response(RESPONSE, "Response").is_none());
     }
 
     #[test]
@@ -580,5 +635,32 @@ mod tests {
         let peer = Transport::from_handle(handle).unwrap();
         peer.post_message(message(RESPONSE, 1, 1), vec![]).unwrap();
         assert_eq!(payload(&transport.receive().unwrap()), 1);
+    }
+
+    #[test]
+    fn a_wait_that_nobody_answers_is_reported_each_time_it_has_doubled() {
+        let router = ResponseRouter::default();
+        let slot = router.expect_response(RESPONSE, "Lost").unwrap();
+        let deadline = ak::time::MonotonicTime::now() + ak::time::Duration::from_milliseconds(350);
+        assert_eq!(slot.wait_until(Some(deadline)).err(), Some(WaitError::TimedOut));
+        let reports = stall::testing::take_reports();
+        assert_eq!(reports, [(stall::Wait::Sync, "Lost", slot.request_id()); 2]);
+    }
+
+    #[test]
+    fn an_asynchronous_request_that_nobody_answers_is_reported_once_as_others_are_made() {
+        let router = ResponseRouter::default();
+        let call = |name| router.expect_call(RESPONSE, name, Box::new(|_| Ok(()))).ok().unwrap();
+        let lost = call("Lost");
+        std::thread::sleep(stall::REPORT_DELAY / 2);
+        call("Later");
+        assert!(stall::testing::take_reports().is_empty());
+        std::thread::sleep(stall::REPORT_DELAY * 6 / 10);
+        call("Newest");
+        assert_eq!(stall::testing::take_reports(), [(stall::Wait::Async, "Lost", lost)]);
+        std::thread::sleep(stall::REPORT_DELAY * 2);
+        call("After");
+        let names: Vec<_> = stall::testing::take_reports().iter().map(|report| report.1).collect();
+        assert!(names.contains(&"Later") && names.contains(&"Newest") && names.len() == 2);
     }
 }

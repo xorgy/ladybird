@@ -6,6 +6,7 @@
 
 #include <AK/AllOf.h>
 #include <AK/NonnullOwnPtr.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/System.h>
 #include <LibIPC/File.h>
@@ -232,6 +233,7 @@ void Transport::set_up_read_hook(Function<void()> hook)
     m_on_read_hook = move(hook);
     m_read_hook_notifier = Core::Notifier::construct(Core::Notifier::Kind::Pipe, m_read_hook_pipe, Core::NotificationType::Read);
     m_read_hook_notifier->on_activation = [this] {
+        Core::LoopSite site { "ipc-read"sv };
 #if defined(AK_OS_WINDOWS)
         FFI::ipc_drain_read_notification_pipe(m_read_hook_pipe.native());
 #else
@@ -260,6 +262,26 @@ void Transport::set_incoming_message_observer(Function<void(ReadonlyBytes)> obse
     FFI::ipc_transport_set_incoming_message_observer(m_transport, &owned_observer);
 }
 
+void Transport::set_incoming_message_taker(Optional<MessageTaker> taker)
+{
+    if (!taker.has_value()) {
+        FFI::ipc_transport_set_incoming_message_taker(m_transport, nullptr);
+        return;
+    }
+    // NB: The transport owns the taker, and releases the one it replaces once that no longer runs.
+    FFI::CppIncomingMessageTaker const owned_taker {
+        .context = new MessageTaker(taker.release_value()),
+        .wants = [](void* taker, ReadonlyBytes bytes) { return static_cast<MessageTaker*>(taker)->wants(bytes); },
+        .take = [](void* taker, ReadonlyBytes bytes, ReadonlySpan<RawAttachment> raw_attachments) {
+            Queue<Attachment> attachments;
+            for (auto& attachment : adopt_raw_attachments(raw_attachments))
+                attachments.enqueue(move(attachment));
+            static_cast<MessageTaker*>(taker)->take(bytes, attachments); },
+        .release = [](void* taker) { delete static_cast<MessageTaker*>(taker); },
+    };
+    FFI::ipc_transport_set_incoming_message_taker(m_transport, &owned_taker);
+}
+
 bool Transport::is_open() const
 {
     return FFI::ipc_transport_is_open(m_transport);
@@ -273,6 +295,17 @@ void Transport::close()
 void Transport::close_after_sending_all_pending_messages()
 {
     FFI::ipc_transport_close_after_sending_all_pending_messages(m_transport);
+}
+
+void Transport::shut_down_writing()
+{
+    FFI::ipc_transport_shut_down_writing(m_transport);
+}
+
+bool Transport::wait_until_peer_closes(MonotonicTime deadline)
+{
+    // NB: Rust checks the deadline on the clock MonotonicTime reads, as for wait_until_readable().
+    return FFI::ipc_transport_wait_until_peer_closes(m_transport, deadline.nanoseconds());
 }
 
 void Transport::wait_until_readable(Optional<MonotonicTime> deadline)
@@ -289,6 +322,11 @@ void Transport::interrupt_wait_until_readable()
 void Transport::flush()
 {
     FFI::ipc_transport_flush(m_transport);
+}
+
+void Transport::report_long_loop_steps_on_arrival()
+{
+    FFI::ipc_set_arrival_probe([] { Core::LoopStep::report_if_long(); });
 }
 
 void Transport::wait_until_incoming_is_current()

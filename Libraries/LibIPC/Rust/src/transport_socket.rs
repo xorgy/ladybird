@@ -32,16 +32,15 @@ pub use crate::receive_queue::{PayloadBytes, ReceivedMessage};
 use crate::socket::{self, MAX_TRANSFER_FDS};
 use crate::transport::{
     ArrivalListener, AtomicIoThreadState, AttentionList, IDLE_MEMORY_RELEASE_DELAY_IN_MILLISECONDS, Inbox, Incoming,
-    IncomingMessageObserver, IoThreadMembership, IoThreadState, OutgoingPayload, OwnedPayload, SharesIoThread,
-    is_shared_io_thread, lock, release_unused_allocator_memory, start_shared_io_thread, wait_for,
+    IncomingMessageObserver, IncomingMessageTaker, IoThreadMembership, IoThreadState, OutgoingPayload, OwnedPayload,
+    SharesIoThread, is_shared_io_thread, lock, release_unused_allocator_memory, start_shared_io_thread, wait_for,
 };
-use crate::{MAX_MESSAGE_ATTACHMENT_COUNT, MAX_MESSAGE_PAYLOAD_SIZE};
+use crate::{MAX_INLINE_PAYLOAD_SIZE, MAX_MESSAGE_ATTACHMENT_COUNT, MAX_MESSAGE_PAYLOAD_SIZE};
 
 const HEADER_SIZE: usize = 12;
 const PAYLOAD_FRAME: u8 = 0;
 const ATTACHMENTS_FRAME: u8 = 1;
 const SHARED_MEMORY_PAYLOAD_FRAME: u8 = 2;
-const MAX_INLINE_PAYLOAD_SIZE: usize = 64 * 1024;
 const SOCKET_BUFFER_SIZE: usize = 128 * 1024;
 const MAX_UNPROCESSED_BUFFER_SIZE: usize = 128 * 1024 * 1024;
 // NB: Frames are parsed after every read, and one read takes the descriptors of at most one sendmsg(). So, the most a
@@ -1178,6 +1177,12 @@ impl TransportSocket {
         self.shared.inbox.set_incoming_message_observer(observer)
     }
 
+    /// Sets what the IO thread offers every message that arrives from now on, before the owner gets to see it. Once this
+    /// returns, the taker it gives back is no longer running.
+    pub fn set_incoming_message_taker(&self, taker: Option<IncomingMessageTaker>) -> Option<IncomingMessageTaker> {
+        self.shared.inbox.set_incoming_message_taker(taker)
+    }
+
     /// Lets the transport write to its read-notification pipe again, once the owner has drained it.
     pub fn acknowledge_read_notification(&self) {
         self.shared.inbox.acknowledge_read_notification();
@@ -1187,6 +1192,31 @@ impl TransportSocket {
     /// already pending.
     pub fn schedule_read_notification_if_readable(&self) {
         self.shared.inbox.schedule_read_notification_if_readable();
+    }
+
+    /// Tells the peer that nothing more comes from this end, and refuses what is posted from now on, while this end
+    /// keeps reading what the peer sends. What waited to be sent is dropped. A peer that closes its own end once it
+    /// hears this has sent all it ever will, so a process that leaves after `wait_until_peer_closes()` never has its
+    /// peer post to an end that is gone, which can lose the peer's attachments.
+    pub fn shut_down_writing(&self) {
+        let backlog = {
+            let mut send = lock(&self.shared.send);
+            // NB: The socket stays this transport's while IO runs, as stopping takes it only under the send lock.
+            if self.shared.io_thread_state.load() != IoThreadState::Running
+                || self.shared.send_failed.swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
+            socket::shutdown(self.shared.socket, Shutdown::Write);
+            self.shared.sent.notify_all();
+            send.take_backlog()
+        };
+        drop(backlog);
+    }
+
+    /// Drops what the peer sends until it has closed its end, and answers whether it did so by the deadline.
+    pub fn wait_until_peer_closes(&self, deadline: MonotonicTime) -> bool {
+        self.shared.inbox.discard_until_peer_eof(deadline)
     }
 
     /// Sends what is queued, then closes this end, which tells the peer that it is gone.
@@ -1556,6 +1586,48 @@ mod tests {
         transport.close();
         assert_peer_sees_end(&mut peer);
         drop(duplicate);
+    }
+
+    // NB: The exit of a client (WebContent) that ends its RequestServer connections first: the server sees the end at
+    //     once, and whatever it posted before it closed its own end, descriptors included, reaches the client.
+    #[test]
+    fn shutting_down_writing_waits_for_the_peer_and_takes_what_it_posted_until_then() {
+        for _ in 0..100 {
+            let (client, server) = paired();
+            let (reader, writer) = std::io::pipe().unwrap();
+            server
+                .post_message(vec![3], vec![Attachment::from(OwnedFd::from(writer))])
+                .unwrap();
+            client.post_message(vec![1], Vec::new()).unwrap();
+            client.shut_down_writing();
+            assert!(!client.is_open());
+            assert_eq!(
+                client.post_message(vec![2], Vec::new()).unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            assert_eq!(server.receive().unwrap().bytes(), [1]);
+            assert!(server.receive().is_none());
+            assert!(!server.is_open());
+            server.close();
+            let deadline = MonotonicTime::now() + ak::time::Duration::from_seconds(20);
+            assert!(client.wait_until_peer_closes(deadline));
+            // NB: The client dropped the message, and the descriptor that came with it.
+            assert_pipe_closed(reader);
+            client.shut_down_writing();
+            client.close();
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_peer_to_close_ends_at_the_deadline() {
+        let (client, server) = paired();
+        client.shut_down_writing();
+        assert!(server.receive().is_none());
+        let deadline = MonotonicTime::now() + ak::time::Duration::from_milliseconds(20);
+        assert!(!client.wait_until_peer_closes(deadline));
+        assert!(MonotonicTime::now() >= deadline);
+        drop(server);
+        assert!(client.wait_until_peer_closes(MonotonicTime::now() + ak::time::Duration::from_seconds(20)));
     }
 
     #[test]
@@ -1931,6 +2003,22 @@ mod tests {
                 });
             }
         });
+    }
+
+    // NB: The probe is what says that the main thread hangs, so an arrival has to run it whether or not that thread takes
+    //     anything, and with no lock held that the thread could hold.
+    #[test]
+    fn an_arrival_runs_the_probe_though_nobody_takes_it() {
+        static ARRIVALS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn probe() {
+            ARRIVALS.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::stall::set_arrival_probe(probe);
+        let (client, server) = paired();
+        let before = ARRIVALS.load(Ordering::Relaxed);
+        client.post_message(vec![1], Vec::new()).unwrap();
+        until(|| (ARRIVALS.load(Ordering::Relaxed) > before).then_some(()));
+        until(|| server.has_incoming_messages().then_some(()));
     }
 
     #[test]

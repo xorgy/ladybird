@@ -257,7 +257,7 @@ impl<Local: Endpoint, Peer: Endpoint> Connection<Local, Peer> {
         let key = ResponseKey::of::<Request::Response>();
         let request_id = self
             .response_router
-            .expect_call(key, on_response)
+            .expect_call(key, core::any::type_name::<Request::Response>(), on_response)
             .map_err(|on_response| {
                 UnsentCall::new(
                     PostError::Transport(std::io::ErrorKind::NotConnected.into()),
@@ -407,7 +407,10 @@ impl<Local: Endpoint, Peer: Endpoint> Connection<Local, Peer> {
         let (mut bytes, attachments) = request.encode_message().map_err(RequestError::Encode)?;
         let slot = self
             .response_router
-            .expect_response(ResponseKey::of::<Request::Response>())
+            .expect_response(
+                ResponseKey::of::<Request::Response>(),
+                core::any::type_name::<Request::Response>(),
+            )
             .ok_or(RequestError::Disconnected)?;
         set_request_id(&mut bytes, slot.request_id());
         if let Err(error) = self.transport.post_message(bytes, attachments) {

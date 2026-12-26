@@ -19,6 +19,7 @@
 #include <AK/ThreadID.h>
 #include <AK/Time.h>
 #include <LibCore/EventReceiver.h>
+#include <LibCore/Forward.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/FfiConnection.h>
 #include <LibIPC/Forward.h>
@@ -85,6 +86,11 @@ public:
     // Sends a request that the peer answers when it can. The callback runs once, in order with the messages that arrive,
     // or from the event loop once it is clear that no reply comes. It never runs before this returns, nor inside die().
     void send_request(MessageBuffer&, i32 response_message_id, ReplyCallback<NonnullOwnPtr<Message>>);
+
+    // A request that nobody answers says so in the log once it has waited this long: a synchronous one while it still
+    // blocks its thread, and again each time the wait has doubled, and an asynchronous one once.
+    static AK::Duration unanswered_request_report_delay();
+    static void set_unanswered_request_report_delay_for_testing(AK::Duration);
 
     void shutdown();
     virtual void die() { }
@@ -184,6 +190,10 @@ protected:
     explicit ConnectionBase(IPC::Stub&, NonnullOwnPtr<Transport>, u32 local_endpoint_magic);
 
     virtual void shutdown_with_error(Error const&);
+    virtual StringView name_of_message([[maybe_unused]] u32 endpoint_magic, [[maybe_unused]] i32 message_id) const { return "an unnamed message"sv; }
+    virtual StringView name_of_response([[maybe_unused]] i32 message_id) const { return "an unnamed response"sv; }
+    // Something waits for an answer that does not come, or an answer came that says of no request that it answers it.
+    virtual void report_stall(ByteString const& line);
     virtual OwnPtr<Message> try_parse_message(ReceivedMessageBytes const&, Queue<Attachment>&) = 0;
 
     // Answers with the request ID that the response will carry.
@@ -192,13 +202,14 @@ protected:
     // None as well if the peer let go of the request without answering it.
     OwnPtr<IPC::Message> wait_for_response_impl(u32 endpoint_magic, u64 request_id, MayCancel = MayCancel::No, Optional<MonotonicTime> deadline = {});
     OwnPtr<IPC::Message> wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel = MayCancel::No, Optional<MonotonicTime> deadline = {});
-    OwnPtr<IPC::Message> wait_for_matching_message(Function<bool(Message const&)> const& matches, MayCancel, Optional<MonotonicTime> deadline);
+    OwnPtr<IPC::Message> wait_for_matching_message(Function<bool(Message const&)> const& matches, MayCancel, Optional<MonotonicTime> deadline, StringView awaited_message);
     void wait_for_transport_to_become_readable(Optional<MonotonicTime> deadline = {});
     enum class PeerEOF {
         No,
         Yes
     };
-    PeerEOF drain_messages_from_peer();
+    enum class DispatchAfterDrain { Deferred, Inline };
+    PeerEOF drain_messages_from_peer(DispatchAfterDrain = DispatchAfterDrain::Deferred);
     void did_find_transport_closed_during_sync_request();
 
     void handle_messages();
@@ -224,6 +235,8 @@ protected:
         // gave up or it was cancelled, so that a late response is expected.
         Function<void(ReplyOr<NonnullOwnPtr<Message>>)> on_reply {};
         RefPtr<Core::Timer> time_limit {};
+        MonotonicTime sent_at { MonotonicTime::now() };
+        bool was_reported { false };
     };
     void handle_response(NonnullOwnPtr<Message>);
     // Tells the peer that nothing waits for the reply any longer, and gives up the callback without calling it.
@@ -232,11 +245,16 @@ protected:
     void fail_unanswered_requests();
     void handle_cancellation(u64 request_id);
     void cancel_unanswered_requests_of_peer();
+    void watch_for_unanswered_requests();
+    void report_unanswered_requests();
+    void report_wait_for_message(StringView awaited_message, AK::Duration waited) const;
     ThreadSafeMessagePoster& reply_poster();
 
     OrderedHashMap<u64, UnansweredRequest> m_unanswered_requests;
     u64 m_last_request_id { 0 };
     RefPtr<ThreadSafeMessagePoster> m_reply_poster;
+    // Armed only while an asynchronous request waits that has not been reported.
+    RefPtr<Core::Timer> m_unanswered_request_timer;
 
     u32 m_local_endpoint_magic { 0 };
 
@@ -257,6 +275,13 @@ public:
     }
 
 protected:
+    virtual StringView name_of_message(u32 endpoint_magic, i32 message_id) const override
+    {
+        return endpoint_magic == LocalEndpoint::static_magic() ? LocalEndpoint::name_of_message(message_id) : PeerEndpoint::name_of_message(message_id);
+    }
+
+    virtual StringView name_of_response(i32 message_id) const override { return PeerEndpoint::name_of_message(message_id); }
+
     virtual OwnPtr<Message> try_parse_message(ReceivedMessageBytes const& received_bytes, Queue<Attachment>& attachments) override
     {
         auto bytes = received_bytes.bytes();

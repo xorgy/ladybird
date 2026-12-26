@@ -28,7 +28,7 @@ use crate::mach::{
 pub use crate::receive_queue::ReceivedMessage;
 use crate::transport::{
     ArrivalListener, AtomicIoThreadState, AttentionList, IDLE_MEMORY_RELEASE_DELAY_IN_MILLISECONDS, Inbox,
-    IncomingMessageObserver, IoThreadMembership, IoThreadState, OutgoingPayload, OwnedPayload, SharesIoThread,
+    IncomingMessageObserver, IncomingMessageTaker, IoThreadMembership, IoThreadState, OutgoingPayload, OwnedPayload, SharesIoThread,
     is_shared_io_thread, lock, release_unused_allocator_memory, start_shared_io_thread, wait_for,
 };
 
@@ -1046,6 +1046,12 @@ impl TransportMachPort {
         observer: Option<IncomingMessageObserver>,
     ) -> Option<IncomingMessageObserver> {
         self.shared.inbox.set_incoming_message_observer(observer)
+    }
+
+    /// Sets what the IO thread offers every message that arrives from now on, before the owner gets to see it. Once this
+    /// returns, the taker it gives back is no longer running.
+    pub fn set_incoming_message_taker(&self, taker: Option<IncomingMessageTaker>) -> Option<IncomingMessageTaker> {
+        self.shared.inbox.set_incoming_message_taker(taker)
     }
 
     /// Lets the transport write to its read-notification pipe again, once the owner has drained it.

@@ -266,6 +266,11 @@ impl CppConnection {
     /// the peer could not be reached or answered with what does not decode, after which C++ has shut the connection
     /// down.
     pub fn send_sync<M: SyncMessage>(&self, request: M) -> Option<M::Response> {
+        self.send_sync_encoded::<M>(request.encode_message().ok()?)
+    }
+
+    /// Sends a request of the type `M` that its caller encoded, and waits for the response as [`Self::send_sync`] does.
+    pub fn send_sync_encoded<M: SyncMessage>(&self, (bytes, attachments): EncodedMessage) -> Option<M::Response> {
         unsafe extern "C" fn take_response<R: EndpointMessage + Decode>(
             response_sink: *mut c_void,
             response: RawMessage<'_>,
@@ -285,9 +290,6 @@ impl CppConnection {
             }
         }
 
-        let Ok((bytes, attachments)) = request.encode_message() else {
-            return None;
-        };
         let raw_attachments: Vec<RawAttachment> = attachments.into_iter().map(RawAttachment::from_attachment).collect();
         let mut response: Option<M::Response> = None;
         // SAFETY: This holds a reference to the connection, which copies the bytes and takes every attachment over, and

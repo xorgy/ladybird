@@ -42,6 +42,10 @@ pub type TransportCallback = Box<dyn FnOnce(ErrorOr<Transport>) + Send>;
 /// once the peer is gone.
 pub type IncomingMessageObserver = Box<dyn Fn(&[u8]) + Send>;
 
+/// What the IO thread offers every message that arrives, once the observer saw it: A message it does not give back never
+/// reaches the transport's owner. It may post to other transports, and should not do much else.
+pub type IncomingMessageTaker = Box<dyn Fn(ReceivedMessage) -> Option<ReceivedMessage> + Send>;
+
 /// What the IO thread tells of every arrival, as it hands it to the transport's owner: how many messages there are to
 /// take that it has not told of before, and whether none can come after them. All transports share the IO thread, so
 /// what it tells of first arrived first, whichever transport it arrived at.
@@ -218,6 +222,8 @@ pub(crate) struct Inbox<Barrier> {
     changed: Condvar,
     // NB: This has a lock of its own, which is taken before the incoming lock: the observer may interrupt a wait.
     incoming_message_observer: Mutex<Option<IncomingMessageObserver>>,
+    // NB: As the observer's, this lock is taken before the incoming lock, which is not held while the taker runs.
+    incoming_message_taker: Mutex<Option<IncomingMessageTaker>>,
 }
 
 impl<Barrier: Default> Inbox<Barrier> {
@@ -232,6 +238,7 @@ impl<Barrier: Default> Inbox<Barrier> {
             }),
             changed: Condvar::new(),
             incoming_message_observer: Mutex::new(None),
+            incoming_message_taker: Mutex::new(None),
         }
     }
 }
@@ -296,6 +303,17 @@ impl<Barrier> Inbox<Barrier> {
         }
     }
 
+    /// What is left of the messages for the owner, in order.
+    fn not_taken(&self, messages: impl IntoIterator<Item = ReceivedMessage>) -> impl Iterator<Item = ReceivedMessage> {
+        let mut messages = messages.into_iter();
+        // NB: The taker runs under its lock, so once a new one is set, the old one is no longer running.
+        let given_back: Vec<_> = match &*lock(&self.incoming_message_taker) {
+            Some(taker) => messages.by_ref().filter_map(taker).collect(),
+            None => Vec::new(),
+        };
+        given_back.into_iter().chain(messages)
+    }
+
     fn tell_of_arrival(incoming: &Incoming<Barrier>, message_count: usize, is_over: bool) {
         if let Some(listener) = &incoming.arrival_listener
             && (message_count > 0 || is_over)
@@ -350,6 +368,7 @@ impl<Barrier> Inbox<Barrier> {
         messages: impl IntoIterator<Item = ReceivedMessage>,
         change: impl FnOnce(&mut Incoming<Barrier>),
     ) {
+        let messages = self.not_taken(messages);
         self.update(|incoming| {
             let message_count_before = incoming.messages.len();
             incoming.take_in(messages);
@@ -359,6 +378,7 @@ impl<Barrier> Inbox<Barrier> {
             }
             Self::tell_of_arrival(incoming, incoming.messages.len() - message_count_before, false);
         });
+        crate::stall::note_arrival();
     }
 
     /// Hands the last messages of the peer to the owner along with its departure, so that the owner can't take them
@@ -369,6 +389,7 @@ impl<Barrier> Inbox<Barrier> {
         change: impl FnOnce(&mut Incoming<Barrier>),
     ) {
         self.notify_incoming_message_observer([&[][..]]);
+        let messages = self.not_taken(messages);
         self.update(|incoming| {
             let message_count_before = incoming.messages.len();
             incoming.take_in(messages);
@@ -464,6 +485,29 @@ impl<Barrier> Inbox<Barrier> {
         incoming.wait_until_readable_interrupted = false;
     }
 
+    /// Drops whatever arrives until the peer is gone, this end's IO is over, or the deadline passes, and answers
+    /// whether the peer was gone by then. For an end that is going away and wants none of it.
+    pub(crate) fn discard_until_peer_eof(&self, deadline: MonotonicTime) -> bool {
+        let mut incoming = self.lock();
+        loop {
+            // NB: The messages and their attachments are released outside the lock.
+            let discarded = std::mem::take(&mut incoming.messages);
+            if self.peer_eof() || incoming.local_io_is_over {
+                return self.peer_eof();
+            }
+            let Some(remaining) = time_remaining_until(deadline) else {
+                return false;
+            };
+            if discarded.is_empty() {
+                incoming = self.wait_for(incoming, remaining);
+            } else {
+                drop(incoming);
+                drop(discarded);
+                incoming = self.lock();
+            }
+        }
+    }
+
     pub(crate) fn interrupt_wait_until_readable(&self) {
         self.update(|incoming| incoming.wait_until_readable_interrupted = true);
     }
@@ -473,6 +517,13 @@ impl<Barrier> Inbox<Barrier> {
         observer: Option<IncomingMessageObserver>,
     ) -> Option<IncomingMessageObserver> {
         std::mem::replace(&mut *lock(&self.incoming_message_observer), observer)
+    }
+
+    pub(crate) fn set_incoming_message_taker(
+        &self,
+        taker: Option<IncomingMessageTaker>,
+    ) -> Option<IncomingMessageTaker> {
+        std::mem::replace(&mut *lock(&self.incoming_message_taker), taker)
     }
 
     pub(crate) fn close_read_notification_pipe(&self) {

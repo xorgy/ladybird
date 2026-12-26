@@ -49,6 +49,7 @@ mod response_router;
 mod shared_memory;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod socket;
+mod stall;
 pub mod startup_transport;
 pub mod transport;
 mod transport_handle;
@@ -72,6 +73,10 @@ pub const MAX_MESSAGE_ATTACHMENT_COUNT: usize = 16000;
 
 /// The largest payload a socket frame or Mach descriptor can represent.
 pub const MAX_MESSAGE_PAYLOAD_SIZE: usize = u32::MAX as usize;
+
+/// The largest payload that goes through a socket inside its frame. A larger one goes in an anonymous file beside it, which
+/// costs both ends far more than copying the bytes.
+pub const MAX_INLINE_PAYLOAD_SIZE: usize = 64 * 1024;
 
 fn validate_message_size(payload_size: usize, attachment_count: usize) -> std::io::Result<()> {
     if payload_size > MAX_MESSAGE_PAYLOAD_SIZE || attachment_count > MAX_MESSAGE_ATTACHMENT_COUNT {

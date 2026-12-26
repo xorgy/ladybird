@@ -78,11 +78,27 @@ public:
     // stuck in script. It runs while the IO thread holds a lock, so it should only have a look.
     void set_incoming_message_observer(Function<void(ReadonlyBytes)>);
 
+    // What the IO thread offers every message that arrives, before the transport's owner gets to see it: one that `take`
+    // is called with never reaches the owner. This is for what must not wait for the owner's event loop. Both run on the
+    // IO thread, and may post to other transports. Once this returns, what was set before no longer runs.
+    struct MessageTaker {
+        Function<bool(ReadonlyBytes)> wants;
+        Function<void(ReadonlyBytes, Queue<Attachment>&)> take;
+    };
+    void set_incoming_message_taker(Optional<MessageTaker>);
+
     // False once this end is closed or asked to stop, a send has failed, or the peer is gone.
     bool is_open() const;
 
     void close();
     void close_after_sending_all_pending_messages();
+
+    // Tells the peer that nothing more comes from this end, and refuses what is posted from now on, while this end
+    // keeps reading. A peer that closes its own end on hearing it has then sent all it ever will, which a process that
+    // is about to exit waits for with wait_until_peer_closes(), so that the peer never posts to an end that is gone.
+    void shut_down_writing();
+    // Drops whatever arrives until the peer has closed its end, and answers whether it did by the deadline.
+    bool wait_until_peer_closes(MonotonicTime deadline);
 
     // Returns at the deadline as well, if one is given.
     void wait_until_readable(Optional<MonotonicTime> deadline = {});
@@ -96,6 +112,10 @@ public:
 
     // Wait until everything the peer has already sent has been taken into the incoming queue.
     void wait_until_incoming_is_current();
+
+    // From now on, each arrival at a transport of the process has the thread that takes it in say in the log if the
+    // watched thread has been in one step of its event loop for long, see Core::LoopStep.
+    static void report_long_loop_steps_on_arrival();
 
     ErrorOr<void> post_message(MessageDataType, Vector<Attachment>& attachments);
 

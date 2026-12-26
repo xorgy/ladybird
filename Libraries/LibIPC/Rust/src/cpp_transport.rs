@@ -20,10 +20,10 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use crate::cpp_connection::RawAttachment;
 #[cfg(target_vendor = "apple")]
 use crate::mach::{MachPort, PortRight};
-use crate::receive_queue::PayloadBytes;
+use crate::receive_queue::{PayloadBytes, ReceivedMessage};
 #[cfg(all(not(windows), not(target_vendor = "apple")))]
 use crate::transport::SocketHandle;
-use crate::transport::{IncomingMessageObserver, OutgoingPayload, OwnedPayload, Transport};
+use crate::transport::{IncomingMessageObserver, IncomingMessageTaker, OutgoingPayload, OwnedPayload, Transport};
 use ak::time::MonotonicTime;
 
 /// A transport, which C++ owns from its creation to `ipc_transport_destroy()`.
@@ -276,6 +276,12 @@ pub extern "C" fn ipc_transport_flush(transport: &RustTransport) {
     transport.0.flush();
 }
 
+/// Sets what the IO thread calls after each arrival at any transport of the process, once for good.
+#[unsafe(no_mangle)]
+pub extern "C" fn ipc_set_arrival_probe(probe: extern "C" fn()) {
+    crate::stall::set_arrival_probe(probe);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_transport_wait_until_incoming_is_current(transport: &RustTransport) {
     transport.0.wait_until_incoming_is_current();
@@ -294,6 +300,34 @@ pub extern "C" fn ipc_transport_close(transport: &RustTransport) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_transport_close_after_sending_all_pending_messages(transport: &RustTransport) {
     transport.0.close_after_sending_all_pending_messages();
+}
+
+/// Tells the peer that nothing more comes from this end, which keeps reading until the peer closes its own. The Mach port
+/// and Windows transports close this end instead.
+#[unsafe(no_mangle)]
+pub extern "C" fn ipc_transport_shut_down_writing(transport: &RustTransport) {
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    transport.0.shut_down_writing();
+    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+    transport.0.close();
+}
+
+/// Drops what arrives until the peer has closed its end, answering whether it did by the deadline. The Mach port and
+/// Windows transports were closed already, which nothing arrives at.
+#[unsafe(no_mangle)]
+pub extern "C" fn ipc_transport_wait_until_peer_closes(
+    transport: &RustTransport,
+    deadline_in_monotonic_nanoseconds: i64,
+) -> bool {
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    return transport
+        .0
+        .wait_until_peer_closes(MonotonicTime::from_nanoseconds(deadline_in_monotonic_nanoseconds));
+    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+    {
+        let _ = (transport, deadline_in_monotonic_nanoseconds);
+        true
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -403,6 +437,70 @@ pub unsafe extern "C" fn ipc_transport_set_incoming_message_observer(
         Box::new(move |bytes: &[u8]| observer.observe(bytes)) as IncomingMessageObserver
     });
     drop(transport.0.set_incoming_message_observer(observer));
+}
+
+/// A C++ taker, which the transport owns once it is set: what it calls, and how to release it.
+#[repr(C)]
+pub struct CppIncomingMessageTaker {
+    context: *mut c_void,
+    /// Whether it takes the message.
+    wants: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>) -> bool,
+    /// Takes the message whose bytes are lent, and takes over whatever the attachments name.
+    take: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>),
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+// SAFETY: The C++ taker is made to run on the IO thread, and to be released on any thread.
+unsafe impl Send for CppIncomingMessageTaker {}
+
+impl CppIncomingMessageTaker {
+    fn offer(&self, message: ReceivedMessage) -> Option<ReceivedMessage> {
+        // SAFETY: The context lives until this releases it.
+        if !unsafe { (self.wants)(self.context, ak::Span::new(message.bytes())) } {
+            return Some(message);
+        }
+        let (bytes, attachments) = message.into_parts();
+        let raw_attachments: Vec<RawAttachment> = attachments.into_iter().map(RawAttachment::from_attachment).collect();
+        // SAFETY: As above, and the callee takes over what the raw attachments name.
+        unsafe {
+            (self.take)(
+                self.context,
+                ak::Span::new(bytes.as_ref()),
+                ak::Span::new(&raw_attachments),
+            );
+        }
+        None
+    }
+}
+
+impl Drop for CppIncomingMessageTaker {
+    fn drop(&mut self) {
+        // SAFETY: This owns the context, which nothing calls afterwards.
+        unsafe { (self.release)(self.context) };
+    }
+}
+
+/// Sets what the IO thread offers every message that arrives, or clears it with a null `taker`. The transport owns the
+/// taker from here on, and releases the one it replaces once that is no longer running.
+///
+/// # Safety
+///
+/// A non-null `taker` must point to one that hands its context over to the transport.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ipc_transport_set_incoming_message_taker(
+    transport: &RustTransport,
+    taker: Option<&CppIncomingMessageTaker>,
+) {
+    let taker = taker.map(|taker| {
+        let taker = CppIncomingMessageTaker {
+            context: taker.context,
+            wants: taker.wants,
+            take: taker.take,
+            release: taker.release,
+        };
+        Box::new(move |message| taker.offer(message)) as IncomingMessageTaker
+    });
+    drop(transport.0.set_incoming_message_taker(taker));
 }
 
 #[cfg(windows)]
