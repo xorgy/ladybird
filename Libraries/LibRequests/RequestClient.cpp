@@ -4,21 +4,55 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
+#include <AK/Atomic.h>
+#include <AK/MutexProtected.h>
+#include <AK/NeverDestroyed.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
+#include <LibCore/System.h>
+#include <LibCore/Timer.h>
 #include <LibIPC/ReplyScope.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 
 namespace Requests {
 
+// The transports of the live clients of every thread, for close_all_connections_before_exit(). A client leaves this before
+// its transport goes, under the same lock.
+static MutexProtected<Vector<IPC::Transport*>>& live_transports()
+{
+    static NeverDestroyed<MutexProtected<Vector<IPC::Transport*>>> transports;
+    return *transports;
+}
+
 RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport, int client_id)
     : IPC::ConnectionToServer<RequestClientEndpoint, RequestServerEndpoint>(*this, move(transport))
     , m_request_server_client_id(client_id)
 {
+    live_transports().with_locked([&](auto& transports) { transports.append(&this->transport()); });
 }
 
-RequestClient::~RequestClient() = default;
+RequestClient::~RequestClient()
+{
+    live_transports().with_locked([&](auto& transports) { (void)transports.remove_first_matching([&](auto* live) { return live == &this->transport(); }); });
+}
+
+size_t RequestClient::close_all_connections_before_exit(MonotonicTime deadline)
+{
+    // NB: No client of another thread takes its transport away while this holds the lock.
+    return live_transports().with_locked([&](auto& transports) {
+        // Every RequestServer hears first, so that they all drop their clients at once.
+        for (auto* live : transports)
+            live->shut_down_writing();
+        size_t still_open = 0;
+        for (auto* live : transports) {
+            if (!live->wait_until_peer_closes(deadline))
+                ++still_open;
+        }
+        return still_open;
+    });
+}
 
 void RequestClient::die()
 {
@@ -61,7 +95,7 @@ RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL 
         : Optional<RequestTransferLeaseKey> {};
     IPCProxy::async_start_request(request_id, method, url, headers, request_body, cache_mode, move(network_isolation_key), include_credentials, transfer_lease_key.has_value(), address_selection_hint, cache_miss_notification == CacheMissNotification::Yes, originating_page_id, same_site_context, web_request_type, move(web_request_document_url), web_request_document_namespace_id, web_request_document_local_id, web_request_chain_id, allows_http_authentication, authentication_entry_id);
     auto request = Request::create_from_id({}, *this, request_id, move(transfer_lease_key));
-    m_requests.set(request_id, request);
+    add_request(request_id, *request);
     return request;
 }
 
@@ -74,7 +108,7 @@ RefPtr<Request> RequestClient::adopt_request(int source_client_id, u64 source_re
         : Optional<RequestTransferLeaseKey> {};
     IPCProxy::async_adopt_request(source_client_id, source_request_id, request_id, transfer_lease_key.has_value(), owner_client_id);
     auto request = Request::create_from_id({}, *this, request_id, move(transfer_lease_key));
-    m_requests.set(request_id, request);
+    add_request(request_id, *request);
     return request;
 }
 
@@ -96,8 +130,90 @@ RefPtr<Request> RequestClient::import_request(ExportedRequest exported, Transfer
         : Optional<RequestTransferLeaseKey> {};
     IPCProxy::async_import_request(request_id, move(exported), transfer_lease_key.has_value());
     auto request = Request::create_from_id({}, *this, request_id, move(transfer_lease_key));
-    m_requests.set(request_id, request);
+    add_request(request_id, *request);
     return request;
+}
+
+static Atomic<i64> s_stall_report_delay_in_milliseconds { 5000 };
+
+AK::Duration RequestClient::stall_report_delay()
+{
+    return AK::Duration::from_milliseconds(s_stall_report_delay_in_milliseconds.load(AK::MemoryOrder::memory_order_relaxed));
+}
+
+void RequestClient::set_stall_report_delay_for_testing(AK::Duration delay)
+{
+    s_stall_report_delay_in_milliseconds.store(delay.to_milliseconds(), AK::MemoryOrder::memory_order_relaxed);
+}
+
+static Function<void(Request::Stage, u64)>& stall_reporter_for_testing()
+{
+    static NeverDestroyed<Function<void(Request::Stage, u64)>> reporter;
+    return *reporter;
+}
+
+void RequestClient::set_stall_reporter_for_testing(Function<void(Request::Stage, u64)> reporter)
+{
+    stall_reporter_for_testing() = move(reporter);
+}
+
+void RequestClient::add_request(u64 request_id, NonnullRefPtr<Request> request)
+{
+    m_requests.set(request_id, move(request));
+    if (!m_stall_timer || !m_stall_timer->is_active())
+        watch_for_stalled_requests(stall_report_delay());
+}
+
+void RequestClient::watch_for_stalled_requests(AK::Duration delay)
+{
+    if (!Core::EventLoop::is_running())
+        return;
+    if (!m_stall_timer)
+        m_stall_timer = Core::Timer::create_single_shot(delay, [this] { report_stalled_requests(); });
+    m_stall_timer->restart(delay);
+}
+
+void RequestClient::report_stalled_requests()
+{
+    static constexpr Array stage_names { "sent"sv, "headers"sv, "body"sv, "completion"sv };
+    // Counted across the clients of the process, by stage.
+    static Array<Atomic<u64>, stage_names.size()> s_stalls;
+
+    auto delay = stall_report_delay();
+    auto now = MonotonicTime::now_coarse();
+    Optional<AK::Duration> next_look;
+    auto look_at = [&](Request& request) {
+        auto stage = request.stage();
+        if (stage == Request::Stage::Done || request.stall_was_reported())
+            return;
+        auto idle = now - request.last_progress_time();
+        if (idle < delay) {
+            next_look = min(next_look.value_or(delay), delay - idle);
+            return;
+        }
+        request.set_stall_was_reported({});
+        if (auto& reporter = stall_reporter_for_testing()) {
+            reporter(stage, request.id());
+            return;
+        }
+        if (auto count = ++s_stalls[to_underlying(stage)]; is_power_of_two(count)) {
+            warnln("LBREQ STALL SIDE=client C={} PID={} STAGE={} MS={} BYTES={} PAUSED={} CLIENT={} ID={}", count, Core::System::getpid(),
+                stage_names[to_underlying(stage)], idle.to_milliseconds(), request.delivered_byte_count(), request.body_delivery_is_paused() ? 1 : 0, m_request_server_client_id, request.id());
+        }
+    };
+    for (auto& [_, request] : m_requests) {
+        if (request)
+            look_at(*request);
+    }
+    m_requests_to_complete.remove_all_matching([&](auto& weak_request) {
+        auto request = weak_request.strong_ref();
+        if (!request || request->stage() == Request::Stage::Done)
+            return true;
+        look_at(*request);
+        return request->stall_was_reported();
+    });
+    if (next_look.has_value())
+        watch_for_stalled_requests(*next_look);
 }
 
 bool RequestClient::stop_request(Badge<Request>, Request& request, StopReason reason)
@@ -193,6 +309,8 @@ void RequestClient::request_requires_network(u64 request_id)
 void RequestClient::request_upload_progress(u64 request_id, u64 bytes_sent)
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
+    if (request)
+        request->did_make_progress({});
     if (request && request->on_upload_progress)
         request->on_upload_progress(bytes_sent);
 }
@@ -255,13 +373,15 @@ void RequestClient::request_finished(u64 request_id, u64 total_size, RequestTimi
     // request until the one notification telling it to let go — and nothing tears it down before that notification.
     if (!request->has_transfer_lease())
         m_requests.remove(request_id);
+    if (request->stage() == Request::Stage::Completion)
+        m_requests_to_complete.append(request->make_weak_ptr<Request>());
 }
 
-void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension)
+void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension, TransferTimes transfer_times)
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
     if (request)
-        request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version), redirected_by_extension);
+        request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version), redirected_by_extension, transfer_times);
     else if (is_unknown_request_id(request_id, m_next_request_id))
         warnln("Received headers for non-existent request {}", request_id);
 }

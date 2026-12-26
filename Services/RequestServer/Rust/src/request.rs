@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use ak::time::UnixDateTime;
+use ak::time::{MonotonicTime, UnixDateTime};
 use libhttp_rust::authentication::find_a_challenge_for_credentials;
 use libhttp_rust::cache::{
     CacheMode, RevalidationAttributes, TEST_CACHE_REVALIDATION_STATUS_HEADER, TEST_CACHE_STATUS_HEADER,
@@ -49,8 +49,8 @@ use crate::ipc_types::{
     HTTP_Cookie_IncludeCredentials, HTTP_Cookie_ParsedCookie, HTTP_Cookie_PartitionContext, HTTP_Cookie_SameSite,
     HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus, HTTP_HSTS_ParsedHSTSPolicy, HTTP_Header,
     HTTP_NetworkIsolationKey, RequestServer_CacheLevel, Requests_ALPNHttpVersion, Requests_CacheState,
-    Requests_ExportedRequest, Requests_ExportedRequestBody, Requests_NetworkError, Requests_RequestTimingInfo, URL_URL,
-    file_to_send, request_client, request_server_control::messages::ReadResponseBodyPrefixResponse,
+    Requests_ExportedRequest, Requests_ExportedRequestBody, Requests_NetworkError, Requests_RequestTimingInfo,
+    Requests_TransferTimes, URL_URL, file_to_send, request_client, request_server_control::messages::ReadResponseBodyPrefixResponse,
     request_server_control_client,
 };
 use crate::pipe::{self, PipeEnd, Received, UnwatchedPipeEnd};
@@ -139,6 +139,23 @@ impl State {
             Self::Error => "Error",
         }
     }
+}
+
+/// A request without any progress for this long is reported once.
+pub(crate) const STALL_REPORT_DELAY: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STALL_REPORT_DELAY_FOR_TESTING: Cell<Option<Duration>> = const { Cell::new(None) };
+    pub(crate) static STALLS_FOR_TESTING: RefCell<Vec<(u64, &'static str)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn stall_report_delay() -> Duration {
+    #[cfg(test)]
+    if let Some(delay) = STALL_REPORT_DELAY_FOR_TESTING.get() {
+        return delay;
+    }
+    STALL_REPORT_DELAY
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -465,6 +482,9 @@ pub struct Request {
     cache_status: CacheStatus,
     cache_entry_was_revalidated: bool,
     wait_for_cache_timer: Option<tokio::task::JoinHandle<()>>,
+    /// Reports the request once it gets nowhere.
+    stall_watch: Option<tokio::task::JoinHandle<()>>,
+    last_progress_at: Cell<Instant>,
     started_waiting_for_cache_at: Option<Instant>,
     /// The file holding the body of a cached response, which the client reads directly.
     transferred_body_file: Option<CacheEntryBodyFile>,
@@ -516,6 +536,8 @@ pub struct Request {
     http_version: Vec<u8>,
     response_headers: HeaderList,
     redirected_by_extension: bool,
+    /// When curl was given the transfer, or 0.
+    transfer_started_at_nanoseconds: i64,
     sent_response_headers_to_client: bool,
 
     response_buffer: ByteQueue,
@@ -1094,6 +1116,8 @@ impl Request {
                 cache_status: CacheStatus::Unknown,
                 cache_entry_was_revalidated: false,
                 wait_for_cache_timer: None,
+                stall_watch: Some(tokio::task::spawn_local(Self::watch_for_stall(this.clone()))),
+                last_progress_at: Cell::new(Instant::now()),
                 started_waiting_for_cache_at: None,
                 transferred_body_file: None,
                 request_start_time: UnixDateTime::now(),
@@ -1131,6 +1155,7 @@ impl Request {
                 http_version: Vec::new(),
                 response_headers: HeaderList::new(),
                 redirected_by_extension: false,
+                transfer_started_at_nanoseconds: 0,
                 sent_response_headers_to_client: false,
                 response_buffer: ByteQueue::default(),
                 client_request_pipe: None,
@@ -1594,7 +1619,71 @@ impl Request {
         self.kind
     }
 
+    /// Which process or medium the request waits for, as its state says.
+    fn waits_for(&self) -> &'static str {
+        if self.is_waiting_for_client_to_read {
+            return "client";
+        }
+        match self.state {
+            State::RetrieveCookie | State::WaitForWebRequest => "hub",
+            _ if self.response_storage_state == ResponseStorageState::Pending => "hub",
+            State::ReadCache | State::WaitForCache | State::ServeSubstitution => "disk",
+            State::ReadImported => "requestserver",
+            State::DnsLookup | State::WaitForAia | State::Connect | State::Fetch => "network",
+            _ => "nothing",
+        }
+    }
+
+    async fn watch_for_stall(this: Weak<RefCell<Self>>) {
+        let delay = stall_report_delay();
+        let mut next_look_after = delay;
+        loop {
+            tokio::time::sleep(next_look_after).await;
+            let Some(this) = this.upgrade() else { return };
+            let request = this.borrow();
+            // NB: A request that a transfer lease keeps is done here as well.
+            if request.is_complete() || request.state == State::Error {
+                return;
+            }
+            let idle = request.last_progress_at.get().elapsed();
+            if idle >= delay {
+                request.report_stall(idle);
+                return;
+            }
+            next_look_after = delay - idle;
+        }
+    }
+
+    fn report_stall(&self, idle: Duration) {
+        #[cfg(test)]
+        STALLS_FOR_TESTING.with_borrow_mut(|stalls| stalls.push((self.request_id, self.state.name())));
+
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Counted for each state, and apart where the client does not read, so that long polls and slow servers hide none
+        // that waits for another process.
+        static STALLS: [[AtomicU64; 2]; State::Error as usize + 1] = [const { [const { AtomicU64::new(0) }; 2] }; _];
+        let count = STALLS[self.state as usize][usize::from(self.is_waiting_for_client_to_read)]
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if !count.is_power_of_two() {
+            return;
+        }
+        eprintln!(
+            "LBREQ STALL SIDE=server C={count} PID={} STAGE={} WAITS_FOR={} MS={} HEADERS={} BYTES={} QUEUED={} CLIENT={} ID={}",
+            std::process::id(),
+            self.state.name(),
+            self.waits_for(),
+            idle.as_millis(),
+            u8::from(self.sent_response_headers_to_client),
+            self.bytes_transferred_to_client,
+            self.response_buffer.len(),
+            self.client.id,
+            self.request_id,
+        );
+    }
+
     fn mark_activity(&self) {
+        self.last_progress_at.set(Instant::now());
         self.cache_handle.last_activity_time.set(Some(Instant::now()));
     }
 
@@ -3668,6 +3757,7 @@ impl Request {
             .register_transfer(easy.as_ptr(), Transfer::Request(self.this.clone()));
         self.mark_lifecycle_event(LifecycleEvent::CurlAdded);
         self.multi.add(&easy);
+        self.transfer_started_at_nanoseconds = MonotonicTime::now().nanoseconds();
         self.easy_is_in_multi = true;
     }
 
@@ -4656,6 +4746,7 @@ impl Request {
             },
             http_version: ByteString(self.http_version.clone()),
             redirected_by_extension: self.redirected_by_extension,
+            transfer_times: self.transfer_times(),
         });
     }
 
@@ -4696,6 +4787,9 @@ impl Request {
 
             self.response_buffer.consume(written);
             self.bytes_transferred_to_client += written as u64;
+            if written > 0 {
+                self.last_progress_at.set(Instant::now());
+            }
 
             if self.is_transfer_paused_for_client
                 && self.response_buffer.len() <= MAXIMUM_BUFFERED_RESPONSE_BODY_SIZE / 2
@@ -4787,6 +4881,26 @@ impl Request {
         u32::try_from(http_status_code).unwrap_or(0)
     }
 
+    /// When the current transfer did what. All are unknown for a response that needed no transfer.
+    fn transfer_times(&self) -> Requests_TransferTimes {
+        let Some(easy) = &self.easy else {
+            return Requests_TransferTimes::default();
+        };
+        if self.transfer_started_at_nanoseconds == 0 {
+            return Requests_TransferTimes::default();
+        }
+        let at = |info| match easy.offset_info(info) {
+            Some(microseconds) if microseconds > 0 => self.transfer_started_at_nanoseconds + microseconds * 1000,
+            _ => 0,
+        };
+        Requests_TransferTimes {
+            started_at_nanoseconds: self.transfer_started_at_nanoseconds,
+            sent_at_nanoseconds: at(CURLINFO_POSTTRANSFER_TIME_T),
+            first_byte_at_nanoseconds: at(CURLINFO_STARTTRANSFER_TIME_T),
+            received_at_nanoseconds: 0,
+        }
+    }
+
     fn acquire_timing_info(&self) -> Requests_RequestTimingInfo {
         // curl_easy_perform()
         // |
@@ -4869,6 +4983,9 @@ impl Drop for Request {
         self.free_curl_structs();
         if let Some(timer) = self.wait_for_cache_timer.take() {
             timer.abort();
+        }
+        if let Some(watch) = self.stall_watch.take() {
+            watch.abort();
         }
 
         // NB: Pending reads of the body prefix would otherwise never be answered.

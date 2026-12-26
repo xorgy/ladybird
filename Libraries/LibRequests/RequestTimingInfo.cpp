@@ -65,4 +65,25 @@ ErrorOr<Requests::RequestTimingInfo> decode(Decoder& decoder)
     };
 }
 
+template<>
+ErrorOr<void> encode(Encoder& encoder, Requests::TransferTimes const& times)
+{
+    TRY(encoder.encode(times.started_at_nanoseconds));
+    TRY(encoder.encode(times.sent_at_nanoseconds));
+    TRY(encoder.encode(times.first_byte_at_nanoseconds));
+    TRY(encoder.encode(times.received_at_nanoseconds));
+    return {};
+}
+
+template<>
+ErrorOr<Requests::TransferTimes> decode(Decoder& decoder)
+{
+    return Requests::TransferTimes {
+        .started_at_nanoseconds = TRY(decoder.decode<i64>()),
+        .sent_at_nanoseconds = TRY(decoder.decode<i64>()),
+        .first_byte_at_nanoseconds = TRY(decoder.decode<i64>()),
+        .received_at_nanoseconds = TRY(decoder.decode<i64>()),
+    };
+}
+
 }

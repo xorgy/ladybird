@@ -12,6 +12,7 @@
 #include <AK/MemoryStream.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
+#include <AK/Time.h>
 #include <AK/Variant.h>
 #include <AK/WeakPtr.h>
 #include <LibCore/ImmutableBytes.h>
@@ -107,6 +108,8 @@ public:
     // The URL that RequestServer requested, which is the response's URL, as RequestServer follows no redirects. It is
     // known once the response's headers have been received.
     Optional<URL::URL> const& response_url() const { return m_response_url; }
+    // Known once the response's headers have been received.
+    [[nodiscard]] TransferTimes const& transfer_times() const { return m_transfer_times; }
     bool stop(StopReason = StopReason::Stopped);
     void set_body_delivery_paused(bool);
     void resume_body_delivery();
@@ -149,8 +152,27 @@ public:
     Function<void(TeardownReason)> on_teardown;
 
     void did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error);
-    void did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension);
+    void did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension, TransferTimes);
     void did_transfer(Badge<RequestClient>);
+
+    // What the request waits for. A request that gets nowhere is reported once, by this.
+    enum class Stage : u8 {
+        // RequestServer has it, and answered nothing yet.
+        Sent,
+        // The headers came, and nothing of the body.
+        Headers,
+        Body,
+        // RequestServer is done, but the owner of the request has not been told, as while it paused the body.
+        Completion,
+        Done,
+    };
+    [[nodiscard]] Stage stage() const;
+    [[nodiscard]] MonotonicTime last_progress_time() const { return m_last_progress_time; }
+    void did_make_progress(Badge<RequestClient>) { m_last_progress_time = MonotonicTime::now_coarse(); }
+    [[nodiscard]] bool stall_was_reported() const { return m_stall_was_reported; }
+    void set_stall_was_reported(Badge<RequestClient>) { m_stall_was_reported = true; }
+    [[nodiscard]] u64 delivered_byte_count() const { return m_internal_stream_data ? m_internal_stream_data->delivered_size : 0; }
+    [[nodiscard]] bool body_delivery_is_paused() const { return m_body_delivery_paused; }
 
     void set_response_pipe(Badge<RequestClient>, IPC::File);
     void set_request_body_file(Badge<RequestClient>, Core::Handle, u64 offset, u64 size);
@@ -234,8 +256,11 @@ private:
     u32 m_callback_depth { 0 };
     bool m_teardown_pending { false };
     bool m_redirected_by_extension { false };
+    TransferTimes m_transfer_times;
     ByteString m_http_version;
     Optional<URL::URL> m_response_url;
+    MonotonicTime m_last_progress_time { MonotonicTime::now_coarse() };
+    bool m_stall_was_reported { false };
 };
 
 }

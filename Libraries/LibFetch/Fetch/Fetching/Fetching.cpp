@@ -2808,6 +2808,10 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
             return;
         }
 
+        // AD-HOC: The document that this response makes tells where the time before it went (LoadReport.h).
+        if (network_transport)
+            fetch_params->timing_info()->set_transfer_times(network_transport->request()->transfer_times());
+
         // AD-HOC: Record that the response has arrived, which consume_a_preloaded_resource() checks before
         //         re-targeting this fetch.
         fetch_params->control_block().set_response_arrived();

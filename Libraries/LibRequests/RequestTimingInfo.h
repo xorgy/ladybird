@@ -25,6 +25,17 @@ struct RequestTimingInfo {
     ALPNHttpVersion http_version_alpn_identifier { ALPNHttpVersion::None };
 };
 
+// When a transfer did what, in nanoseconds of the clock that all processes share (MonotonicTime). 0 is not known.
+struct TransferTimes {
+    i64 started_at_nanoseconds { 0 };
+    // RequestServer has handed the whole request to its socket.
+    i64 sent_at_nanoseconds { 0 };
+    // RequestServer has the first byte of the response.
+    i64 first_byte_at_nanoseconds { 0 };
+    // RequestServer's client has the response's headers. The client writes this one.
+    i64 received_at_nanoseconds { 0 };
+};
+
 }
 
 namespace IPC {
@@ -34,5 +45,11 @@ ErrorOr<void> encode(Encoder&, Requests::RequestTimingInfo const&);
 
 template<>
 ErrorOr<Requests::RequestTimingInfo> decode(Decoder&);
+
+template<>
+ErrorOr<void> encode(Encoder&, Requests::TransferTimes const&);
+
+template<>
+ErrorOr<Requests::TransferTimes> decode(Decoder&);
 
 }

@@ -9,6 +9,7 @@
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
+#include <LibCore/LoopStep.h>
 #include <LibCore/System.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
@@ -51,6 +52,8 @@ ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(IPC::File reader)
 {
     auto reader_fd = reader.take_fd();
     auto file = TRY(Core::File::adopt_fd(reader_fd, Core::File::OpenMode::Read));
+    // Keep the event loop nonblocking even if the descriptor lost its flags in transit.
+    TRY(file->set_blocking(false));
     auto notifier = Core::Notifier::construct(reader_fd, Core::Notifier::Type::Read);
     return adopt_own(*new ReadStream(move(file), move(notifier)));
 }
@@ -69,6 +72,18 @@ Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransfer
 }
 
 Request::~Request() = default;
+
+Request::Stage Request::stage() const
+{
+    // NB: A request that was stopped or handed over, or whose owner heard of its end, has let go of its data.
+    if (m_mode == Mode::Unknown && (m_finished || m_response_url.has_value()))
+        return Stage::Done;
+    if (m_finished)
+        return Stage::Completion;
+    if (delivered_byte_count() > 0)
+        return Stage::Body;
+    return m_response_url.has_value() ? Stage::Headers : Stage::Sent;
+}
 
 int Request::request_server_client_id() const
 {
@@ -180,6 +195,7 @@ void Request::deliver_file_backed_payload()
 
         m_internal_stream_data->file_backed_delivery_offset += length;
         m_internal_stream_data->delivered_size += length;
+        m_last_progress_time = MonotonicTime::now_coarse();
         m_internal_stream_data->on_data_available(ResponseData::from_file_backed_payload(payload, offset, length));
         if (m_mode != Mode::Unbuffered)
             return;
@@ -207,6 +223,7 @@ void Request::schedule_file_backed_delivery()
 void Request::set_response_pipe(Badge<Requests::RequestClient>, IPC::File response_pipe)
 {
     VERIFY(!m_response_pipe.has_value() && !m_response_pipe_is_owned_by_read_stream);
+    m_last_progress_time = MonotonicTime::now_coarse();
     m_response_pipe = move(response_pipe);
 
     if (m_internal_stream_data)
@@ -333,6 +350,7 @@ void Request::set_stop_callback(RequestStopped on_stop)
 void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error)
 {
     m_finished = true;
+    m_last_progress_time = MonotonicTime::now_coarse();
 
     CallbackScope scope { *this };
     auto effective_network_error = m_body_delivery_error.has_value() ? m_body_delivery_error : network_error;
@@ -340,11 +358,14 @@ void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo
         on_finish(total_size, timing_info, effective_network_error);
 }
 
-void Request::did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension)
+void Request::did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension, TransferTimes transfer_times)
 {
     m_response_url = move(url);
+    m_last_progress_time = MonotonicTime::now_coarse();
     m_http_version = move(http_version);
     m_redirected_by_extension = redirected_by_extension;
+    m_transfer_times = transfer_times;
+    m_transfer_times.received_at_nanoseconds = MonotonicTime::now().nanoseconds();
     CallbackScope scope { *this };
     if (on_headers_received)
         on_headers_received(move(response_headers), response_code, reason_phrase, cache_state);
@@ -437,7 +458,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         NonnullRefPtr protector { *this };
 
         auto has_received_all_reported_bytes = m_internal_stream_data->request_done && m_internal_stream_data->delivered_size >= m_internal_stream_data->total_size;
-        if (!m_internal_stream_data->user_finish_called && !has_undelivered_file_backed_bytes() && (!m_internal_stream_data->read_stream || m_internal_stream_data->read_stream->is_eof() || has_received_all_reported_bytes)) {
+        if (!m_internal_stream_data->user_finish_called && !has_undelivered_file_backed_bytes() && (has_received_all_reported_bytes || (!m_response_pipe.has_value() && (!m_internal_stream_data->read_stream || m_internal_stream_data->read_stream->is_eof())))) {
             m_internal_stream_data->user_finish_called = true;
             m_internal_stream_data->read_notifier->close();
             m_internal_stream_data->read_notifier = nullptr;
@@ -466,6 +487,8 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
             return;
 
         CallbackScope scope { *this };
+        auto request_id = static_cast<i32>(m_request_id);
+        Core::LoopSite site { "body-read"sv, request_id };
 
         if (buffer.is_empty())
             buffer.resize(buffer_size);
@@ -491,7 +514,11 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
                 break;
 
             m_internal_stream_data->delivered_size += read_bytes.size();
-            m_internal_stream_data->on_data_available(ResponseData::from_bytes(read_bytes));
+            m_last_progress_time = MonotonicTime::now_coarse();
+            {
+                Core::LoopSite site { "body-received"sv, request_id };
+                m_internal_stream_data->on_data_available(ResponseData::from_bytes(read_bytes));
+            }
             if (m_mode == Mode::Unknown || !m_internal_stream_data->read_stream)
                 return;
             account_body_delivery(read_bytes.size());
@@ -502,8 +529,10 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         if (m_internal_stream_data->read_stream->is_eof())
             m_internal_stream_data->read_notifier->close();
 
-        if (m_internal_stream_data->request_done)
+        if (m_internal_stream_data->request_done) {
+            Core::LoopSite site { "body-finished"sv, request_id };
             m_internal_stream_data->on_finish();
+        }
     };
 }
 

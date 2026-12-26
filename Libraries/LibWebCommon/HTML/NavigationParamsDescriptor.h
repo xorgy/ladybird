@@ -19,6 +19,7 @@
 #include <LibHTTP/Header.h>
 #include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Forward.h>
+#include <LibRequests/RequestTimingInfo.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/PerformanceNavigationTiming.h>
@@ -117,6 +118,7 @@ struct NavigationFetchTimingInfoDescriptor {
     Optional<Fetch::Infrastructure::ConnectionTimingInfo> final_connection_timing_info;
     Vector<String> server_timing_headers;
     bool render_blocking { false };
+    Requests::TransferTimes transfer_times;
 };
 
 struct NavigationEnvironmentDescriptor {

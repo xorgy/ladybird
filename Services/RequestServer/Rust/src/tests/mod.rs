@@ -31,5 +31,6 @@ mod request_timing_info;
 mod response_body_filter;
 mod shared_connections;
 mod site_binding;
+mod stalled_requests;
 mod supplied_credentials;
 mod unspecified_addresses;

@@ -112,6 +112,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationFetchTimingInfoDescr
     TRY(encoder.encode(timing_info.final_connection_timing_info));
     TRY(encoder.encode(timing_info.server_timing_headers));
     TRY(encoder.encode(timing_info.render_blocking));
+    TRY(encoder.encode(timing_info.transfer_times));
     return {};
 }
 
@@ -131,6 +132,7 @@ ErrorOr<Web::HTML::NavigationFetchTimingInfoDescriptor> decode(Decoder& decoder)
         .final_connection_timing_info = TRY(decoder.decode<Optional<Web::Fetch::Infrastructure::ConnectionTimingInfo>>()),
         .server_timing_headers = TRY(decoder.decode<Vector<String>>()),
         .render_blocking = TRY(decoder.decode<bool>()),
+        .transfer_times = TRY(decoder.decode<Requests::TransferTimes>()),
     };
 }
 

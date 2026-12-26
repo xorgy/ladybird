@@ -9,15 +9,17 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use ak::time::MonotonicTime;
 use libipc_rust::wire::{Decoder, Encoder};
 
 use super::harness::{TestHttpServer, TestService, default_options, run_test, start_request};
 use crate::ipc_types::{
     HTTP_Cookie_IncludeCredentials, RequestServer_SiteBinding, Requests_ALPNHttpVersion, Requests_NetworkError,
-    Requests_RequestTimingInfo, request_server,
+    Requests_RequestTimingInfo, Requests_TransferTimes, request_server,
 };
 
 struct FinishedRequest {
+    transfer_times: Requests_TransferTimes,
     timing_info: Requests_RequestTimingInfo,
     network_error: Option<Requests_NetworkError>,
     /// Wall-clock time from starting the request until RequestServer reported it finished.
@@ -43,9 +45,11 @@ async fn fetch(service: &mut TestService) -> FinishedRequest {
         include_credentials: HTTP_Cookie_IncludeCredentials::No,
         ..start_request(1, &server.url("/resource"))
     });
+    let transfer_times = client.wait_for_headers(1).await.transfer_times;
     let finished = client.wait_for_request_finished(1).await;
 
     FinishedRequest {
+        transfer_times,
         timing_info: finished.timing_info,
         network_error: finished.network_error,
         elapsed: started_at.elapsed(),
@@ -91,6 +95,13 @@ fn timing_phases_are_ordered_and_bounded_by_the_request_duration() {
 
         assert_eq!(timing.encoded_body_size, 5);
         assert_eq!(timing.http_version_alpn_identifier, Requests_ALPNHttpVersion::Http1_1);
+
+        let times = finished.transfer_times;
+        assert!(times.started_at_nanoseconds > 0);
+        assert!(times.sent_at_nanoseconds >= times.started_at_nanoseconds);
+        assert!(times.first_byte_at_nanoseconds >= times.sent_at_nanoseconds);
+        assert!(times.first_byte_at_nanoseconds <= MonotonicTime::now().nanoseconds());
+        assert_eq!(times.received_at_nanoseconds, 0);
     });
 }
 

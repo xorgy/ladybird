@@ -475,6 +475,16 @@ pub struct Requests_RequestTimingInfo {
     pub http_version_alpn_identifier: Requests_ALPNHttpVersion,
 }
 
+/// When a transfer did what, in nanoseconds of the clock that all processes share. 0 is not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub struct Requests_TransferTimes {
+    pub started_at_nanoseconds: i64,
+    pub sent_at_nanoseconds: i64,
+    pub first_byte_at_nanoseconds: i64,
+    /// The client writes this one, as the headers reach it.
+    pub received_at_nanoseconds: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct Requests_CacheSizes {
     pub since_requested_time: u64,

@@ -75,6 +75,7 @@ HTML::NavigationFetchTimingInfoDescriptor create_navigation_fetch_timing_info_de
         .final_connection_timing_info = timing_info.final_connection_timing_info(),
         .server_timing_headers = timing_info.server_timing_headers(),
         .render_blocking = timing_info.render_blocking(),
+        .transfer_times = timing_info.transfer_times(),
     };
 }
 

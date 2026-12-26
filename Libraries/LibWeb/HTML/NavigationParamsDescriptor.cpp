@@ -37,6 +37,7 @@ static NonnullRefPtr<Fetch::Infrastructure::FetchTimingInfo> create_navigation_f
         timing_info->set_final_connection_timing_info(*descriptor.final_connection_timing_info);
     timing_info->set_server_timing_headers(descriptor.server_timing_headers);
     timing_info->set_render_blocking(descriptor.render_blocking);
+    timing_info->set_transfer_times(descriptor.transfer_times);
     return timing_info;
 }
 

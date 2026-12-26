@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
+#include <LibCore/Timer.h>
 #include <LibIPC/File.h>
 #include <LibIPC/Transport.h>
 #include <LibRequests/Request.h>
@@ -64,10 +66,10 @@ static ResponsePipe response_pipe_holding(StringView body)
     return { IPC::File::adopt_handle(move(ends[0])), move(ends[1]) };
 }
 #else
-static ResponsePipe response_pipe_holding(StringView body)
+static ResponsePipe response_pipe_holding(StringView body, bool reads_block = false)
 {
     auto body_sockets = MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0));
-    MUST(Core::System::set_socket_blocking(body_sockets[0].native(), false));
+    MUST(Core::System::set_socket_blocking(body_sockets[0].native(), reads_block));
     MUST(Core::System::send(body_sockets[1].native(), body.bytes(), MSG_NOSIGNAL));
     return { IPC::File::adopt_socket(move(body_sockets[0])), move(body_sockets[1]) };
 }
@@ -137,10 +139,12 @@ TEST_CASE(a_thread_that_read_a_response_body_can_exit)
         auto body = "body"sv;
         auto send = [&](IPC::MessageBuffer message) { MUST(message.transfer_message(*request_server)); };
         send(MUST(Messages::RequestClient::RequestStarted::static_encode(request->id(), response_pipe_holding(body).reader)));
-        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false)));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false, Requests::TransferTimes { .first_byte_at_nanoseconds = 7 })));
         send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), body.length(), Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
 
         event_loop.spin_until([&] { return finished; });
+        EXPECT_EQ(request->transfer_times().first_byte_at_nanoseconds, 7);
+        EXPECT(request->transfer_times().received_at_nanoseconds > 0);
         return static_cast<intptr_t>(0);
     });
     thread->start();
@@ -219,7 +223,7 @@ TEST_CASE(a_request_stopped_by_its_data_callback_reports_nothing_more)
     auto body = "body"sv;
     auto send = [&](IPC::MessageBuffer message) { MUST(message.transfer_message(*request_server)); };
     send(MUST(Messages::RequestClient::RequestStarted::static_encode(request->id(), response_pipe_holding(body).reader)));
-    send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false)));
+    send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false, Requests::TransferTimes {})));
     send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), body.length(), Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
 
     event_loop.spin_until([&] { return received_data; });
@@ -244,9 +248,125 @@ TEST_CASE(a_buffered_request_finishes_once_its_body_is_read_while_its_pipe_stays
     auto pipe = response_pipe_holding(body);
     auto send = [&](IPC::MessageBuffer message) { MUST(message.transfer_message(*request_server)); };
     send(MUST(Messages::RequestClient::RequestStarted::static_encode(request->id(), move(pipe.reader))));
-    send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false)));
+    send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false, Requests::TransferTimes {})));
     send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), body.length(), Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
 
     event_loop.spin_until([&] { return finished; });
     EXPECT_EQ(received_body, "body"sv);
 }
+
+TEST_CASE(requests_that_get_nowhere_are_reported_once_by_what_they_wait_for)
+{
+    using Stage = Requests::Request::Stage;
+    Core::EventLoop event_loop;
+
+    HashMap<u64, Vector<Stage>> stalls;
+    auto previous_delay = Requests::RequestClient::stall_report_delay();
+    Requests::RequestClient::set_stall_report_delay_for_testing(AK::Duration::from_milliseconds(50));
+    Requests::RequestClient::set_stall_reporter_for_testing([&](Stage stage, u64 request_id) { stalls.ensure(request_id).append(stage); });
+    ScopeGuard restore = [&] {
+        Requests::RequestClient::set_stall_report_delay_for_testing(previous_delay);
+        Requests::RequestClient::set_stall_reporter_for_testing(nullptr);
+    };
+
+    auto connected = connect_client(1);
+    auto request_server = MUST(connected.request_server.create_transport());
+    auto send = [&](IPC::MessageBuffer message) { MUST(message.transfer_message(*request_server)); };
+    auto body = "body"sv;
+    size_t finished_count = 0;
+    Vector<NonnullRefPtr<Requests::Request>> requests;
+    Vector<ResponsePipe> pipes;
+    auto start = [&](Stage last_stage) {
+        auto request = start_request(*connected.client);
+        request->set_unbuffered_request_callbacks(
+            [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
+            [](Requests::ResponseData) { },
+            [](Core::ImmutableBytes) { },
+            [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { ++finished_count; });
+        requests.append(request);
+        if (last_stage == Stage::Sent)
+            return;
+        // NB: A request that waits for its body gets a pipe with nothing in it.
+        pipes.append(response_pipe_holding(last_stage == Stage::Headers ? ""sv : body));
+        if (last_stage == Stage::Completion)
+            request->set_body_delivery_paused(true);
+        send(MUST(Messages::RequestClient::RequestStarted::static_encode(request->id(), move(pipes.last().reader))));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false, Requests::TransferTimes {})));
+        if (last_stage == Stage::Completion || last_stage == Stage::Done)
+            send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), body.length(), Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
+    };
+    for (auto stage : { Stage::Sent, Stage::Headers, Stage::Body, Stage::Completion, Stage::Done })
+        start(stage);
+
+    // Long enough for a second report of each.
+    bool timed_out = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(400), [&] { timed_out = true; });
+    timer->start();
+    event_loop.spin_until([&] { return timed_out; });
+
+    EXPECT_EQ(finished_count, 1u);
+    EXPECT_EQ(stalls.size(), 4u);
+    for (auto stage : { Stage::Sent, Stage::Headers, Stage::Body, Stage::Completion }) {
+        auto reported = stalls.get(requests[to_underlying(stage)]->id()).value_or({});
+        EXPECT_EQ(reported.size(), 1u);
+        EXPECT(reported.contains_slow(stage));
+    }
+}
+
+#if !defined(AK_OS_WINDOWS)
+// NB: This is how a response body arrives where whether a descriptor blocks does not travel with it.
+TEST_CASE(a_body_that_waits_for_the_network_does_not_hold_up_the_others)
+{
+    Core::EventLoop event_loop;
+
+    auto connected = connect_client(1);
+    auto request_server = MUST(connected.request_server.create_transport());
+    auto send = [&](IPC::MessageBuffer message) { MUST(message.transfer_message(*request_server)); };
+
+    // As many as a page has under way at once. The first ones have more to come, which never does.
+    static constexpr size_t request_count = 25;
+    static constexpr size_t unfinished_count = 5;
+    size_t received_count = 0;
+    size_t finished_count = 0;
+    Vector<NonnullRefPtr<Requests::Request>> requests;
+    Vector<ResponsePipe> pipes;
+    for (size_t i = 0; i < request_count; ++i) {
+        auto request = start_request(*connected.client);
+        request->set_unbuffered_request_callbacks(
+            [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
+            [&](Requests::ResponseData) { ++received_count; },
+            [](Core::ImmutableBytes) { },
+            [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { ++finished_count; });
+        requests.append(request);
+        pipes.append(response_pipe_holding("body"sv, true));
+        send(MUST(Messages::RequestClient::RequestStarted::static_encode(request->id(), move(pipes.last().reader))));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false, Requests::TransferTimes {})));
+        if (i >= unfinished_count)
+            send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), 4, Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
+    }
+
+    // NB: A read that waits ends once its pipe does, so that the test fails rather than hangs.
+    static constexpr auto patience = AK::Duration::from_seconds(5);
+    Atomic<bool> done { false };
+    Atomic<bool> gave_up { false };
+    auto rescuer = Threading::Thread::construct("Rescuer"sv, [&] {
+        auto deadline = MonotonicTime::now() + patience;
+        while (!done && MonotonicTime::now() < deadline)
+            MUST(Core::System::sleep_ms(5));
+        if (!done) {
+            gave_up = true;
+            for (auto& pipe : pipes)
+                (void)::shutdown(pipe.writer.native(), SHUT_RDWR);
+        }
+        return 0;
+    });
+    rescuer->start();
+    event_loop.spin_until([&] { return (received_count == request_count && finished_count == request_count - unfinished_count) || gave_up; });
+    done = true;
+    (void)rescuer->join();
+
+    EXPECT(!gave_up);
+    EXPECT_EQ(received_count, request_count);
+    EXPECT_EQ(finished_count, request_count - unfinished_count);
+}
+#endif

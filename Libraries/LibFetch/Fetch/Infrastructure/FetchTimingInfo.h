@@ -12,6 +12,7 @@
 #include <AK/Vector.h>
 #include <LibFetch/Export.h>
 #include <LibRequests/Forward.h>
+#include <LibRequests/RequestTimingInfo.h>
 #include <LibWebCommon/Fetch/Engine/FetchTimingSeed.h>
 #include <LibWebCommon/Fetch/Infrastructure/ConnectionTimingInfo.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
@@ -71,6 +72,10 @@ public:
 
     [[nodiscard]] bool render_blocking() const { return m_render_blocking; }
     void set_render_blocking(bool render_blocking) { m_render_blocking = render_blocking; }
+
+    // AD-HOC: When the request of a navigation went out and its answer came in. Never visible to the page.
+    [[nodiscard]] Requests::TransferTimes const& transfer_times() const { return m_transfer_times; }
+    void set_transfer_times(Requests::TransferTimes const& transfer_times) { m_transfer_times = transfer_times; }
 
     [[nodiscard]] Engine::FetchNetworkPhases final_network_phases(Requests::RequestTimingInfo const& final_timings, HTML::CanUseCrossOriginIsolatedAPIs cross_origin_isolated_capability) const;
     // The final connection timing info and network start times, if the final connection timing info is not null.
@@ -140,6 +145,8 @@ private:
     // render-blocking (default false)
     //     A boolean.
     bool m_render_blocking { false };
+
+    Requests::TransferTimes m_transfer_times;
 };
 
 FETCH_API NonnullRefPtr<FetchTimingInfo> create_opaque_timing_info(FetchTimingInfo const& timing_info);

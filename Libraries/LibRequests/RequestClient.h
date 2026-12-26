@@ -7,7 +7,11 @@
 #pragma once
 
 #include <AK/HashMap.h>
+#include <AK/Time.h>
+#include <AK/Vector.h>
+#include <AK/WeakPtr.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibCore/Forward.h>
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
@@ -89,7 +93,20 @@ public:
 
     // Stores the data in the HTTP cache, and returns it mapped read-only from the cache's file, or nothing when it wasn't stored.
 
+    // Ends every RequestServer connection of this process, on any thread, before the process exits at once: each tells
+    // its RequestServer that nothing more comes, and waits until the RequestServer has closed its end, which it does once
+    // it has dropped the client, and from then on posts nothing to it. A process that exits with requests in flight
+    // otherwise leaves its RequestServers posting to a process that is gone. Runs no handlers. Answers how many
+    // RequestServers did not close their end by the deadline.
+    static size_t close_all_connections_before_exit(MonotonicTime deadline);
+
     Function<void()> on_request_server_died;
+
+    // A request that made no progress for this long says so in the log, with what it waits for.
+    static AK::Duration stall_report_delay();
+    static void set_stall_report_delay_for_testing(AK::Duration);
+    // Called in place of the log.
+    static void set_stall_reporter_for_testing(Function<void(Request::Stage, u64 request_id)>);
 
 private:
     virtual void die() override;
@@ -100,7 +117,7 @@ private:
     virtual void request_body_file_available(u64 request_id, IPC::File, u64 offset, u64 size) override;
     virtual void request_cached_body_file_available(u64 request_id, IPC::File, u64 offset, u64 size) override;
     virtual void request_finished(u64 request_id, u64, RequestTimingInfo, Optional<NetworkError>) override;
-    virtual void headers_became_available(u64 request_id, URL::URL, Vector<HTTP::Header>, Optional<u32>, Optional<String>, CacheState, ByteString http_version, bool redirected_by_extension) override;
+    virtual void headers_became_available(u64 request_id, URL::URL, Vector<HTTP::Header>, Optional<u32>, Optional<String>, CacheState, ByteString http_version, bool redirected_by_extension, TransferTimes) override;
     virtual void request_transferred(u64 request_id) override;
 
     virtual void websocket_connected(u64 websocket_id) override;
@@ -112,7 +129,15 @@ private:
     virtual void websocket_ready_state_changed(u64 websocket_id, u32 ready_state) override;
     virtual void websocket_subprotocol(u64 websocket_id, ByteString subprotocol) override;
 
+    void add_request(u64 request_id, NonnullRefPtr<Request>);
+    void watch_for_stalled_requests(AK::Duration);
+    void report_stalled_requests();
+
     HashMap<u64, RefPtr<Request>> m_requests;
+    // Requests that RequestServer finished whose owners have not been told.
+    Vector<WeakPtr<Request>> m_requests_to_complete;
+    // Armed only while a request is under way that has not been reported.
+    RefPtr<Core::Timer> m_stall_timer;
     u64 m_next_request_id { 0 };
     int m_request_server_client_id { -1 };
 
