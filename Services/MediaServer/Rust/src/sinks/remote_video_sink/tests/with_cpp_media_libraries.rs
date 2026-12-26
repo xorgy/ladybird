@@ -13,13 +13,14 @@ use ak::time::MonotonicTime;
 use libmedia_rust::media_stream::MediaStream;
 use libmedia_rust::pipeline_status::PipelineWakeHandler;
 use libmedia_rust::producers::remote_video_producer::{self, RemoteVideoProducer};
+use libmedia_rust::producers::video_producer::VideoProducerOutput;
 use libmedia_rust::track_type::TrackType;
 use libmedia_rust::video_decoder_registry::VideoDecoderSet;
 use libmedia_rust::video_frame_pool::create_received_video_frame;
 use libmediadecoders_rust::decoder_registrations::ffmpeg_video_decoders;
 use libmediadecoders_rust::ffi::load_bundled_ffmpeg;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicUsize};
+use std::sync::{Condvar, MutexGuard, OnceLock};
 
 const TEST_CLIP: &str = "big_buck_bunny_5s.webm";
 
@@ -142,9 +143,9 @@ struct VideoEdgeTestHarnessState {
     signaled: bool,
 }
 
-// Bridges the two ends of the edge the way the IPC connection does. The sink's pump thread queues its messages, which
-// the consumer's thread delivers in order, since RemoteVideoProducer is single-threaded; the consumer's delegates
-// drive the sink directly.
+// Bridges the two ends of the edge the way the IPC connection does. The sink's pump queues its messages, which the
+// consumer's thread delivers in order, since RemoteVideoProducer is single-threaded; the consumer's delegates reach the
+// sink as tasks on its event loop.
 #[derive(Default)]
 struct VideoEdgeTestHarness {
     sink: OnceLock<Arc<RemoteVideoSink>>,
@@ -217,7 +218,7 @@ impl VideoEdgeTestHarness {
                     let lend_id = lent_frame.lend_id;
                     let release = move || {
                         if let Some(harness) = weak.upgrade() {
-                            harness.sink().release_frame(lend_id);
+                            harness.sink().release_frames(&[lend_id]);
                         }
                     };
                     let frame = create_received_video_frame(
@@ -246,9 +247,12 @@ enum ConsumerStart {
     Suspended,
 }
 
-fn wire_full_node(harness: &Arc<VideoEdgeTestHarness>, decoder: &Arc<dyn VideoProducer>, start: ConsumerStart) {
-    // The detached pump thread can invoke these delegates while the test scope is being torn down,
-    // so they promote a weak reference to keep the harness alive for the duration of the call.
+fn wire_full_node(
+    event_loop: &Arc<ManuallyPumpedEventLoop>,
+    harness: &Arc<VideoEdgeTestHarness>,
+    decoder: &Arc<dyn VideoProducer>,
+    start: ConsumerStart,
+) {
     let sink_delegates = Delegates {
         send_frame: {
             let weak = Arc::downgrade(harness);
@@ -278,33 +282,42 @@ fn wire_full_node(harness: &Arc<VideoEdgeTestHarness>, decoder: &Arc<dyn VideoPr
     assert!(
         harness
             .sink
-            .set(RemoteVideoSink::create(sink_delegates).unwrap())
+            .set(RemoteVideoSink::create(event_loop.handle(), sink_delegates))
             .is_ok()
     );
 
     let consumer_delegates = remote_video_producer::Delegates {
         request_start: {
-            let weak = Arc::downgrade(harness);
-            Box::new(move || weak.upgrade().unwrap().sink().start_input())
+            let sink = Arc::downgrade(harness.sink());
+            let event_loop = event_loop.handle();
+            Box::new(move || {
+                let sink = sink.clone();
+                event_loop.deferred_invoke(move || sink.upgrade().unwrap().start_input());
+            })
         },
         request_suspend: {
             let weak = Arc::downgrade(harness);
+            let event_loop = event_loop.handle();
             Box::new(move || {
                 let harness = weak.upgrade().unwrap();
                 if harness.holds_suspension_requests.load(Ordering::SeqCst) {
                     harness.has_held_suspension_request.store(true, Ordering::SeqCst);
                     return;
                 }
-                harness.sink().suspend_input();
+                let sink = harness.sink().clone();
+                event_loop.deferred_invoke(move || sink.suspend_input());
             })
         },
         request_seek: {
-            let weak = Arc::downgrade(harness);
+            let sink = Arc::downgrade(harness.sink());
+            let event_loop = event_loop.handle();
             Box::new(move |timestamp, invalidate_held_data, newest_received_lend_id| {
-                weak.upgrade()
-                    .unwrap()
-                    .sink()
-                    .seek_upstream(timestamp, invalidate_held_data, newest_received_lend_id);
+                let sink = sink.clone();
+                event_loop.deferred_invoke(move || {
+                    sink.upgrade()
+                        .unwrap()
+                        .seek_upstream(timestamp, invalidate_held_data, newest_received_lend_id);
+                });
             })
         },
     };
@@ -321,8 +334,6 @@ fn wire_full_node(harness: &Arc<VideoEdgeTestHarness>, decoder: &Arc<dyn VideoPr
         }
     })));
 
-    // harness.consumer is set before connect_input, whose lock publishes it to the pump before the
-    // pump can send anything to the consumer.
     harness.sink().connect_input(decoder).unwrap();
     if start == ConsumerStart::Suspended {
         harness.consumer().suspend();
@@ -332,7 +343,7 @@ fn wire_full_node(harness: &Arc<VideoEdgeTestHarness>, decoder: &Arc<dyn VideoPr
 }
 
 // Without seeks the node must deliver every decoded frame, in order, exactly once: the count and
-// timestamps are deterministic even though the pump and the drainer run concurrently.
+// timestamps are deterministic.
 #[test]
 fn remote_video_node_delivers_every_frame_in_order() {
     let _installed_decoders = install_test_video_decoders();
@@ -342,7 +353,7 @@ fn remote_video_node_delivers_every_frame_in_order() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let decoder: Arc<dyn VideoProducer> = make_decoder(&event_loop, TEST_CLIP);
     let harness = VideoEdgeTestHarness::create();
-    wire_full_node(&harness, &decoder, ConsumerStart::Running);
+    wire_full_node(&event_loop, &harness, &decoder, ConsumerStart::Running);
 
     let mut delivered = Vec::new();
     let time_limit = TimeLimit::start();
@@ -369,7 +380,7 @@ fn remote_video_node_suspended_before_starting_delivers_nothing_until_a_seek() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let decoder: Arc<dyn VideoProducer> = make_decoder(&event_loop, TEST_CLIP);
     let harness = VideoEdgeTestHarness::create();
-    wire_full_node(&harness, &decoder, ConsumerStart::Suspended);
+    wire_full_node(&event_loop, &harness, &decoder, ConsumerStart::Suspended);
 
     let pump_until_consumer_reports = |status: PipelineStatus| {
         let time_limit = TimeLimit::start();
@@ -415,7 +426,7 @@ fn remote_video_node_attached_suspended_to_an_ended_producer_reports_no_end_of_s
     let harness = VideoEdgeTestHarness::create();
     harness.holds_suspension_requests.store(true, Ordering::SeqCst);
     let recorded_input: Arc<dyn VideoProducer> = input.clone();
-    wire_full_node(&harness, &recorded_input, ConsumerStart::Suspended);
+    wire_full_node(&event_loop, &harness, &recorded_input, ConsumerStart::Suspended);
     assert!(harness.has_held_suspension_request.load(Ordering::SeqCst));
 
     let mut consumer_saw_end_of_stream = false;
@@ -453,7 +464,7 @@ fn remote_video_node_attached_suspended_to_an_ended_producer_reports_no_end_of_s
     assert!(!consumer_saw_end_of_stream);
 }
 
-// Stress the boundary under genuine concurrency: the pump thread and the draining thread race while
+// Stress the boundary under genuine concurrency: the event loop and the draining thread race while
 // seeks are injected mid-drain. Seeks go backward, so a correct node visibly rewinds; a leaked
 // superseded-generation frame comes from ahead of where we were and trips the assertion. Also catches
 // crashes, deadlocks, and lend leaks (which would starve the pool and hang). Repeat the executable to
@@ -464,7 +475,7 @@ fn remote_video_node_streams_and_seeks_under_concurrency() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let decoder: Arc<dyn VideoProducer> = make_decoder(&event_loop, TEST_CLIP);
     let harness = VideoEdgeTestHarness::create();
-    wire_full_node(&harness, &decoder, ConsumerStart::Running);
+    wire_full_node(&event_loop, &harness, &decoder, ConsumerStart::Running);
 
     let stop = AtomicBool::new(false);
     let frames_pulled = AtomicUsize::new(0);
@@ -570,7 +581,7 @@ fn remote_video_node_resolves_seeks_into_frames_on_their_way() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let decoder: Arc<dyn VideoProducer> = make_decoder(&event_loop, TEST_CLIP);
     let harness = VideoEdgeTestHarness::create_with_delivery_delay(Duration::from_milliseconds(3));
-    wire_full_node(&harness, &decoder, ConsumerStart::Running);
+    wire_full_node(&event_loop, &harness, &decoder, ConsumerStart::Running);
 
     let stop = AtomicBool::new(false);
     let seek_count = AtomicUsize::new(0);

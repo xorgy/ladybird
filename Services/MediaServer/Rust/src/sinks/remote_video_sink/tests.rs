@@ -6,7 +6,6 @@
 
 use super::*;
 use crate::tests::*;
-use std::sync::mpsc;
 
 fn spin_until_with_default_timeout(event_loop: &ManuallyPumpedEventLoop, condition: impl FnMut() -> bool) -> bool {
     event_loop.pump_until(condition, Duration::from_seconds(2))
@@ -16,16 +15,22 @@ fn create_pooled_frame(timestamp: Duration) -> Arc<VideoFrame> {
     create_test_frame(timestamp, Duration::from_milliseconds(33))
 }
 
-// Records what a sink lends, from its pump thread.
+// Records what a sink lends.
 #[derive(Default)]
 struct LentFrameRecorder {
     lent_frames: Mutex<Vec<LentFrame>>,
+    last_status: Mutex<Option<PipelineStatus>>,
     transmitted_ticking: Mutex<Vec<bool>>,
+    invalidating_seek_count: Mutex<usize>,
 }
 
 impl LentFrameRecorder {
     fn count(&self) -> usize {
         self.lent_frames.lock().unwrap().len()
+    }
+
+    fn last_status(&self) -> Option<PipelineStatus> {
+        *self.last_status.lock().unwrap()
     }
 
     fn lend_id_at(&self, index: usize) -> u64 {
@@ -41,78 +46,41 @@ impl LentFrameRecorder {
     }
 }
 
-fn make_recorded_sink(recorder: &Arc<LentFrameRecorder>) -> Arc<RemoteVideoSink> {
-    let delegates = Delegates {
+fn make_recording_delegates(recorder: &Arc<LentFrameRecorder>) -> Delegates {
+    Delegates {
         send_frame: {
             let recorder = recorder.clone();
             Box::new(move |lent_frame| recorder.lent_frames.lock().unwrap().push(lent_frame))
         },
-        send_status: Box::new(|_, _, _| {}),
+        send_status: {
+            let recorder = recorder.clone();
+            Box::new(move |status, _, _| *recorder.last_status.lock().unwrap() = Some(status))
+        },
         notify_clock_resumed: Box::new(|| {}),
-        transmit_seek: Box::new(|_| {}),
+        transmit_seek: {
+            let recorder = recorder.clone();
+            Box::new(move |invalidate_held_data| {
+                if invalidate_held_data == InvalidateHeldData::Yes {
+                    *recorder.invalidating_seek_count.lock().unwrap() += 1;
+                }
+            })
+        },
         transmit_time_reader: Box::new(|_| {}),
         transmit_ticking: {
             let recorder = recorder.clone();
             Box::new(move |ticking| recorder.transmitted_ticking.lock().unwrap().push(ticking))
         },
-    };
-    let sink = RemoteVideoSink::create(delegates).unwrap();
+    }
+}
+
+fn make_recorded_sink(
+    event_loop: &Arc<ManuallyPumpedEventLoop>,
+    recorder: &Arc<LentFrameRecorder>,
+) -> Arc<RemoteVideoSink> {
+    let sink = RemoteVideoSink::create(event_loop.handle(), make_recording_delegates(recorder));
     // The consumer these sinks stand in for ticks.
     sink.set_ticking(true);
     sink
-}
-
-// Holds the pump thread where it lends a frame, which is outside the sink's lock, until the test lets it go on.
-struct HeldLend {
-    reached: mpsc::Receiver<()>,
-    resume: mpsc::Sender<()>,
-}
-
-impl HeldLend {
-    fn wait_until_reached(&self) {
-        self.reached.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-    }
-
-    fn resume(self) {
-        self.resume.send(()).unwrap();
-    }
-}
-
-fn make_recorded_sink_holding_lend(
-    recorder: &Arc<LentFrameRecorder>,
-    index_of_held_lend: usize,
-) -> (Arc<RemoteVideoSink>, HeldLend) {
-    let (reached_sender, reached) = mpsc::channel();
-    let (resume, resume_receiver) = mpsc::channel();
-    let resume_receiver = Mutex::new(resume_receiver);
-    let delegates = Delegates {
-        send_frame: {
-            let recorder = recorder.clone();
-            Box::new(move |lent_frame| {
-                let index = {
-                    let mut lent_frames = recorder.lent_frames.lock().unwrap();
-                    lent_frames.push(lent_frame);
-                    lent_frames.len() - 1
-                };
-                if index == index_of_held_lend {
-                    reached_sender.send(()).unwrap();
-                    let _ = resume_receiver.lock().unwrap().recv();
-                }
-            })
-        },
-        send_status: Box::new(|_, _, _| {}),
-        notify_clock_resumed: Box::new(|| {}),
-        transmit_seek: Box::new(|_| {}),
-        transmit_time_reader: Box::new(|_| {}),
-        transmit_ticking: Box::new(|_| {}),
-    };
-    let sink = RemoteVideoSink::create(delegates).unwrap();
-    sink.set_ticking(true);
-    (sink, HeldLend { reached, resume })
-}
-
-fn make_sink_with_inert_delegates() -> Arc<RemoteVideoSink> {
-    make_recorded_sink(&Arc::new(LentFrameRecorder::default()))
 }
 
 fn as_input(producer: &Arc<ScriptedVideoProducer>) -> Arc<dyn VideoProducer> {
@@ -125,7 +93,7 @@ fn as_input(producer: &Arc<ScriptedVideoProducer>) -> Arc<dyn VideoProducer> {
 fn sink_lends_frames_on_their_way_again_for_a_seek_into_them() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     for i in 0..4 {
@@ -160,7 +128,7 @@ fn sink_lends_frames_on_their_way_again_for_a_seek_into_them() {
 fn sink_seeks_its_input_for_seeks_outside_the_frames_on_their_way() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     for i in 0..4 {
@@ -192,11 +160,34 @@ fn sink_seeks_its_input_for_seeks_outside_the_frames_on_their_way() {
     assert_eq!(producer.seek_count(), 3);
 }
 
+// A film whose frames the consumer cannot draw starts again at its time, with none of the frames decoded that way, if its
+// input knows another way.
+#[test]
+fn sink_starts_over_once_its_input_gives_up_a_decoder_whose_frames_cannot_be_drawn() {
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let recorder = Arc::new(LentFrameRecorder::default());
+    let sink = make_recorded_sink(&event_loop, &recorder);
+    let producer = ScriptedVideoProducer::create();
+    producer.append_frame(create_pooled_frame(Duration::zero()));
+    sink.connect_input(&as_input(&producer)).unwrap();
+    sink.start_input();
+    assert!(spin_until_with_default_timeout(&event_loop, || recorder.count() == 1));
+
+    producer.set_decoders_left(1);
+    sink.report_undrawable_frame(recorder.lend_id_at(0) + 1);
+    assert_eq!(*recorder.invalidating_seek_count.lock().unwrap(), 0);
+    sink.report_undrawable_frame(recorder.lend_id_at(0));
+    assert_eq!(*recorder.invalidating_seek_count.lock().unwrap(), 1);
+    sink.report_undrawable_frame(recorder.lend_id_at(0));
+    assert_eq!(*recorder.invalidating_seek_count.lock().unwrap(), 1);
+}
+
 // A seek the consumer holds nothing for goes to the input right away, and the consumer's request for it, which
 // follows, is already answered; a request for anywhere else is a new seek.
 #[test]
 fn sink_seeks_its_input_directly_when_the_consumer_holds_nothing_for_the_seek() {
-    let sink = make_sink_with_inert_delegates();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let sink = make_recorded_sink(&event_loop, &Arc::new(LentFrameRecorder::default()));
     let producer = ScriptedVideoProducer::create();
     sink.connect_input(&as_input(&producer)).unwrap();
 
@@ -213,8 +204,9 @@ fn sink_seeks_its_input_directly_when_the_consumer_holds_nothing_for_the_seek() 
 // passes the ticking on to the consumer.
 #[test]
 fn sink_leaves_seeks_to_a_consumer_that_does_not_tick() {
+    let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
     sink.set_ticking(false);
     assert_eq!(*recorder.transmitted_ticking.lock().unwrap(), [true, false]);
     let producer = ScriptedVideoProducer::create();
@@ -233,7 +225,7 @@ fn sink_leaves_seeks_to_a_consumer_that_does_not_tick() {
 fn a_request_for_another_seek_supersedes_the_direct_seek() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     sink.connect_input(&as_input(&producer)).unwrap();
@@ -262,7 +254,7 @@ fn a_request_for_another_seek_supersedes_the_direct_seek() {
 fn sink_leaves_seeks_within_the_lent_frames_to_the_consumer() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     producer.append_frame(create_pooled_frame(Duration::zero()));
@@ -290,7 +282,7 @@ fn sink_leaves_seeks_within_the_lent_frames_to_the_consumer() {
 fn pump_holds_off_after_a_direct_seek_until_the_consumer_requests_it() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     sink.connect_input(&as_input(&producer)).unwrap();
@@ -318,7 +310,7 @@ fn pump_holds_off_after_a_direct_seek_until_the_consumer_requests_it() {
 fn pump_waits_for_a_release_once_it_has_lent_its_limit() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     let frame = create_pooled_frame(Duration::zero());
@@ -337,9 +329,52 @@ fn pump_waits_for_a_release_once_it_has_lent_its_limit() {
         event_loop.pump();
     }
 
-    sink.release_frame(recorder.lend_id_at(0));
+    sink.release_frames(&[recorder.lend_id_at(0)]);
     assert!(spin_until_with_default_timeout(&event_loop, || {
         recorder.count() == RemoteVideoSink::MAX_LENT_FRAME_COUNT + 1
+    }));
+}
+
+// Videos share the memory of what they lend. Past its limit each goes on with a few frames at a time, and none stops.
+#[test]
+fn pumps_past_the_shared_budget_lend_a_few_frames_at_a_time() {
+    const ALWAYS: usize = RemoteVideoSink::ALWAYS_LENT_FRAME_COUNT;
+    static BUDGET: LendingBudget = LendingBudget::new(1);
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let recorders = [(); 3].map(|()| Arc::new(LentFrameRecorder::default()));
+    let sinks = recorders.each_ref().map(|recorder| {
+        RemoteVideoSink::create_within(event_loop.handle(), make_recording_delegates(recorder), &BUDGET)
+    });
+    let producers = [(); 3].map(|()| ScriptedVideoProducer::create());
+    let frame = create_pooled_frame(Duration::zero());
+    for (sink, producer) in sinks.iter().zip(&producers) {
+        for _ in 0..RemoteVideoSink::MAX_LENT_FRAME_COUNT {
+            producer.append_frame(frame.clone());
+        }
+        sink.connect_input(&as_input(producer)).unwrap();
+        sink.start_input();
+    }
+
+    let each_has_lent = |count: usize| recorders.iter().all(|recorder| recorder.count() == count);
+    assert!(spin_until_with_default_timeout(&event_loop, || each_has_lent(ALWAYS)));
+    let hold_off_time_limit = TimeLimit::start_with_limit(Duration::from_milliseconds(100));
+    while !hold_off_time_limit.has_passed() {
+        assert!(each_has_lent(ALWAYS));
+        event_loop.pump();
+    }
+
+    for (sink, recorder) in sinks.iter().zip(&recorders) {
+        sink.release_frames(&[recorder.lend_id_at(0)]);
+    }
+    assert!(spin_until_with_default_timeout(&event_loop, || each_has_lent(
+        ALWAYS + 1
+    )));
+
+    let lent_bytes = 3 * ALWAYS as u64 * byte_count_of_frame(&frame);
+    assert_eq!(BUDGET.lent_bytes.load(Ordering::Relaxed), lent_bytes);
+    drop(sinks);
+    assert!(spin_until_with_default_timeout(&event_loop, || {
+        BUDGET.lent_bytes.load(Ordering::Relaxed) == 0
     }));
 }
 
@@ -348,7 +383,7 @@ fn pump_waits_for_a_release_once_it_has_lent_its_limit() {
 fn stopped_pump_keeps_its_lent_frames_until_they_are_released() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let sink = make_recorded_sink(&recorder);
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     producer.append_frame(create_pooled_frame(Duration::zero()));
@@ -360,35 +395,73 @@ fn stopped_pump_keeps_its_lent_frames_until_they_are_released() {
     sink.stop();
     assert!(sink.has_lent_frames());
 
-    sink.release_frame(recorder.lend_id_at(0));
+    sink.release_frames(&[recorder.lend_id_at(0)]);
     assert!(sink.has_lent_frames());
-    sink.release_frame(recorder.lend_id_at(1));
+    sink.release_frames(&[recorder.lend_id_at(1)]);
     assert!(!sink.has_lent_frames());
 }
 
-// A lent frame is consumed from the input it came from. An input that replaces that one before then keeps its frames.
+// Whatever wakes the pump, and however often, it runs once, on the event loop, and lends all there is.
 #[test]
-fn a_frame_lent_from_an_input_that_is_replaced_is_not_consumed_from_its_replacement() {
+fn wakes_before_a_run_share_it() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let recorder = Arc::new(LentFrameRecorder::default());
-    let (sink, held_lend) = make_recorded_sink_holding_lend(&recorder, 0);
+    let sink = make_recorded_sink(&event_loop, &recorder);
+
+    let producer = ScriptedVideoProducer::create();
+    for i in 0..3 {
+        producer.append_frame(create_pooled_frame(Duration::from_milliseconds(i * 33)));
+    }
+    sink.connect_input(&as_input(&producer)).unwrap();
+    sink.start_input();
+    producer.wake();
+    assert_eq!(recorder.count(), 0);
+    assert_eq!(event_loop.pump(), 1);
+    assert_eq!(recorder.count(), 3);
+    assert_eq!(event_loop.pump(), 0);
+
+    // Frames come back on any thread.
+    producer.append_frame(create_pooled_frame(Duration::from_milliseconds(99)));
+    std::thread::scope(|scope| {
+        scope.spawn(|| (0..3).for_each(|index| sink.release_frames(&[recorder.lend_id_at(index)])));
+    });
+    assert_eq!(event_loop.pump(), 1);
+    assert_eq!(recorder.count(), 4);
+}
+
+// A consumer that suspends its input, as one that is not shown does, gets the frames before that, then the status, and
+// no frames until its input has some again. None is lost or lent out of order.
+#[test]
+fn frames_stop_while_the_input_is_suspended_and_go_on_after_it() {
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let recorder = Arc::new(LentFrameRecorder::default());
+    let sink = make_recorded_sink(&event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     producer.append_frame(create_pooled_frame(Duration::zero()));
     sink.connect_input(&as_input(&producer)).unwrap();
     sink.start_input();
-    held_lend.wait_until_reached();
+    event_loop.pump();
+    assert_eq!(recorder.count(), 1);
 
-    let replacement = ScriptedVideoProducer::create();
-    replacement.append_frame(create_pooled_frame(Duration::from_seconds(1)));
-    replacement.append_frame(create_pooled_frame(Duration::from_seconds(2)));
-    sink.disconnect_input(&as_input(&producer));
-    sink.connect_input(&as_input(&replacement)).unwrap();
-    held_lend.resume();
+    producer.append_output(None, PipelineStatus::Suspended, 0);
+    producer.append_frame(create_pooled_frame(Duration::from_milliseconds(33)));
+    producer.append_frame(create_pooled_frame(Duration::from_milliseconds(66)));
+    sink.suspend_input();
+    assert_eq!(producer.suspend_count(), 1);
+    event_loop.pump();
+    sink.release_frames(&[recorder.lend_id_at(0)]);
+    event_loop.pump();
+    assert_eq!(recorder.count(), 1);
+    assert_eq!(recorder.last_status(), Some(PipelineStatus::Suspended));
 
-    assert!(spin_until_with_default_timeout(&event_loop, || recorder.count() == 3));
-    assert_eq!(recorder.timestamp_at(1), Duration::from_seconds(1));
-    assert_eq!(recorder.timestamp_at(2), Duration::from_seconds(2));
+    producer.consume();
+    sink.start_input();
+    producer.wake();
+    event_loop.pump();
+    let timestamps = (0..recorder.count()).map(|index| recorder.timestamp_at(index).to_milliseconds());
+    assert_eq!(timestamps.collect::<Vec<_>>(), [0, 33, 66]);
+    assert_eq!(recorder.last_status(), Some(PipelineStatus::Pending));
 }
 
 type WhetherReleasedUnderTheLock = Arc<Mutex<Option<bool>>>;
@@ -400,12 +473,10 @@ fn create_frame_recording_its_release(
 ) -> (Arc<VideoFrame>, WhetherReleasedUnderTheLock) {
     let released_under_the_lock = WhetherReleasedUnderTheLock::default();
     let on_release = {
-        let thread_data = Arc::downgrade(&sink.thread_data);
+        let pump = Arc::downgrade(&sink.pump);
         let released_under_the_lock = released_under_the_lock.clone();
         Box::new(move || {
-            let lock_was_held = thread_data
-                .upgrade()
-                .is_some_and(|thread_data| thread_data.mutex.try_lock().is_err());
+            let lock_was_held = pump.upgrade().is_some_and(|pump| pump.mutex.try_lock().is_err());
             *released_under_the_lock.lock().unwrap() = Some(lock_was_held);
         })
     };
@@ -413,10 +484,12 @@ fn create_frame_recording_its_release(
     (frame, released_under_the_lock)
 }
 
-// Leaves the sink with a frame to lend again that nothing else refers to, and its pump thread held outside its lock.
-fn hold_the_last_reference_to_a_frame_to_lend_again() -> (Arc<RemoteVideoSink>, HeldLend, WhetherReleasedUnderTheLock) {
+// Leaves the sink with a frame to lend again that nothing else refers to, before the run that would lend it.
+fn hold_the_last_reference_to_a_frame_to_lend_again(
+    event_loop: &Arc<ManuallyPumpedEventLoop>,
+) -> (Arc<RemoteVideoSink>, WhetherReleasedUnderTheLock) {
     let recorder = Arc::new(LentFrameRecorder::default());
-    let (sink, held_lend) = make_recorded_sink_holding_lend(&recorder, 3);
+    let sink = make_recorded_sink(event_loop, &recorder);
 
     let producer = ScriptedVideoProducer::create();
     producer.append_frame(create_pooled_frame(Duration::zero()));
@@ -426,7 +499,8 @@ fn hold_the_last_reference_to_a_frame_to_lend_again() -> (Arc<RemoteVideoSink>, 
     producer.append_frame(create_pooled_frame(Duration::from_milliseconds(99)));
     sink.connect_input(&as_input(&producer)).unwrap();
     sink.start_input();
-    held_lend.wait_until_reached();
+    event_loop.pump();
+    assert_eq!(recorder.count(), 4);
 
     sink.seek_upstream(
         Duration::from_milliseconds(70),
@@ -434,51 +508,28 @@ fn hold_the_last_reference_to_a_frame_to_lend_again() -> (Arc<RemoteVideoSink>, 
         recorder.lend_id_at(0),
     );
     assert_eq!(producer.seek_count(), 0);
-    sink.release_frame(recorder.lend_id_at(2));
+    sink.release_frames(&[recorder.lend_id_at(2)]);
     assert_eq!(*released_under_the_lock.lock().unwrap(), None);
-    (sink, held_lend, released_under_the_lock)
+    (sink, released_under_the_lock)
 }
 
 // Releasing a frame's storage may call back into the sink, so the sink lets go of its frames with its lock released.
 #[test]
 fn a_seek_drops_the_frames_to_lend_again_outside_the_lock() {
-    let (sink, held_lend, released_under_the_lock) = hold_the_last_reference_to_a_frame_to_lend_again();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let (sink, released_under_the_lock) = hold_the_last_reference_to_a_frame_to_lend_again(&event_loop);
     sink.seek_upstream(Duration::from_seconds(5), InvalidateHeldData::Yes, 0);
     assert_eq!(*released_under_the_lock.lock().unwrap(), Some(false));
-    held_lend.resume();
 }
 
 #[test]
-fn an_exiting_sink_drops_the_frames_to_lend_again_outside_the_lock() {
-    let (sink, held_lend, released_under_the_lock) = hold_the_last_reference_to_a_frame_to_lend_again();
+fn a_dropped_sink_drops_the_frames_to_lend_again_outside_the_lock() {
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let (sink, released_under_the_lock) = hold_the_last_reference_to_a_frame_to_lend_again(&event_loop);
     drop(sink);
     assert_eq!(*released_under_the_lock.lock().unwrap(), Some(false));
-    held_lend.resume();
-}
-
-#[test]
-fn the_pump_drops_a_lent_frame_that_its_input_no_longer_holds_outside_the_lock() {
-    let event_loop = ManuallyPumpedEventLoop::create();
-    let recorder = Arc::new(LentFrameRecorder::default());
-    let (sink, held_lend) = make_recorded_sink_holding_lend(&recorder, 0);
-
-    let producer = ScriptedVideoProducer::create();
-    let (frame, released_under_the_lock) = create_frame_recording_its_release(&sink, Duration::zero());
-    producer.append_frame(frame);
-    sink.connect_input(&as_input(&producer)).unwrap();
-    sink.start_input();
-    held_lend.wait_until_reached();
-
-    sink.release_frame(recorder.lend_id_at(0));
-    sink.disconnect_input(&as_input(&producer));
-    drop(producer);
-    assert_eq!(*released_under_the_lock.lock().unwrap(), None);
-    held_lend.resume();
-
-    assert!(spin_until_with_default_timeout(&event_loop, || {
-        released_under_the_lock.lock().unwrap().is_some()
-    }));
-    assert_eq!(*released_under_the_lock.lock().unwrap(), Some(false));
+    // The run that the seek posted finds no sink.
+    event_loop.pump();
 }
 
 #[cfg(cpp_media_libraries)]

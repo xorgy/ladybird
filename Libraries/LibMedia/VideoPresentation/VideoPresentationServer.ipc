@@ -8,7 +8,10 @@ endpoint VideoPresentationServer {
     request_start(u64 edge_id) =|
     request_suspend(u64 edge_id) =|
     request_seek(u64 edge_id, AK::Duration timestamp, Media::InvalidateHeldData invalidate_held_data, u64 newest_received_lend_id) =|
-    release_frame(u64 edge_id, u64 lend_id) =|
+    // The consumer has dropped these frames. It lets some gather first while it still has others to show.
+    release_frames(u64 edge_id, Vector<u64> lend_ids) =|
+    // The consumer still holds the frame, but its pixels cannot be drawn. The others of its decoder won't be either.
+    report_undrawable_frame(u64 edge_id, u64 lend_id) =|
 
     notify_sink_status(u64 edge_id, Media::PipelineStatus status, u32 requested_seek_id, Media::PipelineCheckpoint checkpoint) =|
     notify_sink_resize(u64 edge_id, u32 width, u32 height) =|

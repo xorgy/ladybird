@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::decoders::registry::create_video_decoder;
+use crate::decoders::registry::{create_video_decoder, engine_line};
 use ak::time::{Duration, MonotonicTime};
 use libcore_rust::event_loop_handle::EventLoopHandle;
 use libmedia_rust::codec_id::CodecID;
@@ -28,7 +28,7 @@ use libmedia_rust::synchronized_wake_handler::{HandlerSlot, SynchronizedWakeHand
 use libmedia_rust::track::Track;
 use libmedia_rust::video_decoder::{DecodeIntent, VideoDecoder};
 use libmedia_rust::video_decoder_registry::{CreatedVideoDecoder, VideoStreamTraits};
-use libmedia_rust::video_frame::VideoFrame;
+use libmedia_rust::video_frame::{VideoFrame, next_frame_id};
 use libmedia_rust::video_frame_metadata::VideoFrameMetadata;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -160,6 +160,10 @@ impl VideoProducer for DecodedVideoProducer {
     fn seek(&self, timestamp: Duration, invalidate_held_data: InvalidateHeldData) {
         self.thread_data.seek(timestamp, invalidate_held_data);
     }
+
+    fn pass_over_decoder_of(&self, frame: &VideoFrame) -> bool {
+        self.thread_data.pass_over_decoder_of(frame)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +239,12 @@ struct State {
 
     seek_timestamp: Duration,
 
+    // Of the decoder in use, whose frames have IDs from the given one on.
+    decoder_selection: VideoDecoderSelection,
+    first_frame_id_of_decoder: u64,
+    // The last decoder whose frames could not be drawn. Neither it nor any before it is used again.
+    undrawable_decoder: VideoDecoderSelection,
+
     downstream_needs_wake: bool,
 
     last_consumer_activity: MonotonicTime,
@@ -277,6 +287,8 @@ struct DecodeThreadState {
     // Only the decode thread uses this, and only while reporting.
     format_tracker: Option<Box<StreamFormatTracker>>,
     decoder: Option<Box<dyn VideoDecoder>>,
+    // Journaled with the first picture that the decoder decodes.
+    line_for_first_picture: Option<String>,
     // Set while no decoder can be chosen until a frame of a stream without a configuration record carries an SPS.
     awaiting_sequence_parameter_set: bool,
     // The demuxer gives a configuration once, so a keyframe that no decoder took leaves it for the next keyframe.
@@ -304,6 +316,7 @@ impl DecodeThreadState {
             replacement_decoder: None,
             format_tracker: None,
             decoder: None,
+            line_for_first_picture: None,
             awaiting_sequence_parameter_set: false,
             configuration_for_next_keyframe: None,
             decoder_configuration: None,
@@ -317,6 +330,12 @@ impl DecodeThreadState {
 
     fn is_current_thread(&self) -> bool {
         self.decode_thread_id == std::thread::current().id()
+    }
+
+    fn journal_first_picture(&mut self) {
+        if let Some(line) = self.line_for_first_picture.take() {
+            ak::dbgln!("{line}");
+        }
     }
 
     fn note_frame_passed_by_decoder(
@@ -516,6 +535,9 @@ impl ThreadData {
                     current_halting_status: PipelineStatus::Pending,
                     decoder_has_decode_in_progress: false,
                     seek_timestamp: Duration::zero(),
+                    decoder_selection: VideoDecoderSelection::default(),
+                    first_frame_id_of_decoder: 0,
+                    undrawable_decoder: VideoDecoderSelection::default(),
                     downstream_needs_wake: true,
                     last_consumer_activity: MonotonicTime::now(),
                     suspension_request: SuspensionRequest::None,
@@ -623,11 +645,30 @@ impl ThreadData {
         receive_result
     }
 
+    // Returns whether the decoder that put out the frame was still to be used.
+    fn pass_over_decoder_of(&self, frame: &VideoFrame) -> bool {
+        let mut locker = self.take_lock();
+        if frame.id() < locker.first_frame_id_of_decoder || locker.undrawable_decoder == locker.decoder_selection {
+            return false;
+        }
+        locker.undrawable_decoder = locker.decoder_selection;
+        let name = locker.decoding_debug_info.decoder_name.clone().unwrap_or_default();
+        let error = DecoderError::with_description(
+            DecoderErrorCategory::NotImplemented,
+            "The Compositor cannot draw its pictures",
+        );
+        ak::dbgln!("VIDEO DECODER {name} GAVE UP CAUSE={error}");
+        locker.decoding_debug_info.record_fallback(name, error);
+        true
+    }
+
     fn create_decoder_for_frame(
+        &self,
         decode_thread: &DecodeThreadState,
         frame: &CodedFrame,
         after: VideoDecoderSelection,
     ) -> DecoderErrorOr<CreatedVideoDecoder> {
+        let after = after.later_of(self.take_lock().undrawable_decoder);
         let Some(codec_initialization_data) = frame.new_codec_configuration() else {
             return Err(DecoderError::with_description(
                 DecoderErrorCategory::Corrupted,
@@ -656,6 +697,7 @@ impl ThreadData {
         decode_thread.decoder_configuration = frame.new_codec_configuration().map(Box::from);
         let decoder = decode_thread.decoder.insert(created_decoder.decoder);
         decode_thread.decoder_selection = created_decoder.selection;
+        decode_thread.line_for_first_picture = engine_line(&decode_thread.codec, created_decoder.selection);
         // Only the decode thread waits for storage, so a release on the decode thread itself never needs a wake:
         // its next attempt to take output comes after this release in program order.
         let wait_state = self.wait_state.clone();
@@ -680,6 +722,7 @@ impl ThreadData {
         decode_thread.decoder_codec_id = frame.codec_id();
         decode_thread.decoder_was_created_for_alpha_coded_beside_pictures =
             has_flag(frame.flags(), FrameFlags::AlphaIsCodedBesidePictures);
+        self.take_lock().first_frame_id_of_decoder = next_frame_id();
         self.update_decoder_name_in_debug_info(decode_thread);
     }
 
@@ -687,6 +730,7 @@ impl ThreadData {
         let decoder_name = decode_thread.decoder.as_ref().unwrap().name();
         let mut locker = self.take_lock();
         locker.decoding_debug_info.decoder_name = Some(decoder_name);
+        locker.decoder_selection = decode_thread.decoder_selection;
     }
 
     fn record_decoder_fallback(&self, decode_thread: &DecodeThreadState, error: &DecoderError) {
@@ -699,9 +743,9 @@ impl ThreadData {
         decode_thread: &DecodeThreadState,
         error: &DecoderError,
     ) {
-        state
-            .decoding_debug_info
-            .record_fallback(decode_thread.decoder.as_ref().unwrap().name(), error.clone());
+        let name = decode_thread.decoder.as_ref().unwrap().name();
+        ak::dbgln!("VIDEO DECODER {name} GAVE UP CAUSE={error}");
+        state.decoding_debug_info.record_fallback(name, error.clone());
     }
 
     fn set_reports_debug_info(&self, reports: bool) {
@@ -855,7 +899,8 @@ impl ThreadData {
             if stream_kind_changed {
                 decoder_to_pass_over = VideoDecoderSelection::default();
             }
-            let created_decoder = Self::create_decoder_for_frame(decode_thread, frame, decoder_to_pass_over)
+            let created_decoder = self
+                .create_decoder_for_frame(decode_thread, frame, decoder_to_pass_over)
                 .inspect_err(|_| Self::keep_configuration_for_next_keyframe(decode_thread, frame))?;
             self.install_decoder(decode_thread, created_decoder, frame);
             return self.receive_into_decoder(decode_thread, frame, intent);
@@ -869,7 +914,7 @@ impl ThreadData {
         // decoder is created from the top again, and replaces the current one only if it is a different decoder.
         if frame.new_codec_configuration().is_some() {
             let replacement_or_error =
-                Self::create_decoder_for_frame(decode_thread, frame, VideoDecoderSelection::default());
+                self.create_decoder_for_frame(decode_thread, frame, VideoDecoderSelection::default());
             if replacement_or_error.is_err() && !stream_kind_changed {
                 return self.receive_into_decoder(decode_thread, frame, intent);
             }
@@ -898,7 +943,7 @@ impl ThreadData {
             }
             let decoder_to_pass_over = std::mem::take(&mut decode_thread.decoder_that_failed_due_to_missing_features);
             replacement = Some(
-                Self::create_decoder_for_frame(decode_thread, &frame, decoder_to_pass_over)
+                self.create_decoder_for_frame(decode_thread, &frame, decoder_to_pass_over)
                     .inspect_err(|_| Self::keep_configuration_for_next_keyframe(decode_thread, &frame))?,
             );
         }
@@ -1292,6 +1337,10 @@ impl ThreadData {
                     decode_thread.decoder = None;
                 }
                 decode_thread.decoder_is_draining_before_unavailable_data = false;
+                if locker.undrawable_decoder.has_value() && locker.undrawable_decoder == decode_thread.decoder_selection
+                {
+                    decode_thread.decoder = None;
+                }
                 if decode_thread.decoder.is_some() {
                     decode_thread.decoder_that_failed_due_to_missing_features = VideoDecoderSelection::default();
                 }
@@ -1443,6 +1492,7 @@ impl ThreadData {
                     };
 
                     decode_thread.note_frame_passed_by_decoder(current_frame.timestamp(), current_frame.timestamp());
+                    decode_thread.journal_first_picture();
                     if self.reports_debug_info.load(Ordering::Relaxed) {
                         self.update_decoder_name_in_debug_info(decode_thread);
                     }
@@ -1672,6 +1722,7 @@ impl ThreadData {
                 }
             };
             decode_thread.note_frame_passed_by_decoder(frame.timestamp(), frame.timestamp());
+            decode_thread.journal_first_picture();
             if self.reports_debug_info.load(Ordering::Relaxed) {
                 self.update_decoder_name_in_debug_info(decode_thread);
             }

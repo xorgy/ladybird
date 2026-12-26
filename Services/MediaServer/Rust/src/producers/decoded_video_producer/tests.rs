@@ -898,6 +898,37 @@ fn frames_held_when_the_decoder_loses_its_state_stay_available() {
     }
 }
 
+// A decoder that refuses an output in the middle of a stream is replaced by the next one, which starts at the last
+// keyframe. No frame is missing or shown twice.
+#[cfg(cpp_media_libraries)]
+#[test]
+fn a_decoder_that_refuses_a_late_output_is_replaced_without_losing_a_frame() {
+    let _installed_decoders = install_test_video_decoders();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let (withheld_outputs, _stop_withholding) = withhold_outputs_of_new_decoders();
+
+    let sample_timestamps = presentation_timestamps_of_first_samples("./vp9_in_webm.webm", 9);
+    assert!(sample_timestamps.len() == 9);
+    let samples_before_the_refusal = 5;
+    withheld_outputs.refuse_output(samples_before_the_refusal);
+
+    let DemuxerAndTrack { demuxer, track } = demuxer_and_video_track_for("./vp9_in_webm.webm");
+    let producer = try_create_producer(&event_loop, demuxer, &track);
+    producer.set_error_handler(Some(fail_on_decoding_error()));
+    producer.start();
+    let _releaser = AsynchronousOutputReleaser::new(&withheld_outputs);
+
+    let time_limit = Duration::from_seconds(5);
+    for (frame_index, &sample_timestamp) in sample_timestamps.iter().enumerate() {
+        let Some(frame) = take_frame_within_time_limit(&*producer, &event_loop, time_limit) else {
+            panic!("Timed out waiting for frame {frame_index}");
+        };
+        assert_eq!(frame.timestamp(), sample_timestamp);
+        let is_withheld_output = frame.size() == WithholdingVideoDecoder::FRAME_SIZE;
+        assert_eq!(is_withheld_output, frame_index < samples_before_the_refusal);
+    }
+}
+
 // When the decoder loses its state during a seek past the end, the seek is retried. Once the retry reaches the end
 // without any output, the seek still has to clamp to the last frame.
 #[test]

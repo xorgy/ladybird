@@ -38,6 +38,7 @@ struct TestPlaybackManagerState {
 // Stands in for PlaybackManager and its registry of video sink handles: it attaches the pump of a handle's edge to the
 // handle's producer, passes on the ticking decided for the handle, and records what the pump reports.
 struct TestPlaybackManager {
+    event_loop: Arc<ManuallyPumpedEventLoop>,
     clock: Mutex<AnchoredClock>,
     state: Arc<Mutex<TestPlaybackManagerState>>,
 }
@@ -45,6 +46,7 @@ struct TestPlaybackManager {
 impl TestPlaybackManager {
     fn create() -> Arc<Self> {
         Arc::new(Self {
+            event_loop: ManuallyPumpedEventLoop::create(),
             clock: Mutex::new(AnchoredClock::new(Duration::zero(), MediaTimeProgression::Stopped)),
             state: Arc::default(),
         })
@@ -124,9 +126,8 @@ impl PlaybackManagerVideoEdges for TestPlaybackManagerVideoEdges {
             ));
         }
 
-        let pump = RemoteVideoSink::create(delegates)?;
         Ok(RemoteVideoEdge {
-            sink: pump,
+            sink: RemoteVideoSink::create(self.0.event_loop.handle(), delegates),
             time_reader: self.0.clock.lock().unwrap().reader(),
         })
     }
@@ -197,7 +198,7 @@ struct TestChannel {
 impl TestChannel {
     fn create(manager: &Arc<TestPlaybackManager>) -> Self {
         Self::create_for(
-            ManuallyPumpedEventLoop::create(),
+            manager.event_loop.clone(),
             Box::new(TestPlaybackManagerVideoEdges(manager.clone())),
         )
     }

@@ -57,6 +57,14 @@ impl<TrackType> DecoderSelection<TrackType> {
     pub fn decoder_index(&self) -> u32 {
         self.decoder_index
     }
+
+    // The one that comes later in the order in which decoders are tried.
+    pub fn later_of(self, other: Self) -> Self {
+        if (other.set_index, other.decoder_index) > (self.set_index, self.decoder_index) {
+            return other;
+        }
+        self
+    }
 }
 
 pub type AudioDecoderSelection = DecoderSelection<AudioTrackType>;

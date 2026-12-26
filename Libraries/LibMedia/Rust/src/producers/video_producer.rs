@@ -28,4 +28,10 @@ pub trait VideoProducer: MediaPipelineNode {
     fn set_wake_handler(&self, handler: Option<PipelineWakeHandler>);
 
     fn seek(&self, timestamp: Duration, invalidate_held_data: InvalidateHeldData);
+
+    // The consumer cannot draw the frame, which this producer put out. Returns whether another way of decoding is used
+    // from the next seek on.
+    fn pass_over_decoder_of(&self, _frame: &VideoFrame) -> bool {
+        false
+    }
 }

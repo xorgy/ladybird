@@ -37,6 +37,7 @@ struct WithheldOutputsState {
     caller_is_waiting_for_output: bool,
     handed_out_count: usize,
     output_index_that_loses_state: Option<usize>,
+    output_index_that_is_refused: Option<usize>,
     loses_state_at_end_of_stream: bool,
     state_was_lost: bool,
 }
@@ -75,6 +76,13 @@ impl WithheldOutputs {
     pub fn lose_state_instead_of_handing_out_output(&self, output_index: usize) {
         let mut state = self.mutex.lock().unwrap();
         state.output_index_that_loses_state = Some(output_index);
+    }
+
+    // The decoder reports once that it lacks what the output at this index needs, as one without film grain does when a
+    // stream's grain starts late.
+    pub fn refuse_output(&self, output_index: usize) {
+        let mut state = self.mutex.lock().unwrap();
+        state.output_index_that_is_refused = Some(output_index);
     }
 
     // The decoder reports that it lost its state once, instead of reporting the end of the stream.
@@ -272,6 +280,14 @@ impl VideoDecoder for WithholdingVideoDecoder {
             return Err(DecoderError::with_description(
                 DecoderErrorCategory::NeedsResubmission,
                 "The decoder lost its state",
+            ));
+        }
+
+        if state.output_index_that_is_refused == Some(state.handed_out_count) {
+            state.output_index_that_is_refused = None;
+            return Err(DecoderError::with_description(
+                DecoderErrorCategory::NotImplemented,
+                "The output needs what the decoder lacks",
             ));
         }
 

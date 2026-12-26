@@ -553,11 +553,10 @@ impl PlaybackManagerVideoEdges for PlaybackManagerVideoEdgeRegistry {
             ));
         };
 
-        let pump = RemoteVideoSink::create(delegates)?;
-        let time_reader = manager.borrow().core.time_reader.clone();
+        let manager = manager.borrow();
         Ok(RemoteVideoEdge {
-            sink: pump,
-            time_reader,
+            sink: RemoteVideoSink::create(manager.core.event_loop.clone(), delegates),
+            time_reader: manager.core.time_reader.clone(),
         })
     }
 

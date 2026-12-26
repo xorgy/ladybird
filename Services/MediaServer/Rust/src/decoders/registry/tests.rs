@@ -17,7 +17,8 @@ use libmedia_rust::coded_frame::CodedFrame;
 use libmedia_rust::color::color_metadata::ColorMetadata;
 use libmedia_rust::video_decoder::{DecodeCompletedCallback, DecodeIntent, StorageFreedCallback};
 use libmedia_rust::video_decoder_registry::{
-    VideoDecoderRegistration, WrappingVideoDecoderSet, first_wrapped_decoder_position, wrapped_decoder_index,
+    DelegatedVideoDecoderSet, VideoDecoderRegistration, WrappingVideoDecoderSet, first_wrapped_decoder_position,
+    wrapped_decoder_index,
 };
 use libmedia_rust::video_frame::VideoFrame;
 use std::sync::MutexGuard;
@@ -170,6 +171,49 @@ fn creating_past_the_last_decoder_finds_nothing() {
         created = create_video_decoder_after(&codec, decoder.selection);
     }
     assert_eq!(created.err().unwrap().category(), DecoderErrorCategory::NotImplemented);
+}
+
+#[test]
+fn a_stream_decoded_here_says_why_the_other_process_does_not_decode_it() {
+    fn no_process(_: &ParsedCodec, _: &[u8], _: u32, _: DecoderSearch) -> DecoderErrorOr<VideoDecoderInSet> {
+        Err(DecoderError::with_description(
+            DecoderErrorCategory::NotImplemented,
+            "The process did not start",
+        ))
+    }
+    fn a_process(_: &ParsedCodec, _: &[u8], index: u32, _: DecoderSearch) -> DecoderErrorOr<VideoDecoderInSet> {
+        Ok(VideoDecoderInSet {
+            decoder: Box::new(TestVideoDecoder),
+            index,
+        })
+    }
+    let _guard = install_test_decoders();
+    let codec = ParsedCodec::new(CodecID::VP9);
+    let line_with = |create: fn(&ParsedCodec, &[u8], u32, DecoderSearch) -> DecoderErrorOr<VideoDecoderInSet>| {
+        install_video_decoders(vec![
+            VideoDecoderSet::Delegated(DelegatedVideoDecoderSet {
+                capabilities: capable,
+                create,
+            }),
+            VideoDecoderSet::Registrations(&TEST_VIDEO_DECODERS),
+        ]);
+        find_video_decoder_starting_at(&codec, &[], 0, 0, &VideoStreamTraits::default())
+            .ok()
+            .unwrap()
+            .journal_line(&codec)
+    };
+    assert_eq!(
+        line_with(no_process),
+        "VIDEO DECODER VP9: SOFTWARE 1/0 CAUSE=The process did not start"
+    );
+    // The software decoder's line was said when it was created, the other process's waits for its first picture.
+    assert_eq!(engine_line(&codec, VideoDecoderSelection::new(1, 0)), None);
+    let engine = "VIDEO DECODER VP9: ENGINE 0/0";
+    assert_eq!(line_with(a_process), engine);
+    assert_eq!(
+        engine_line(&codec, VideoDecoderSelection::new(0, 0)).as_deref(),
+        Some(engine)
+    );
 }
 
 #[test]

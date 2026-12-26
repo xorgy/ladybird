@@ -6,6 +6,7 @@
 
 use ak::error::ErrorOr;
 use ak::time::Duration;
+use libcore_rust::event_loop_handle::EventLoopHandle;
 use libmedia_rust::gfx::Size;
 use libmedia_rust::invalidate_held_data::InvalidateHeldData;
 use libmedia_rust::media_pipeline_node::MediaPipelineNode;
@@ -13,15 +14,15 @@ use libmedia_rust::media_time::MediaTimeReader;
 use libmedia_rust::pipeline_status::{
     PipelineCheckpoint, PipelineResizeHandler, PipelineStateChangeHandler, PipelineStatus,
 };
-use libmedia_rust::producers::video_producer::{VideoProducer, VideoProducerOutput};
+use libmedia_rust::producers::video_producer::VideoProducer;
 use libmedia_rust::same_object::same_object;
 use libmedia_rust::sinks::video_sink::VideoSink;
 use libmedia_rust::synchronized_wake_handler::HandlerSlot;
 use libmedia_rust::video_frame::{VideoFrame, VideoFramePixels};
 use libmedia_rust::video_frame_metadata::VideoFrameMetadata;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub struct LentFrame {
     pub lend_id: u64,
@@ -32,9 +33,9 @@ pub struct LentFrame {
 }
 
 pub struct Delegates {
-    // Called from the pump thread, in the order the frames are lent.
+    // Called from the pump, in the order the frames are lent.
     pub send_frame: Box<dyn Fn(LentFrame) + Send + Sync>,
-    // Called from the pump thread, after the frames the status follows.
+    // Called from the pump, after the frames the status follows.
     pub send_status: Box<dyn Fn(PipelineStatus, u32, PipelineCheckpoint) + Send + Sync>,
     pub notify_clock_resumed: Box<dyn Fn() + Send + Sync>,
     // A seek reaches the far-end consumer so that its cached frames are consulted. Unless the frames lent to it
@@ -56,26 +57,68 @@ struct PublishedStatus {
 
 struct State {
     input: Option<Arc<dyn VideoProducer>>,
-    exit_requested: bool,
-    pump_thread_exited: bool,
-    wake_pending: bool,
+    is_stopped: bool,
     // The input may still hold what it had for a previous consumer, so it is only peeked once this consumer has started
     // or suspended it, as it would be in process.
     consumer_has_started_input: bool,
     actual_seek_id: u32,
     // A seek the input was given directly, whose request from the consumer has yet to arrive.
     direct_seek_timestamp: Option<Duration>,
-    // Still in the input until it has been lent.
-    peeked_frame: Option<Arc<VideoFrame>>,
     // Lent again under the next seek's stamp before anything newer is taken from the input.
     frames_to_lend_again: Vec<Arc<VideoFrame>>,
     published_status: Option<PublishedStatus>,
+    // Of the input's newest output.
+    input_checkpoint: PipelineCheckpoint,
 }
 
-// A frame that has been lent, while it has yet to be consumed from the input it was peeked from.
-struct UnconsumedLentFrame {
-    seek_id: u32,
-    input: Weak<dyn VideoProducer>,
+// What all the sinks of a process have lent. Memory bounds it, not the number of videos: past the limit, each sink lends
+// only as many frames at once as keep its video moving, and waits for one of them to come back before it lends another.
+struct LendingBudget {
+    byte_limit: u64,
+    lent_bytes: AtomicU64,
+    hold_off_count: AtomicU64,
+}
+
+impl LendingBudget {
+    const fn new(byte_limit: u64) -> Self {
+        Self {
+            byte_limit,
+            lent_bytes: AtomicU64::new(0),
+            hold_off_count: AtomicU64::new(0),
+        }
+    }
+
+    // Asked before a frame is lent, so the sinks can pass the limit by a frame each.
+    fn allows_another_frame(&self, lent_frame_count: usize) -> bool {
+        if lent_frame_count >= RemoteVideoSink::MAX_LENT_FRAME_COUNT {
+            return false;
+        }
+        let lent_bytes = self.lent_bytes.load(Ordering::Relaxed);
+        if lent_frame_count < RemoteVideoSink::ALWAYS_LENT_FRAME_COUNT || lent_bytes < self.byte_limit {
+            return true;
+        }
+        let hold_off_count = self.hold_off_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if hold_off_count.is_power_of_two() {
+            ak::dbgln!(
+                "RemoteVideoSink: Holding off frames, since {lent_bytes} of {} bytes are lent ({hold_off_count} times)",
+                self.byte_limit
+            );
+        }
+        false
+    }
+}
+
+static LENDING_BUDGET: LendingBudget = LendingBudget::new(512 * 1024 * 1024);
+
+fn byte_count_of_frame(frame: &VideoFrame) -> u64 {
+    let pixels = frame
+        .plane_layout_in_buffer()
+        .map_or(0, |layout| layout.total_byte_count as u64);
+    let size = frame.size();
+    let attached_alpha = frame.attached_alpha().map_or(0, |attached_alpha| {
+        u64::from(size.width()) * u64::from(size.height()) * u64::from(attached_alpha.bit_depth.div_ceil(8))
+    });
+    pixels + attached_alpha
 }
 
 struct LentFrames {
@@ -83,18 +126,30 @@ struct LentFrames {
     next_lend_id: u64,
 }
 
-struct ThreadData {
+struct Pump {
     delegates: Delegates,
 
+    // The loop that every method of the sink is called on, except those that any thread may call. The pump runs on it
+    // too, so no seek and no change of input comes between the peek of a frame and its consumption.
+    event_loop: EventLoopHandle,
+    run_is_posted: AtomicBool,
     mutex: Mutex<State>,
-    wait_condition: Condvar,
 
     lent_frames_mutex: Mutex<LentFrames>,
+    lending_budget: &'static LendingBudget,
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        let lent_frames = &self.lent_frames_mutex.get_mut().unwrap().lent_frames;
+        let lent_bytes = lent_frames.values().map(|frame| byte_count_of_frame(frame)).sum();
+        self.lending_budget.lent_bytes.fetch_sub(lent_bytes, Ordering::Relaxed);
+    }
 }
 
 // The pump end of a cross-process video edge.
 pub struct RemoteVideoSink {
-    thread_data: Arc<ThreadData>,
+    pump: Arc<Pump>,
 
     on_state_changed: HandlerSlot<PipelineStateChangeHandler>,
     on_resize: HandlerSlot<PipelineResizeHandler>,
@@ -105,23 +160,24 @@ pub struct RemoteVideoSink {
 
 impl RemoteVideoSink {
     pub const MAX_LENT_FRAME_COUNT: usize = 32;
+    // The one shown, the next one, and two on their way.
+    const ALWAYS_LENT_FRAME_COUNT: usize = 4;
 
-    pub fn create(delegates: Delegates) -> ErrorOr<Arc<RemoteVideoSink>> {
-        let thread_data = Arc::new(ThreadData::new(delegates));
-        let sink = Arc::new(RemoteVideoSink::new(thread_data.clone()));
-        std::thread::Builder::new()
-            .name("Video Pump".into())
-            .spawn(move || thread_data.pump_thread_loop())?;
-        Ok(sink)
+    pub fn create(event_loop: EventLoopHandle, delegates: Delegates) -> Arc<RemoteVideoSink> {
+        Self::create_within(event_loop, delegates, &LENDING_BUDGET)
     }
 
-    fn new(thread_data: Arc<ThreadData>) -> Self {
-        Self {
-            thread_data,
+    fn create_within(
+        event_loop: EventLoopHandle,
+        delegates: Delegates,
+        lending_budget: &'static LendingBudget,
+    ) -> Arc<RemoteVideoSink> {
+        Arc::new(Self {
+            pump: Arc::new(Pump::new(event_loop, delegates, lending_budget)),
             on_state_changed: HandlerSlot::new(),
             on_resize: HandlerSlot::new(),
             consumer_is_ticking: AtomicBool::new(false),
-        }
+        })
     }
 
     // The newest received lend ID is the last one the consumer had seen when it asked for the seek.
@@ -131,7 +187,7 @@ impl RemoteVideoSink {
         invalidate_held_data: InvalidateHeldData,
         newest_received_lend_id: u64,
     ) {
-        self.thread_data
+        self.pump
             .seek_upstream(timestamp, invalidate_held_data, newest_received_lend_id);
     }
 
@@ -145,31 +201,36 @@ impl RemoteVideoSink {
     }
 
     pub fn start_input(&self) {
-        self.thread_data.start_input();
+        self.pump.start_input();
     }
 
     pub fn suspend_input(&self) {
-        self.thread_data.suspend_input();
+        self.pump.suspend_input();
     }
 
     // Callable from any thread.
-    pub fn release_frame(&self, lend_id: u64) {
-        self.thread_data.release_frame(lend_id);
+    pub fn release_frames(&self, lend_ids: &[u64]) {
+        self.pump.release_frames(lend_ids);
+    }
+
+    // The consumer cannot draw a frame that it was lent.
+    pub fn report_undrawable_frame(&self, lend_id: u64) {
+        self.pump.report_undrawable_frame(lend_id);
     }
 
     // The frames already lent stay lent until they are released.
     pub fn stop(&self) {
-        self.thread_data.stop();
+        self.pump.stop();
     }
 
     pub fn has_lent_frames(&self) -> bool {
-        self.thread_data.has_lent_frames()
+        self.pump.has_lent_frames()
     }
 }
 
 impl Drop for RemoteVideoSink {
     fn drop(&mut self) {
-        self.thread_data.request_exit();
+        self.pump.stop();
     }
 }
 
@@ -177,32 +238,32 @@ impl MediaPipelineNode for RemoteVideoSink {}
 
 impl VideoSink for RemoteVideoSink {
     fn connect_input(&self, producer: &Arc<dyn VideoProducer>) -> ErrorOr<()> {
-        ThreadData::connect_input(&self.thread_data, producer);
+        self.pump.connect_input(producer);
         Ok(())
     }
 
     fn disconnect_input(&self, producer: &Arc<dyn VideoProducer>) {
-        self.thread_data.disconnect_input(producer);
+        self.pump.disconnect_input(producer);
     }
 
     fn seek(&self, timestamp: Duration, invalidate_held_data: InvalidateHeldData) {
         if invalidate_held_data == InvalidateHeldData::No && self.consumer_is_ticking.load(Ordering::Relaxed) {
-            self.thread_data.seek_input_directly(timestamp);
+            self.pump.seek_input_directly(timestamp);
         }
-        self.thread_data.transmit_seek(invalidate_held_data);
+        self.pump.transmit_seek(invalidate_held_data);
     }
 
     fn notify_clock_resumed(&self) {
-        self.thread_data.notify_clock_resumed();
+        self.pump.notify_clock_resumed();
     }
 
     fn set_ticking(&self, ticking: bool) {
         self.consumer_is_ticking.store(ticking, Ordering::Relaxed);
-        self.thread_data.transmit_ticking(ticking);
+        self.pump.transmit_ticking(ticking);
     }
 
     fn set_time_reader(&self, time_reader: MediaTimeReader) {
-        self.thread_data.transmit_time_reader(&time_reader);
+        self.pump.transmit_time_reader(&time_reader);
     }
 
     fn set_state_change_handler(&self, on_state_changed: Option<PipelineStateChangeHandler>) {
@@ -214,45 +275,63 @@ impl VideoSink for RemoteVideoSink {
     }
 }
 
-impl ThreadData {
-    fn new(delegates: Delegates) -> Self {
+impl Pump {
+    fn new(event_loop: EventLoopHandle, delegates: Delegates, lending_budget: &'static LendingBudget) -> Self {
         Self {
             delegates,
+            event_loop,
+            run_is_posted: AtomicBool::new(false),
             mutex: Mutex::new(State {
                 input: None,
-                exit_requested: false,
-                pump_thread_exited: false,
-                wake_pending: false,
+                is_stopped: false,
                 consumer_has_started_input: false,
                 actual_seek_id: 0,
                 direct_seek_timestamp: None,
-                peeked_frame: None,
                 frames_to_lend_again: Vec::new(),
                 published_status: None,
+                input_checkpoint: 0,
             }),
-            wait_condition: Condvar::new(),
             lent_frames_mutex: Mutex::new(LentFrames {
                 lent_frames: BTreeMap::new(),
                 next_lend_id: 1,
             }),
+            lending_budget,
         }
     }
 
-    fn connect_input(thread_data: &Arc<ThreadData>, producer: &Arc<dyn VideoProducer>) {
-        let weak_thread_data = Arc::downgrade(thread_data);
+    // Has the pump run once more from the event loop. Callable from any thread, under any lock.
+    fn wake(self: &Arc<Self>) {
+        if self.run_is_posted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak_pump = Arc::downgrade(self);
+        self.event_loop.deferred_invoke(move || {
+            if let Some(pump) = weak_pump.upgrade() {
+                // What changes from here on is seen by this run or posts the next one.
+                pump.run_is_posted.swap(false, Ordering::AcqRel);
+                pump.run();
+            }
+        });
+    }
+
+    fn connect_input(self: &Arc<Self>, producer: &Arc<dyn VideoProducer>) {
+        assert!(self.event_loop.is_current());
+        let weak_pump = Arc::downgrade(self);
         producer.set_wake_handler(Some(Box::new(move || {
-            if let Some(thread_data) = weak_thread_data.upgrade() {
-                thread_data.wake_pump_thread();
+            if let Some(pump) = weak_pump.upgrade() {
+                pump.wake();
             }
         })));
-        let mut state = thread_data.mutex.lock().unwrap();
-        assert!(state.input.is_none());
-        state.input = Some(producer.clone());
-        state.wake_pending = true;
-        thread_data.wait_condition.notify_all();
+        {
+            let mut state = self.mutex.lock().unwrap();
+            assert!(state.input.is_none());
+            state.input = Some(producer.clone());
+        }
+        self.wake();
     }
 
     fn disconnect_input(&self, producer: &Arc<dyn VideoProducer>) {
+        assert!(self.event_loop.is_current());
         producer.set_wake_handler(None);
         let mut state = self.mutex.lock().unwrap();
         assert!(state.input.as_ref().is_some_and(|input| same_object(input, producer)));
@@ -276,12 +355,7 @@ impl ThreadData {
         (self.delegates.transmit_ticking)(ticking);
     }
 
-    fn frames_lent_after_holding(
-        &self,
-        state: &State,
-        newest_received_lend_id: u64,
-        timestamp: Duration,
-    ) -> Vec<Arc<VideoFrame>> {
+    fn frames_lent_after_holding(&self, newest_received_lend_id: u64, timestamp: Duration) -> Vec<Arc<VideoFrame>> {
         // A frame lent again for an earlier seek is lent twice.
         let mut frames: Vec<Arc<VideoFrame>> = Vec::new();
         {
@@ -303,23 +377,17 @@ impl ThreadData {
             return Vec::new();
         }
 
-        // The frame still in the input is lent again by taking it from the input.
-        frames.retain(|frame| {
-            !(frame.end() <= timestamp
-                || state
-                    .peeked_frame
-                    .as_ref()
-                    .is_some_and(|peeked_frame| Arc::ptr_eq(frame, peeked_frame)))
-        });
+        frames.retain(|frame| frame.end() > timestamp);
         frames
     }
 
     fn seek_upstream(
-        &self,
+        self: &Arc<Self>,
         timestamp: Duration,
         invalidate_held_data: InvalidateHeldData,
         newest_received_lend_id: u64,
     ) {
+        assert!(self.event_loop.is_current());
         let mut state = self.mutex.lock().unwrap();
         let direct_seek_timestamp = state.direct_seek_timestamp;
         state.direct_seek_timestamp = None;
@@ -330,7 +398,7 @@ impl ThreadData {
             direct_seek_timestamp == Some(timestamp) && invalidate_held_data == InvalidateHeldData::No;
         if !seek_was_given_directly {
             if invalidate_held_data == InvalidateHeldData::No {
-                state.frames_to_lend_again = self.frames_lent_after_holding(&state, newest_received_lend_id, timestamp);
+                state.frames_to_lend_again = self.frames_lent_after_holding(newest_received_lend_id, timestamp);
             }
             if state.frames_to_lend_again.is_empty()
                 && let Some(input) = &state.input
@@ -338,11 +406,10 @@ impl ThreadData {
                 input.seek(timestamp, invalidate_held_data);
             }
         }
-        state.wake_pending = true;
-        self.wait_condition.notify_all();
         // The frames are dropped outside the lock, since releasing their storage may wake their decoder.
         drop(state);
         drop(superseded_frames_to_lend_again);
+        self.wake();
     }
 
     fn consumer_may_satisfy_seek_locally(&self, state: &State, timestamp: Duration) -> bool {
@@ -362,9 +429,6 @@ impl ThreadData {
                 include_frame(frame);
             }
         }
-        if let Some(peeked_frame) = &state.peeked_frame {
-            include_frame(peeked_frame);
-        }
         let (Some(earliest_timestamp), Some(latest_end)) = (earliest_timestamp, latest_end) else {
             return false;
         };
@@ -380,6 +444,7 @@ impl ThreadData {
     }
 
     fn seek_input_directly(&self, timestamp: Duration) {
+        assert!(self.event_loop.is_current());
         let mut state = self.mutex.lock().unwrap();
         let Some(input) = state.input.clone() else {
             return;
@@ -393,7 +458,7 @@ impl ThreadData {
         input.seek(timestamp, InvalidateHeldData::No);
     }
 
-    fn start_input(&self) {
+    fn start_input(self: &Arc<Self>) {
         let input = {
             let state = self.mutex.lock().unwrap();
             state.input.clone()
@@ -404,7 +469,7 @@ impl ThreadData {
         self.consumer_started_input();
     }
 
-    fn suspend_input(&self) {
+    fn suspend_input(self: &Arc<Self>) {
         let input = {
             let state = self.mutex.lock().unwrap();
             state.input.clone()
@@ -415,41 +480,56 @@ impl ThreadData {
         self.consumer_started_input();
     }
 
-    fn consumer_started_input(&self) {
-        let mut state = self.mutex.lock().unwrap();
-        state.consumer_has_started_input = true;
-        state.wake_pending = true;
-        self.wait_condition.notify_all();
+    fn consumer_started_input(self: &Arc<Self>) {
+        self.mutex.lock().unwrap().consumer_has_started_input = true;
+        self.wake();
     }
 
-    fn release_frame(&self, lend_id: u64) {
-        // The frame is dropped outside the lock, since releasing its storage may wake its decoder.
-        let released_frame = {
+    fn release_frames(self: &Arc<Self>, lend_ids: &[u64]) {
+        // The frames are dropped outside the lock, since releasing their storage may wake their decoder.
+        let released_frames: Vec<Arc<VideoFrame>> = {
             let mut lent_frames = self.lent_frames_mutex.lock().unwrap();
-            lent_frames.lent_frames.remove(&lend_id)
+            lend_ids
+                .iter()
+                .filter_map(|lend_id| lent_frames.lent_frames.remove(lend_id))
+                .collect()
         };
-        if released_frame.is_none() {
+        if released_frames.is_empty() {
             return;
         }
-        drop(released_frame);
-        self.wake_pump_thread();
+        let released_bytes = released_frames.iter().map(|frame| byte_count_of_frame(frame)).sum();
+        self.lending_budget
+            .lent_bytes
+            .fetch_sub(released_bytes, Ordering::Relaxed);
+        drop(released_frames);
+        self.wake();
     }
 
-    fn wake_pump_thread(&self) {
-        let mut state = self.mutex.lock().unwrap();
-        state.wake_pending = true;
-        self.wait_condition.notify_all();
+    fn report_undrawable_frame(&self, lend_id: u64) {
+        assert!(self.event_loop.is_current());
+        let frame = self
+            .lent_frames_mutex
+            .lock()
+            .unwrap()
+            .lent_frames
+            .get(&lend_id)
+            .cloned();
+        let input = self.mutex.lock().unwrap().input.clone();
+        // The frames that were decoded the same way are of no use, wherever they are. The consumer drops them and asks
+        // for those at its time again.
+        if let (Some(frame), Some(input)) = (frame, input)
+            && input.pass_over_decoder_of(&frame)
+        {
+            self.transmit_seek(InvalidateHeldData::Yes);
+        }
     }
 
-    fn request_exit(&self) {
+    // Nothing is lent from here on: a run that is still posted finds that it was stopped.
+    fn stop(&self) {
         let (input, frames_to_lend_again) = {
             let mut state = self.mutex.lock().unwrap();
-            state.exit_requested = true;
-            let input = state.input.take();
-            let frames_to_lend_again = std::mem::take(&mut state.frames_to_lend_again);
-            state.wake_pending = true;
-            self.wait_condition.notify_all();
-            (input, frames_to_lend_again)
+            state.is_stopped = true;
+            (state.input.take(), std::mem::take(&mut state.frames_to_lend_again))
         };
         drop(frames_to_lend_again);
         if let Some(input) = input {
@@ -457,28 +537,9 @@ impl ThreadData {
         }
     }
 
-    fn stop(&self) {
-        self.request_exit();
-        let state = self.mutex.lock().unwrap();
-        drop(
-            self.wait_condition
-                .wait_while(state, |state| !state.pump_thread_exited)
-                .unwrap(),
-        );
-    }
-
     fn has_lent_frames(&self) -> bool {
         let lent_frames = self.lent_frames_mutex.lock().unwrap();
         !lent_frames.lent_frames.is_empty()
-    }
-
-    fn wait_on_pump_thread<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        let mut state = self
-            .wait_condition
-            .wait_while(state, |state| !state.wake_pending && !state.exit_requested)
-            .unwrap();
-        state.wake_pending = false;
-        state
     }
 
     fn publish_status(&self, status: PublishedStatus) {
@@ -509,6 +570,9 @@ impl ThreadData {
             let lend_id = lent_frames.next_lend_id;
             lent_frames.next_lend_id = lent_frames.next_lend_id.wrapping_add(1);
             lent_frames.lent_frames.insert(lend_id, frame.clone());
+            self.lending_budget
+                .lent_bytes
+                .fetch_add(byte_count_of_frame(frame), Ordering::Relaxed);
             lend_id
         };
 
@@ -522,141 +586,82 @@ impl ThreadData {
         true
     }
 
-    fn pump_thread_loop(&self) {
-        let mut unconsumed_lent_frame: Option<UnconsumedLentFrame> = None;
-        let mut input_checkpoint: PipelineCheckpoint = 0;
-
+    // Lends what the input has, until it has no more or a wake is to come: from the input, from a frame that comes back,
+    // or from the consumer. The limit of frames lent at once bounds a run.
+    fn run(&self) {
         loop {
-            if let Some(lent_frame) = &unconsumed_lent_frame {
-                let lent_seek_id = lent_frame.seek_id;
-                let peeked_frame;
-                {
-                    let mut state = self.mutex.lock().unwrap();
-                    peeked_frame = state.peeked_frame.take();
-                    if state.exit_requested {
-                        break;
-                    }
-                    if state.actual_seek_id != lent_seek_id {
-                        // A seek was applied since the peek, so the input's head is re-peeked; if unchanged, it is lent
-                        // again under the new stamp and the consumer drops the old copy.
-                        unconsumed_lent_frame = None;
-                        continue;
-                    }
-                    if state.direct_seek_timestamp.is_some() {
-                        drop(state);
-                        drop(peeked_frame);
-                        let state = self.mutex.lock().unwrap();
-                        drop(self.wait_on_pump_thread(state));
-                        continue;
-                    }
-                    if let Some(input) = &state.input
-                        && Weak::ptr_eq(&Arc::downgrade(input), &lent_frame.input)
-                    {
-                        input.consume();
-                    }
-                }
-                drop(peeked_frame);
-                self.publish_status(PublishedStatus {
-                    status: PipelineStatus::Pending,
-                    seek_id: lent_seek_id,
-                    checkpoint: input_checkpoint,
-                });
-                unconsumed_lent_frame = None;
-                continue;
-            }
-
             let seek_id;
-            let mut frames_to_lend_again;
-            let mut peeked_input: Option<Weak<dyn VideoProducer>> = None;
-            let mut output = VideoProducerOutput {
-                frame: None,
-                status: PipelineStatus::Pending,
-                checkpoint: 0,
-            };
+            let input;
+            let output;
             {
                 let mut state = self.mutex.lock().unwrap();
-                if state.exit_requested {
-                    break;
+                if state.is_stopped {
+                    return;
                 }
                 seek_id = state.actual_seek_id;
-                frames_to_lend_again = std::mem::take(&mut state.frames_to_lend_again);
-                if frames_to_lend_again.is_empty() {
-                    let may_lend_another_frame = {
-                        let lent_frames = self.lent_frames_mutex.lock().unwrap();
-                        lent_frames.lent_frames.len() < RemoteVideoSink::MAX_LENT_FRAME_COUNT
-                    };
-                    if state.input.is_none()
-                        || !state.consumer_has_started_input
-                        || !may_lend_another_frame
-                        || state.direct_seek_timestamp.is_some()
-                    {
-                        drop(self.wait_on_pump_thread(state));
-                        continue;
+                let frames_to_lend_again = std::mem::take(&mut state.frames_to_lend_again);
+                if !frames_to_lend_again.is_empty() {
+                    let checkpoint = state.input_checkpoint;
+                    drop(state);
+                    if !self.lend_frames_again(frames_to_lend_again, seek_id, checkpoint) {
+                        return;
                     }
-                    let input = state.input.as_ref().expect("an input to peek");
-                    output = input.peek();
-                    peeked_input = Some(Arc::downgrade(input));
-                    input_checkpoint = output.checkpoint;
-                    if output.status == PipelineStatus::HaveData {
-                        state.peeked_frame = output.frame.clone();
-                    }
-                }
-            }
-
-            if !frames_to_lend_again.is_empty() {
-                let unsent_frame_index = frames_to_lend_again
-                    .iter()
-                    .position(|frame| !self.lend_frame(frame, seek_id));
-                if let Some(unsent_frame_index) = unsent_frame_index {
-                    let mut state = self.mutex.lock().unwrap();
-                    if state.actual_seek_id == seek_id && state.frames_to_lend_again.is_empty() {
-                        state.frames_to_lend_again = frames_to_lend_again.split_off(unsent_frame_index);
-                    }
-                    drop(self.wait_on_pump_thread(state));
                     continue;
                 }
+                let may_lend_another_frame = {
+                    let lent_frames = self.lent_frames_mutex.lock().unwrap();
+                    self.lending_budget.allows_another_frame(lent_frames.lent_frames.len())
+                };
+                let Some(connected_input) = state.input.clone().filter(|_| {
+                    state.consumer_has_started_input && may_lend_another_frame && state.direct_seek_timestamp.is_none()
+                }) else {
+                    return;
+                };
+                input = connected_input;
+                output = input.peek();
+                state.input_checkpoint = output.checkpoint;
+            }
+
+            if output.status != PipelineStatus::HaveData {
                 self.publish_status(PublishedStatus {
-                    status: PipelineStatus::Pending,
+                    status: output.status,
                     seek_id,
-                    checkpoint: input_checkpoint,
+                    checkpoint: output.checkpoint,
                 });
-                continue;
+                return;
             }
-
-            if output.status == PipelineStatus::HaveData {
-                let frame = output.frame.take().expect("a frame with the data");
-                let was_lent = self.lend_frame(&frame, seek_id);
-                drop(frame);
-                if !was_lent {
-                    let peeked_frame = self.mutex.lock().unwrap().peeked_frame.take();
-                    drop(peeked_frame);
-                    let state = self.mutex.lock().unwrap();
-                    drop(self.wait_on_pump_thread(state));
-                    continue;
-                }
-                unconsumed_lent_frame = Some(UnconsumedLentFrame {
-                    seek_id,
-                    input: peeked_input.expect("the input that the frame was peeked from"),
-                });
-                continue;
+            let frame = output.frame.expect("a frame with the data");
+            if !self.lend_frame(&frame, seek_id) {
+                return;
             }
-
+            input.consume();
+            drop(frame);
             self.publish_status(PublishedStatus {
-                status: output.status,
+                status: PipelineStatus::Pending,
                 seek_id,
-                checkpoint: input_checkpoint,
+                checkpoint: output.checkpoint,
             });
-            let state = self.mutex.lock().unwrap();
-            drop(self.wait_on_pump_thread(state));
         }
+    }
 
-        let peeked_frame = {
-            let mut state = self.mutex.lock().unwrap();
-            state.pump_thread_exited = true;
-            self.wait_condition.notify_all();
-            state.peeked_frame.take()
-        };
-        drop(peeked_frame);
+    // Returns false if a frame could not be lent. It and those after it are kept for the next run.
+    #[must_use]
+    fn lend_frames_again(
+        &self,
+        mut frames: Vec<Arc<VideoFrame>>,
+        seek_id: u32,
+        checkpoint: PipelineCheckpoint,
+    ) -> bool {
+        if let Some(unsent_frame_index) = frames.iter().position(|frame| !self.lend_frame(frame, seek_id)) {
+            self.mutex.lock().unwrap().frames_to_lend_again = frames.split_off(unsent_frame_index);
+            return false;
+        }
+        self.publish_status(PublishedStatus {
+            status: PipelineStatus::Pending,
+            seek_id,
+            checkpoint,
+        });
+        true
     }
 }
 

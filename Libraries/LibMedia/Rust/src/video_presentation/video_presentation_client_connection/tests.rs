@@ -164,13 +164,14 @@ impl TestClient {
     }
 }
 
-// Each edge keeps the frames it is lent, so a client that asks for edges without end is refused past the limit, until
-// it releases one.
+// A page of 200 videos shows them all. A client that asks for edges without end is refused past the limit, until it
+// releases one.
 #[test]
 fn video_presentation_client_limits_its_edges() {
     let mut test = TestClient::create();
     let client = &mut test.client;
 
+    const { assert!(VideoPresentationClientConnection::MAX_EDGE_COUNT >= 200) };
     let mut handles = Vec::new();
     for _ in 0..VideoPresentationClientConnection::MAX_EDGE_COUNT {
         handles.push(allocate_video_sink_handle());
@@ -256,22 +257,90 @@ fn client_releases_frames_from_any_thread_after_their_edge_is_gone() {
                 assert_eq!(release_video_edge.edge_id, edge_id);
                 released_edge = true;
             }
-            video_presentation_server::Message::ReleaseFrame(_) => panic!("The frame is still held"),
+            video_presentation_server::Message::ReleaseFrames(_) => panic!("The frame is still held"),
             _ => {}
         }
     }
 
     std::thread::spawn(move || drop(frame)).join().unwrap();
-    let video_presentation_server::Message::ReleaseFrame(release_frame) = test.next_message_from_client() else {
+    let video_presentation_server::Message::ReleaseFrames(release_frames) = test.next_message_from_client() else {
         panic!("Expected the frame to be released");
     };
-    assert_eq!((release_frame.edge_id, release_frame.lend_id), (edge_id, 1));
+    assert_eq!((release_frames.edge_id, release_frames.lend_ids), (edge_id, vec![1]));
 
     test.lend_frame(edge_id, 2, 1, Duration::zero());
-    let video_presentation_server::Message::ReleaseFrame(release_frame) = test.next_message_from_client() else {
+    let video_presentation_server::Message::ReleaseFrames(release_frames) = test.next_message_from_client() else {
         panic!("Expected the frame of the released edge to be released");
     };
-    assert_eq!((release_frame.edge_id, release_frame.lend_id), (edge_id, 2));
+    assert_eq!((release_frames.edge_id, release_frames.lend_ids), (edge_id, vec![2]));
+}
+
+// The producer sleeps while the frames that it lent are shown, and hears once of all those it may decode into again.
+#[test]
+fn client_returns_the_frames_it_has_shown_in_groups() {
+    let mut test = TestClient::create();
+    let mut clock = AnchoredClock::new(Duration::zero(), MediaTimeProgression::Stopped);
+    let (_, edge_id, sink) = test.create_ticking_edge(&clock);
+    clock
+        .writer
+        .publish_monotonic_anchor(clock.anchor, Duration::zero(), 1.0, MediaTimeProgression::Advancing);
+
+    for index in 0..18 {
+        test.lend_frame(
+            edge_id,
+            index + 1,
+            1,
+            Duration::from_milliseconds(index as i64 * 100_000),
+        );
+    }
+    test.pump_until(|test| {
+        test.client.state.shared.edge_states.lock().unwrap()[&edge_id]
+            .returned_frames
+            .kept_count()
+            == 18
+    });
+
+    for index in 0..9 {
+        let _ = sink.update(clock.anchor + Duration::from_milliseconds(index * 100_000));
+        assert_eq!(
+            sink.current_frame().unwrap().timestamp(),
+            Duration::from_milliseconds(index * 100_000)
+        );
+    }
+    let release_frames = loop {
+        if let video_presentation_server::Message::ReleaseFrames(release_frames) = test.next_message_from_client() {
+            break release_frames;
+        }
+    };
+    assert_eq!(release_frames.edge_id, edge_id);
+    assert_eq!(release_frames.lend_ids, (1..=8).collect::<Vec<u64>>());
+}
+
+// Drawing fails anew at every refresh, and the producer hears of each frame once.
+#[test]
+fn client_reports_each_frame_that_cannot_be_drawn_once() {
+    let mut test = TestClient::create();
+    let clock = AnchoredClock::new(Duration::zero(), MediaTimeProgression::Stopped);
+    let (handle, edge_id, sink) = test.create_ticking_edge(&clock);
+    test.lend_frame(edge_id, 1, 1, Duration::zero());
+    test.pump_until(|_| sink.current_frame().is_some());
+
+    for _ in 0..3 {
+        sink.current_frame().unwrap().storage().report_undrawable();
+    }
+    test.client.release_edge(handle);
+    let mut reported_lend_ids = Vec::new();
+    loop {
+        match test.next_message_from_client() {
+            video_presentation_server::Message::ReportUndrawableFrame(report) => {
+                assert_eq!(report.edge_id, edge_id);
+                reported_lend_ids.push(report.lend_id);
+            }
+            video_presentation_server::Message::ReleaseVideoEdge(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(reported_lend_ids, [1]);
 }
 
 // Once the connection has died, its sinks and the frames they hold reach nothing, on whichever thread they are used.

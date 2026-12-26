@@ -12,13 +12,14 @@ use crate::pipeline_status::{PipelineCheckpoint, PipelineStatus};
 use crate::producers::remote_video_producer::{self, RemoteVideoProducer};
 use crate::producers::video_producer::VideoProducer;
 use crate::sinks::displaying_video_sink::{
-    DisplayingVideoSink, DisplayingVideoSinkEffect, DisplayingVideoSinkFrameCounts,
+    DisplayingVideoSink, DisplayingVideoSinkEffect, DisplayingVideoSinkFrameCounts, DisplayingVideoSinkFrameSchedule,
 };
 use crate::subsampling::Subsampling;
 use crate::thread_safe_weakable::{ThreadSafeWeakRef, ThreadSafeWeakable};
 use crate::video_frame::VideoFrame;
 use crate::video_frame_metadata::frame_plane_layout;
 use crate::video_frame_pool::create_received_video_frame;
+use crate::video_presentation::returned_frames::ReturnedFrames;
 use crate::video_sink_handle::VideoSinkHandle;
 use ak::error::{Error, ErrorOr};
 use ak::time::{Duration, MonotonicTime};
@@ -72,6 +73,7 @@ struct EdgeState {
     sink: Option<Arc<DisplayingVideoSink>>,
     time_reader: Option<MediaTimeReader>,
     sender_id: u64,
+    returned_frames: Arc<ReturnedFrames>,
     expected_requested_seek_id: u32,
     // Ticking that arrived before the sink did.
     ticking: Option<bool>,
@@ -103,6 +105,20 @@ fn effects_for_host(effects: &[DisplayingVideoSinkEffect]) -> Vec<VideoPresentat
 }
 
 impl Shared {
+    fn release_frames(&self, edge_id: u64, lend_ids: Vec<u64>) {
+        if !lend_ids.is_empty() {
+            let _ = self
+                .connection
+                .post(server_messages::ReleaseFrames { edge_id, lend_ids });
+        }
+    }
+
+    fn report_undrawable_frame(&self, edge_id: u64, lend_id: u64) {
+        let _ = self
+            .connection
+            .post(server_messages::ReportUndrawableFrame { edge_id, lend_id });
+    }
+
     fn notify_sink_status(&self, edge_id: u64, status: PipelineStatus, checkpoint: PipelineCheckpoint) {
         assert!(self.event_loop.is_current());
         let mut requested_seek_id = 0;
@@ -196,6 +212,16 @@ pub struct VideoPresentationSink {
 }
 
 impl VideoPresentationSink {
+    // The sink with no connection, which nobody hears of its status.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn without_connection(sink: Arc<DisplayingVideoSink>) -> Self {
+        Self {
+            sink,
+            edge_id: 0,
+            weak_connection: ThreadSafeWeakRef::default(),
+        }
+    }
+
     fn apply(&self, effects: &[DisplayingVideoSinkEffect]) -> Vec<VideoPresentationSinkEffect> {
         self.weak_connection.with_target(|connection| {
             connection.apply_sink_effects(&self.weak_connection, self.edge_id, &self.sink, effects);
@@ -241,6 +267,10 @@ impl VideoPresentationSink {
         self.sink.current_frame()
     }
 
+    pub fn frame_schedule(&self) -> DisplayingVideoSinkFrameSchedule {
+        self.sink.frame_schedule()
+    }
+
     pub fn take_frame_counts(&self) -> DisplayingVideoSinkFrameCounts {
         self.sink.take_frame_counts()
     }
@@ -264,7 +294,9 @@ pub struct VideoPresentationClientConnection {
 }
 
 impl VideoPresentationClientConnection {
-    pub const MAX_EDGE_COUNT: usize = 64;
+    // As many as Chromium lets a page play. An edge without frames costs next to nothing, and the producer-server bounds
+    // the bytes of the frames that it lends to all of them.
+    pub const MAX_EDGE_COUNT: usize = 1000;
 
     // Each sender ID must be unique in the process. The slot's messages are to be dispatched to message_handler() on
     // the thread that made the connection, which must be the thread that runs the event loop's tasks.
@@ -321,6 +353,7 @@ impl VideoPresentationClientConnection {
                     sink: None,
                     time_reader: None,
                     sender_id: (self.state.allocate_sender_id)(),
+                    returned_frames: Arc::default(),
                     expected_requested_seek_id: 0,
                     ticking: None,
                 },
@@ -352,6 +385,9 @@ impl VideoPresentationClientConnection {
             consumer.stop_consuming();
         }
         let released_edge_state = shared.edge_states.lock().unwrap().remove(&edge_id_to_release);
+        if let Some(released_edge_state) = &released_edge_state {
+            shared.release_frames(edge_id_to_release, released_edge_state.returned_frames.stop_waiting());
+        }
         drop(released_edge_state);
         let _ = shared.connection.post(server_messages::ReleaseVideoEdge {
             edge_id: edge_id_to_release,
@@ -528,28 +564,31 @@ impl video_presentation_client::Handler for ConnectionState {
             pixels,
             attached_alpha_pixels,
         } = message;
-        // The frame may be dropped on any thread.
-        let release = {
-            let weak_connection = self.weakable.make_weak_ref();
-            move || {
-                weak_connection.with_target(|connection| {
-                    let _ = connection
-                        .connection
-                        .post(server_messages::ReleaseFrame { edge_id, lend_id });
-                });
-            }
-        };
-
         let edge = self
             .shared
             .edge_states
             .lock()
             .unwrap()
             .get(&edge_id)
-            .and_then(|edge_state| Some((edge_state.consumer.clone()?, edge_state.sender_id)));
-        let Some((consumer, sender_id)) = edge else {
-            release();
+            .and_then(|edge_state| {
+                Some((
+                    edge_state.consumer.clone()?,
+                    edge_state.sender_id,
+                    edge_state.returned_frames.clone(),
+                ))
+            });
+        let Some((consumer, sender_id, returned_frames)) = edge else {
+            self.shared.release_frames(edge_id, vec![lend_id]);
             return Ok(());
+        };
+        returned_frames.note_received();
+        // The frame may be dropped on any thread.
+        let release = {
+            let weak_connection = self.weakable.make_weak_ref();
+            move || {
+                let lend_ids = returned_frames.give_back(lend_id, MonotonicTime::now());
+                weak_connection.with_target(|connection| connection.release_frames(edge_id, lend_ids));
+            }
         };
         let frame_or_error = create_received_video_frame(
             &metadata,
@@ -565,6 +604,10 @@ impl video_presentation_client::Handler for ConnectionState {
                 return Ok(());
             }
         };
+        let weak_connection = self.weakable.make_weak_ref();
+        frame.storage().set_undrawable_callback(Box::new(move || {
+            weak_connection.with_target(|connection| connection.report_undrawable_frame(edge_id, lend_id));
+        }));
         // Every frame comes with a fresh mapping of its buffer, which is read in full to upload it.
         if let Some(pixel_mapping) = frame.storage().pixel_mapping() {
             let layout = frame

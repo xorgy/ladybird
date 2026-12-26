@@ -12,7 +12,7 @@ use crate::video_surface::VideoSurface;
 use ak::error::{Error, ErrorOr};
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping};
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub type VideoFrameReleaseCallback = Box<dyn FnOnce() + Send>;
 
@@ -26,6 +26,8 @@ pub struct VideoFrameStorage {
     pixel_mapping: Option<SharedMemoryMapping>,
     sender_id: u64,
     on_release: Option<VideoFrameReleaseCallback>,
+    // Taken by the first report that the pixels cannot be drawn.
+    on_undrawable: Mutex<Option<VideoFrameReleaseCallback>>,
 }
 
 // SAFETY: The mapping is only read, and the release callback is only reached when the storage is dropped.
@@ -39,6 +41,7 @@ impl VideoFrameStorage {
             pixel_mapping: None,
             sender_id,
             on_release,
+            on_undrawable: Mutex::default(),
         }
     }
 
@@ -57,6 +60,20 @@ impl VideoFrameStorage {
             pixel_mapping: None,
             sender_id,
             on_release: Some(on_release),
+            on_undrawable: Mutex::default(),
+        }
+    }
+
+    // What to tell whoever sent the pixels, if they turn out not to be drawable here.
+    pub fn set_undrawable_callback(&self, on_undrawable: VideoFrameReleaseCallback) {
+        *self.on_undrawable.lock().unwrap() = Some(on_undrawable);
+    }
+
+    // Callable from any thread, however often the drawing fails.
+    pub fn report_undrawable(&self) {
+        let on_undrawable = self.on_undrawable.lock().unwrap().take();
+        if let Some(on_undrawable) = on_undrawable {
+            on_undrawable();
         }
     }
 

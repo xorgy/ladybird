@@ -353,18 +353,25 @@ impl video_presentation_server::Handler for ConnectionState {
         Ok(())
     }
 
-    fn release_frame(&mut self, message: server_messages::ReleaseFrame) -> Result<(), Misbehavior> {
-        let server_messages::ReleaseFrame { edge_id, lend_id } = message;
+    fn release_frames(&mut self, message: server_messages::ReleaseFrames) -> Result<(), Misbehavior> {
+        let server_messages::ReleaseFrames { edge_id, lend_ids } = message;
         if let Some(pump) = self.pump(edge_id) {
-            pump.release_frame(lend_id);
+            pump.release_frames(&lend_ids);
             return Ok(());
         }
         let Some(released_pump) = self.released_edge_pumps_with_lent_frames.get(&edge_id) else {
             return Ok(());
         };
-        released_pump.release_frame(lend_id);
+        released_pump.release_frames(&lend_ids);
         if !released_pump.has_lent_frames() {
             self.released_edge_pumps_with_lent_frames.remove(&edge_id);
+        }
+        Ok(())
+    }
+
+    fn report_undrawable_frame(&mut self, message: server_messages::ReportUndrawableFrame) -> Result<(), Misbehavior> {
+        if let Some(pump) = self.pump(message.edge_id) {
+            pump.report_undrawable_frame(message.lend_id);
         }
         Ok(())
     }

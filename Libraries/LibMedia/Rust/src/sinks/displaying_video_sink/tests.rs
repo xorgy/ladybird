@@ -1610,3 +1610,43 @@ fn a_wake_from_within_a_call_into_the_input_is_handled_after_the_call() {
     );
     sink.disconnect_input(&producer);
 }
+
+#[test]
+fn frames_are_due_when_the_clock_reaches_them() {
+    let clock = MonotonicMediaClock::try_create().unwrap();
+    clock.seek(Duration::from_milliseconds(1000));
+    let sink = DisplayingVideoSink::try_create(clock.time_reader()).unwrap();
+    let producer = ScriptedVideoProducer::create();
+    sink.connect_input(&as_input(&producer)).unwrap();
+    sink.set_ticking(true);
+    sink.seek(Duration::from_milliseconds(1000), InvalidateHeldData::No);
+    // The frames of a film, 1000 / 24 ms apart.
+    let timestamp = |index: i64| Duration::from_milliseconds(1000) + Duration::from_time_units(index, 1, 24);
+    for index in 0..3 {
+        producer.append_output(
+            Some(create_test_frame(timestamp(index), timestamp(1) - timestamp(0))),
+            PipelineStatus::HaveData,
+            0,
+        );
+    }
+    assert!(sink.update(MonotonicTime::now()).new_frame_available);
+    // Nothing is due at a clock that stands still.
+    assert_eq!(sink.frame_schedule(), DisplayingVideoSinkFrameSchedule::default());
+
+    clock.resume();
+    sink.update(MonotonicTime::now());
+    let first = sink.frame_schedule();
+    let next = first.next.unwrap();
+    assert_eq!(next - first.current.unwrap(), timestamp(1) - timestamp(0));
+
+    // The update a moment before the frame is due brings nothing, and the one at that time brings the frame.
+    assert!(!sink.update(next - Duration::from_microseconds(1)).new_frame_available);
+    assert!(sink.update(next).new_frame_available);
+    let second = sink.frame_schedule();
+    assert_eq!(second.current, Some(next));
+    assert_eq!(second.next.unwrap() - next, timestamp(2) - timestamp(1));
+
+    clock.pause();
+    sink.update(MonotonicTime::now());
+    assert_eq!(sink.frame_schedule(), DisplayingVideoSinkFrameSchedule::default());
+}

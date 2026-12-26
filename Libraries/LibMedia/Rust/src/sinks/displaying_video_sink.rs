@@ -56,6 +56,16 @@ pub struct DisplayingVideoSinkFrameCounts {
     pub dropped: u64,
 }
 
+/// When the sink's frames are due on the screen by the media's own clock, whatever refresh showed or will show them.
+/// Both are empty while the time stands still, or while a seek is on its way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayingVideoSinkFrameSchedule {
+    /// The current frame, which is due no later than now.
+    pub current: Option<MonotonicTime>,
+    /// The frame after it, or empty if it has yet to be decoded. No update before this time brings a new frame.
+    pub next: Option<MonotonicTime>,
+}
+
 impl DisplayingVideoSinkFrameCounts {
     pub fn is_zero(&self) -> bool {
         self.presented == 0 && self.dropped == 0
@@ -281,6 +291,10 @@ impl DisplayingVideoSink {
 
     pub fn current_frame(&self) -> Option<Arc<VideoFrame>> {
         self.in_call(|state| state.current_frame.clone())
+    }
+
+    pub fn frame_schedule(&self) -> DisplayingVideoSinkFrameSchedule {
+        self.in_call(|state| state.frame_schedule())
     }
 
     pub fn take_frame_counts(&self) -> DisplayingVideoSinkFrameCounts {
@@ -645,6 +659,17 @@ impl State {
 
         self.report_freshness_if_changed();
         (new_frame_available, may_require_updates)
+    }
+
+    fn frame_schedule(&self) -> DisplayingVideoSinkFrameSchedule {
+        if !self.is_ticking() || self.seek_status != SeekStatus::None {
+            return DisplayingVideoSinkFrameSchedule::default();
+        }
+        let due = |frame: &Option<Arc<VideoFrame>>| self.time_reader.monotonic_time_of(frame.as_ref()?.timestamp());
+        DisplayingVideoSinkFrameSchedule {
+            current: due(&self.current_frame),
+            next: due(&self.next_frame),
+        }
     }
 
     fn set_ticking(&mut self, ticking: bool) {

@@ -74,10 +74,68 @@ pub fn create_video_decoder(
 pub fn create_video_decoder_starting_at(
     codec: &ParsedCodec,
     codec_initialization_data: &[u8],
+    set_index: i32,
+    first_decoder_index: u32,
+    traits: &VideoStreamTraits,
+) -> DecoderErrorOr<CreatedVideoDecoder> {
+    let found =
+        find_video_decoder_starting_at(codec, codec_initialization_data, set_index, first_decoder_index, traits)?;
+    // A decoder of the other process may still refuse the stream's first picture. Its line waits for one that it decoded.
+    if engine_line(codec, found.created.selection).is_none() {
+        ak::dbgln!("{}", found.journal_line(codec));
+    }
+    Ok(found.created)
+}
+
+// What to journal once the selected decoder has decoded a picture, if it is one of the other process.
+pub fn engine_line(codec: &ParsedCodec, selection: VideoDecoderSelection) -> Option<String> {
+    let sets = installed_video_decoder_sets();
+    let is_delegated = matches!(
+        sets.get(selection.set_index() as usize),
+        Some(VideoDecoderSet::Delegated(_))
+    );
+    is_delegated.then(|| decoder_line(codec, ENGINE, selection))
+}
+
+// A delegated decoder is one of the other process, on the machine's own engine.
+const ENGINE: &str = "ENGINE";
+
+fn decoder_line(codec: &ParsedCodec, way: &str, selection: VideoDecoderSelection) -> String {
+    format!(
+        "VIDEO DECODER {}: {way} {}/{}",
+        codec.codec_id(),
+        selection.set_index(),
+        selection.decoder_index()
+    )
+}
+
+struct FoundVideoDecoder {
+    created: CreatedVideoDecoder,
+    // Where it decodes.
+    way: &'static str,
+    // Why the decoders of the other process, which come first, were passed over.
+    refusal: Option<String>,
+}
+
+impl FoundVideoDecoder {
+    // One line for each decoder that a stream is given, so that no film decodes in software without a word of why.
+    fn journal_line(&self, codec: &ParsedCodec) -> String {
+        let mut line = decoder_line(codec, self.way, self.created.selection);
+        if let Some(refusal) = &self.refusal {
+            line.push_str(" CAUSE=");
+            line.push_str(refusal);
+        }
+        line
+    }
+}
+
+fn find_video_decoder_starting_at(
+    codec: &ParsedCodec,
+    codec_initialization_data: &[u8],
     mut set_index: i32,
     mut first_decoder_index: u32,
     traits: &VideoStreamTraits,
-) -> DecoderErrorOr<CreatedVideoDecoder> {
+) -> DecoderErrorOr<FoundVideoDecoder> {
     if track_type_from_codec_id(codec.codec_id()) != TrackType::Video {
         return Err(DecoderError::format(
             DecoderErrorCategory::NotImplemented,
@@ -88,6 +146,7 @@ pub fn create_video_decoder_starting_at(
     let sets = installed_video_decoder_sets();
     let codec_query = CodecQuery::new(codec);
     assert!(set_index >= 0);
+    let mut refusal = None;
     while set_index < sets.len() as i32 {
         let decoder_or_error = match &sets[set_index as usize] {
             VideoDecoderSet::Registrations(registrations) => create_video_decoder_in_set(
@@ -114,6 +173,9 @@ pub fn create_video_decoder_starting_at(
         if let Err(error) = &decoder_or_error
             && error.category() == DecoderErrorCategory::NotImplemented
         {
+            if matches!(sets[set_index as usize], VideoDecoderSet::Delegated(_)) {
+                refusal = Some(error.description().to_string());
+            }
             set_index = set_index.wrapping_add(1);
             first_decoder_index = 0;
             continue;
@@ -124,9 +186,18 @@ pub fn create_video_decoder_starting_at(
             decoder.index < MAXIMUM_DECODER_COUNT_IN_SET
                 || matches!(sets[set_index as usize], VideoDecoderSet::Wrapping(_))
         );
-        return Ok(CreatedVideoDecoder {
-            decoder: decoder.decoder,
-            selection: VideoDecoderSelection::new(set_index, decoder.index),
+        let way = match &sets[set_index as usize] {
+            VideoDecoderSet::Delegated(_) => ENGINE,
+            VideoDecoderSet::Wrapping(_) => "WRAPPED",
+            VideoDecoderSet::Registrations(_) => "SOFTWARE",
+        };
+        return Ok(FoundVideoDecoder {
+            created: CreatedVideoDecoder {
+                decoder: decoder.decoder,
+                selection: VideoDecoderSelection::new(set_index, decoder.index),
+            },
+            way,
+            refusal,
         });
     }
     Err(DecoderError::format(

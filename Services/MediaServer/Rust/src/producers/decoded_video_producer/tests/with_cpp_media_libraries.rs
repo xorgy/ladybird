@@ -866,6 +866,57 @@ fn a_decoder_that_refused_the_stream_is_tried_again_for_a_new_configuration() {
     assert_eq!(COUNTED_DECODERS_USED.load(Ordering::SeqCst) - used_before, 2);
 }
 
+// The Compositor may be unable to draw what a decoder puts out, which only it can find out. The film goes on with the
+// next decoder, for good, and frames of the first one that are reported late do not count against the second.
+#[test]
+fn a_decoder_whose_frames_cannot_be_drawn_is_passed_over_from_the_next_seek_on() {
+    let _installed_decoders = install_test_video_decoders();
+    static COUNTING_DECODERS: [VideoDecoderRegistration; 1] = [VideoDecoderRegistration::Functions {
+        capabilities: ffmpeg_video_decoder_capabilities,
+        create: CountingVideoDecoder::create,
+    }];
+    static NEXT_DECODERS_CREATED: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_DECODERS: [VideoDecoderRegistration; 1] = [VideoDecoderRegistration::Functions {
+        capabilities: ffmpeg_video_decoder_capabilities,
+        create: |codec_id, codec_initialization_data| {
+            NEXT_DECODERS_CREATED.fetch_add(1, Ordering::SeqCst);
+            ffmpeg_video_decoders()[0].create(codec_id, codec_initialization_data)
+        },
+    }];
+    install_video_decoders(vec![
+        VideoDecoderSet::Registrations(&COUNTING_DECODERS),
+        VideoDecoderSet::Registrations(&NEXT_DECODERS),
+    ]);
+    let _restore_decoders = ScopeGuard::new(restore_test_video_decoders);
+    let created_before = COUNTED_DECODERS_CREATED.load(Ordering::SeqCst);
+
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let producer = create_started_producer(&event_loop, "./vp9_in_webm.webm");
+    let time_limit = Duration::from_seconds(5);
+    let undrawable_frames: Vec<_> = (0..3)
+        .map(|_| take_frame_within_time_limit(&*producer, &event_loop, time_limit).unwrap())
+        .collect();
+    assert_eq!(COUNTED_DECODERS_CREATED.load(Ordering::SeqCst) - created_before, 1);
+
+    let target = undrawable_frames[2].timestamp();
+    assert!(producer.pass_over_decoder_of(&undrawable_frames[0]));
+    assert!(!producer.pass_over_decoder_of(&undrawable_frames[1]));
+    assert_eq!(NEXT_DECODERS_CREATED.load(Ordering::SeqCst), 0);
+    for target in [target, undrawable_frames[0].timestamp()] {
+        producer.seek(target, InvalidateHeldData::Yes);
+        let frame = peek_frame_within_time_limit(&*producer, &event_loop, time_limit).unwrap();
+        assert_eq!(frame.timestamp(), target);
+        assert!(NEXT_DECODERS_CREATED.load(Ordering::SeqCst) > 0);
+        assert!(frame.id() > undrawable_frames[2].id());
+        assert!(!producer.pass_over_decoder_of(&undrawable_frames[2]));
+    }
+    for _ in 0..10 {
+        assert!(take_frame_within_time_limit(&*producer, &event_loop, time_limit).is_some());
+    }
+    assert_eq!(COUNTED_DECODERS_CREATED.load(Ordering::SeqCst) - created_before, 1);
+    assert_eq!(producer.debug_info().decoding.fallbacks.len(), 1);
+}
+
 // The last sample of a reordered stream precedes its last frame, so after draining the decoder at the end, the
 // demuxer's position is still before a seek back into the frame between them. The decoder already output that frame.
 #[test]

@@ -38,7 +38,8 @@ impl VideoFramePixels {
     }
 }
 
-fn next_frame_id() -> u64 {
+// Every frame made in this process from here on has a greater ID.
+pub fn next_frame_id() -> u64 {
     // SAFETY: The counter is an atomic on the other side of the boundary.
     unsafe { ladybird_media_process_next_video_frame_id() }
 }

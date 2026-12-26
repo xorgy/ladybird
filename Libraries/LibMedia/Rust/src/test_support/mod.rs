@@ -239,6 +239,7 @@ struct ScriptedVideoProducerState {
     last_seek_timestamp: Option<Duration>,
     start_count: usize,
     suspend_count: usize,
+    decoders_left: usize,
 }
 
 #[derive(Default)]
@@ -324,6 +325,10 @@ impl ScriptedVideoProducer {
         self.mutex.lock().unwrap().last_seek_timestamp
     }
 
+    pub fn set_decoders_left(&self, count: usize) {
+        self.mutex.lock().unwrap().decoders_left = count;
+    }
+
     pub fn start_count(&self) -> usize {
         self.mutex.lock().unwrap().start_count
     }
@@ -373,6 +378,13 @@ impl VideoProducer for ScriptedVideoProducer {
         let mut state = self.mutex.lock().unwrap();
         state.seek_count += 1;
         state.last_seek_timestamp = Some(timestamp);
+    }
+
+    fn pass_over_decoder_of(&self, _: &VideoFrame) -> bool {
+        let mut state = self.mutex.lock().unwrap();
+        let had_another_decoder = state.decoders_left > 0;
+        state.decoders_left = state.decoders_left.saturating_sub(1);
+        had_another_decoder
     }
 }
 
