@@ -94,8 +94,38 @@ pub(crate) fn physical_overflow_directions_of_style(
     }
 }
 
+/// With LIBWEB_TRANSFORMS_KEEP_LAYOUT=1, a box that a changed transform paints elsewhere, such as an animated one, keeps
+/// its cached layout and that of its ancestors, of which only the scrollable overflow changes.
+fn transforms_keep_layout() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LIBWEB_TRANSFORMS_KEEP_LAYOUT").is_some_and(|value| value == "1"))
+}
+
+/// The boxes a changed transform moved while cached layouts of their ancestors stayed, which may hold the scrollable
+/// overflow from before the move.
+#[derive(Clone)]
+pub(crate) struct BoxesMovedByTransforms {
+    pub(crate) keep_layout: bool,
+    /// Each with its fragment cache epoch at its last move. Once that moved on, so did that of every ancestor, and no
+    /// cached layout from before the move is left.
+    boxes: crate::fast_hash::FastMap<NodeSlotId, u32>,
+    /// While a layout commits, the containing blocks of the boxes, their containing blocks and so on.
+    containing_blocks_in_commit: crate::fast_hash::FastSet<NodeSlotId>,
+}
+
+impl Default for BoxesMovedByTransforms {
+    fn default() -> Self {
+        Self {
+            keep_layout: transforms_keep_layout(),
+            boxes: Default::default(),
+            containing_blocks_in_commit: Default::default(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ScrollableOverflowState {
+    pub(crate) moved_by_transforms: BoxesMovedByTransforms,
     pub(crate) recalculation_requests: Vec<NodeSlotId>,
     pub(crate) scroll_offset_clamp_candidates: Vec<NodeSlotId>,
     pub(crate) geometry_changed: bool,
@@ -236,6 +266,69 @@ fn same_transforms(
 }
 
 impl LayoutNodeArena {
+    /// Whether a change of the transforms of `slot` leaves its layout and that of its ancestors as they are, apart from
+    /// their scrollable overflow. The transform of an element in SVG content is an input of the layout of that content.
+    pub(crate) fn transforms_only_move_box(&self, slot: NodeSlotId) -> bool {
+        self.scrollable_overflow.moved_by_transforms.keep_layout
+            && crate::painting::style_queries::is_clipped_as_css_box(self, slot)
+    }
+
+    fn containing_blocks_of_boxes_moved_by_transforms(&mut self) -> crate::fast_hash::FastSet<NodeSlotId> {
+        let mut containing_blocks = crate::fast_hash::FastSet::default();
+        let mut boxes = std::mem::take(&mut self.scrollable_overflow.moved_by_transforms.boxes);
+        boxes.retain(|&moved, &mut epoch| {
+            if !self.slot_is_live(moved) || self.data(moved).fragment_cache_epoch != epoch {
+                return false;
+            }
+            let mut node = moved;
+            while self.paintable_row_is_populated(node) {
+                node = self.paintable_data(node).containing_block;
+                if node.is_invalid() || !self.slot_is_live(node) || !containing_blocks.insert(node) {
+                    break;
+                }
+            }
+            true
+        });
+        self.scrollable_overflow.moved_by_transforms.boxes = boxes;
+        containing_blocks
+    }
+
+    /// The scrollable overflow in the fragments of a layout that is about to commit may be from before a transform
+    /// moved a box, where the layout reused cached runs.
+    pub(crate) fn begin_commit_beside_boxes_moved_by_transforms(&mut self) {
+        if !self.scrollable_overflow.moved_by_transforms.boxes.is_empty() {
+            self.scrollable_overflow.moved_by_transforms.containing_blocks_in_commit =
+                self.containing_blocks_of_boxes_moved_by_transforms();
+        }
+    }
+
+    /// Whether the scrollable overflow the box committed last is to be believed rather than that of an equal fragment
+    /// the current commit brings.
+    pub(crate) fn keeps_committed_overflow_of_boxes_moved_by_transforms(&self, node: NodeSlotId) -> bool {
+        let containing_blocks = &self.scrollable_overflow.moved_by_transforms.containing_blocks_in_commit;
+        !containing_blocks.is_empty() && containing_blocks.contains(&node)
+    }
+
+    /// Has the scrollable overflow recalculated that the commit `number` may have brought from before a transform moved a
+    /// box: that of the box's containing blocks the commit met. The others keep what was recalculated before.
+    pub(crate) fn end_commit_beside_boxes_moved_by_transforms(&mut self, number: u32) {
+        if self.scrollable_overflow.moved_by_transforms.boxes.is_empty() {
+            return;
+        }
+        self.scrollable_overflow
+            .moved_by_transforms
+            .containing_blocks_in_commit
+            .clear();
+        for node in self.containing_blocks_of_boxes_moved_by_transforms() {
+            if self
+                .committed_link_holder(node)
+                .is_some_and(|(_, met_at)| met_at == number)
+            {
+                self.request_fragment_overflow_recalculation(node);
+            }
+        }
+    }
+
     /// Compare the styles while the previous record is still pinned, as for layout inputs.
     pub(crate) fn invalidate_overflow_after_style_change(
         &mut self,
@@ -258,6 +351,9 @@ impl LayoutNodeArena {
         let overflow_changed = previous.overflow_x() != style.overflow_x()
             || previous.overflow_y() != style.overflow_y()
             || overflow_directions_are_positive(previous) != overflow_directions_are_positive(style);
+        let only_moves_box = !overflow_changed
+            && self.transforms_only_move_box(slot)
+            && crate::css::computed_values::transforms_only_move_box_apart(previous.transform(), style.transform());
         if transform_changed {
             self.request_containing_block_ink_overflow_recalculation(slot);
         }
@@ -271,11 +367,164 @@ impl LayoutNodeArena {
             }
             return;
         }
-        // NB: No cached layout of the box or its ancestors may hold the overflow the style change made stale.
-        self.invalidate_fragments_of_self_and_ancestors_for_change_that_sizes_no_box(slot);
+        if only_moves_box {
+            let epoch = self.data(slot).fragment_cache_epoch;
+            self.scrollable_overflow.moved_by_transforms.boxes.insert(slot, epoch);
+        } else {
+            // NB: No cached layout of the box or its ancestors may hold the overflow the style change made stale.
+            self.invalidate_fragments_of_self_and_ancestors_for_change_that_sizes_no_box(slot);
+        }
         if overflow_changed {
             self.request_fragment_overflow_recalculation(slot);
         }
         self.request_fragment_overflow_recalculation_of_containing_block(slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::computed_values::ComputedStyleValueHandle;
+    use crate::css::css_enums::overflow;
+    use crate::css::style::layout_style::LayoutScratchStyle;
+    use crate::layout::fragment_tree::FragmentLink;
+
+    fn style_translated_by(percentage: f64) -> LayoutScratchStyle {
+        LayoutScratchStyle::over_defaults(|style| {
+            style.transform_mut().translate = ComputedStyleValueHandle::percentage(percentage);
+        })
+    }
+
+    struct MovedBox {
+        arena: LayoutNodeArena,
+        root: NodeSlotId,
+        container: NodeSlotId,
+        moved: NodeSlotId,
+    }
+
+    impl MovedBox {
+        /// A box in two others, laid out and showing `style`.
+        fn showing(style: &LayoutScratchStyle, keep_layout: bool) -> Self {
+            let mut arena = LayoutNodeArena::new();
+            arena.scrollable_overflow.moved_by_transforms.keep_layout = keep_layout;
+            let [root, container, moved] = std::array::from_fn(|_| arena.allocate_for_test().slot);
+            for (node, parent) in [(root, NodeSlotId::INVALID), (container, root), (moved, container)] {
+                arena.write_shape(node).set_kind(NodeKind::BlockContainer);
+                arena.set_node_style(node, 0, Some(style.style()));
+                if !parent.is_invalid() {
+                    arena.insert_child(parent, node, NodeSlotId::INVALID);
+                }
+                arena.populate_paintable_row(node);
+                arena.paintable_rows_mut().paintable_data_mut(node).containing_block = parent;
+                let epoch = arena.data(node).fragment_cache_epoch;
+                arena.set_committed_fragment_link(node, FragmentLink::for_test(node), Some(epoch));
+            }
+            arena.settle_scrollable_overflow();
+            Self {
+                arena,
+                root,
+                container,
+                moved,
+            }
+        }
+
+        fn epochs(&self) -> [u32; 3] {
+            [self.root, self.container, self.moved].map(|node| self.arena.data(node).fragment_cache_epoch)
+        }
+
+        /// Whether the box and its ancestors keep their cached layouts as the box shows `style`.
+        fn keeps_layouts_showing(&mut self, style: &LayoutScratchStyle) -> bool {
+            let before = self.epochs();
+            self.arena.install_style_record(
+                self.moved,
+                0,
+                Some(style.style()),
+                Some(self.arena.data(self.moved).style.get()),
+            );
+            assert!(
+                !self.arena.scrollable_overflow_is_settled(),
+                "the overflow of the containing block is recalculated whether or not the layouts stay"
+            );
+            self.arena.settle_scrollable_overflow();
+            let after = self.epochs();
+            assert!(after == before || after.iter().zip(before).all(|(&after, before)| after != before));
+            after == before
+        }
+
+        fn free(mut self) {
+            self.arena
+                .free_subtree(self.root)
+                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        }
+    }
+
+    #[test]
+    fn a_box_moved_by_a_transform_and_its_ancestors_keep_their_cached_layouts() {
+        let [here, there] = [10.0, 20.0].map(style_translated_by);
+        let mut kept = MovedBox::showing(&here, true);
+        assert!(kept.keeps_layouts_showing(&there));
+        kept.free();
+        let mut relaid = MovedBox::showing(&here, false);
+        assert!(!relaid.keeps_layouts_showing(&there));
+        relaid.free();
+    }
+
+    #[test]
+    fn a_box_that_gains_a_transform_or_changes_its_overflow_too_is_laid_out_again() {
+        let untransformed = LayoutScratchStyle::over_defaults(|_| {});
+        let here = style_translated_by(10.0);
+        let there_and_clipped = LayoutScratchStyle::over_defaults(|style| {
+            style.transform_mut().translate = ComputedStyleValueHandle::percentage(20.0);
+            style.set_overflow(overflow::HIDDEN, overflow::HIDDEN);
+        });
+        let mut gaining = MovedBox::showing(&untransformed, true);
+        assert!(!gaining.keeps_layouts_showing(&here));
+        gaining.free();
+        let mut losing = MovedBox::showing(&here, true);
+        assert!(!losing.keeps_layouts_showing(&untransformed));
+        losing.free();
+        let mut clipped = MovedBox::showing(&here, true);
+        assert!(!clipped.keeps_layouts_showing(&there_and_clipped));
+        clipped.free();
+    }
+
+    #[test]
+    fn a_commit_has_the_overflow_around_moved_boxes_recalculated_where_it_met_their_containing_blocks() {
+        let [here, there] = [10.0, 20.0].map(style_translated_by);
+        let mut moved = MovedBox::showing(&here, true);
+        moved.arena.end_commit_beside_boxes_moved_by_transforms(1);
+        assert!(moved.arena.scrollable_overflow_is_settled(), "no box moved");
+
+        assert!(moved.keeps_layouts_showing(&there));
+        moved.arena.begin_commit_beside_boxes_moved_by_transforms();
+        for (node, is_around) in [(moved.root, true), (moved.container, true), (moved.moved, false)] {
+            assert_eq!(
+                moved.arena.keeps_committed_overflow_of_boxes_moved_by_transforms(node),
+                is_around
+            );
+        }
+        moved
+            .arena
+            .note_committed_link_holder(moved.root, NodeSlotId::INVALID, 2);
+        moved.arena.end_commit_beside_boxes_moved_by_transforms(2);
+        assert_eq!(moved.arena.scrollable_overflow.recalculation_requests, [moved.root]);
+        assert!(
+            !moved
+                .arena
+                .keeps_committed_overflow_of_boxes_moved_by_transforms(moved.root)
+        );
+        moved.arena.settle_scrollable_overflow();
+
+        // Once the box is laid out again for another reason, no layout from before the move is left.
+        let node = moved.moved;
+        moved
+            .arena
+            .invalidate_fragments_of_self_and_ancestors_for_change_that_sizes_no_box(node);
+        moved
+            .arena
+            .note_committed_link_holder(moved.root, NodeSlotId::INVALID, 3);
+        moved.arena.end_commit_beside_boxes_moved_by_transforms(3);
+        assert!(moved.arena.scrollable_overflow_is_settled());
+        moved.free();
     }
 }

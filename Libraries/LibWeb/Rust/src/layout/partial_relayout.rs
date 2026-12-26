@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::css_enums::{continue_value, display_inside, flex_direction, flex_wrap, overflow, writing_mode};
+use crate::css::computed_value_types::ComputedSize;
+use crate::css::css_enums::{
+    continue_value, display_inside, field_sizing, flex_direction, flex_wrap, overflow, writing_mode,
+};
 use crate::layout::abspos_inputs::AbsposLayoutInputs;
 use crate::layout::box_alignment::SelfKeyword;
 use crate::layout::formatting_context::{FormattingContextType, formatting_context_type_created_by_node_data};
@@ -50,6 +53,18 @@ pub(crate) struct LayoutTreeUpdateClassification {
 pub(crate) struct PlannedBoundary {
     root: NodeSlotId,
     containing_block: NodeSlotId,
+    stands: BoundaryStands,
+}
+
+/// What makes the layout around a partial relayout boundary stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundaryStands {
+    /// The relayout cannot change what the boundary hands the layout around it, or places the boundary again itself.
+    Always,
+    /// The boundary keeps its size and what it contributes to the sizes around it, but its baselines may move with its
+    /// contents. The relayout repeats the runs the layout around the boundary took results from, and that layout
+    /// stands where each repeated run hands over the result it did before.
+    IfRepeatedRunsAgree,
 }
 
 impl PlannedBoundary {
@@ -59,6 +74,10 @@ impl PlannedBoundary {
 
     pub(crate) fn containing_block(self) -> NodeSlotId {
         self.containing_block
+    }
+
+    pub(crate) fn stands(self) -> BoundaryStands {
+        self.stands
     }
 }
 
@@ -111,7 +130,8 @@ impl LayoutNodeArena {
     }
 
     /// A partial relayout boundary is a box whose subtree can be re-laid out in isolation: its own used size and position
-    /// are guaranteed not to change when layout is invalidated somewhere inside its subtree.
+    /// are guaranteed not to change when layout is invalidated somewhere inside its subtree. A text control is one too,
+    /// though its baselines may move, which its relayout finds out (see [`BoundaryStands::IfRepeatedRunsAgree`]).
     pub(crate) fn node_is_partial_relayout_boundary(&self, node: NodeSlotId) -> bool {
         let data = self.data(node);
 
@@ -145,7 +165,10 @@ impl LayoutNodeArena {
             return false;
         }
         if !style_is_absolutely_positioned {
-            return style.is_some_and(|style| self.can_reuse_in_flow_geometry(node, style));
+            return style.is_some_and(|style| {
+                self.is_in_flow_text_control_sized_apart_from_its_contents(node, style)
+                    || self.can_reuse_in_flow_geometry(node, style)
+            });
         }
         if self.saved_abspos_layout_inputs(node).is_none() {
             return false;
@@ -191,6 +214,53 @@ impl LayoutNodeArena {
                     | FormattingContextType::Svg
             )
         )
+    }
+
+    /// Whether the box is an in-flow text control whose value sizes neither the box nor any box around it: a text entry
+    /// input or a textarea, which takes its default preferred size where its style gives it none. The baselines of its
+    /// contents may still place it, and whatever is aligned with it.
+    fn is_in_flow_text_control_sized_apart_from_its_contents(
+        &self,
+        node: NodeSlotId,
+        style: ComputedValuesView<'_>,
+    ) -> bool {
+        let data = self.data(node);
+        let is_text_control = match data.kind.get() {
+            NodeKind::TextInputBox | NodeKind::TextAreaBox => true,
+            // NB: A text entry input without its native appearance.
+            NodeKind::BlockContainer => node_facts::has_flag(data, NodeFlag::IsHtmlInputElement),
+            _ => false,
+        };
+        if !is_text_control
+            || !node_facts::has_flag(data, NodeFlag::HasCommittedFragmentLink)
+            || node_facts::has_flag(data, NodeFlag::NeedsOwnGeometryUpdate)
+            || node_facts::has_ancestor_fact(data, AncestorFact::InsideMulticolContainer)
+            || style.field_sizing() == field_sizing::CONTENT
+            || !matches!(style.display().inside, display_inside::FLOW | display_inside::FLOW_ROOT)
+            || style.writing_mode() != writing_mode::HORIZONTAL_TB
+            // NB: The automatic minimum size of a box with a preferred aspect ratio is that of its contents.
+            || style.box_values().aspect_ratio.has_preferred_ratio
+        {
+            return false;
+        }
+        // NB: The fields of a date and time input size its box, and a button's label does too.
+        let has_default_size = self.replaced_content_facts(node).is_some_and(|facts| {
+            !facts.is_sized_by_its_fields
+                && if data.kind.get() == NodeKind::BlockContainer {
+                    facts.text_entry_content_is_ordinary_box
+                        && facts.default_preferred_width.is_some()
+                        && facts.default_preferred_height.is_some()
+                } else {
+                    facts.auto_content_size.width.is_some() && facts.auto_content_size.height.is_some()
+                }
+        });
+        // NB: A keyword such as min-content asks for the size of the contents in the block axis.
+        let is_apart_from_contents =
+            |size: &ComputedSize| is_plain_auto(size) || size.is_none() || size.is_length_percentage();
+        has_default_size
+            && is_apart_from_contents(style.height())
+            && is_apart_from_contents(style.min_height())
+            && is_apart_from_contents(style.max_height())
     }
 
     fn can_reuse_in_flow_geometry(&self, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
@@ -538,8 +608,9 @@ impl LayoutNodeArena {
             let boundary_data = self.data(boundary);
             let saved_inputs_may_be_style_stale =
                 node_facts::has_flag(boundary_data, NodeFlag::NeedsOwnGeometryUpdate) || boundary_box_was_replaced;
+            let boundary_style = node_facts::node_style_view(boundary_data);
             let boundary_is_absolutely_positioned =
-                node_facts::node_style_view(boundary_data).is_some_and(|style| style.is_absolutely_positioned());
+                boundary_style.is_some_and(|style| style.is_absolutely_positioned());
             if saved_inputs_may_be_style_stale
                 && boundary_is_absolutely_positioned
                 && !self.node_can_replay_saved_abspos_layout_inputs_after_style_change(boundary)
@@ -550,9 +621,18 @@ impl LayoutNodeArena {
             let Some(containing_block) = self.containing_block_the_commit_stands_in(boundary) else {
                 return false;
             };
+            let stands = if !boundary_is_absolutely_positioned
+                && boundary_style
+                    .is_some_and(|style| self.is_in_flow_text_control_sized_apart_from_its_contents(boundary, style))
+            {
+                BoundaryStands::IfRepeatedRunsAgree
+            } else {
+                BoundaryStands::Always
+            };
             partial_relayout_roots.push(PlannedBoundary {
                 root: boundary,
                 containing_block,
+                stands,
             });
             true
         };
@@ -942,6 +1022,12 @@ impl LayoutNodeArena {
         );
     }
 
+    /// Marks what is around `boundary` for layout, as far out as the next boundary confines it, once the relayout of
+    /// `boundary` found that the layout around it does not stand.
+    pub(super) fn relayout_around_boundary(&mut self, boundary: NodeSlotId) {
+        self.set_needs_layout_update(self.data(boundary).parent.get(), true);
+    }
+
     pub(super) fn relayout_boundary_contents(&mut self, node: NodeSlotId) {
         // The tree update already recorded whether the box itself changed. Marking it again would force layout
         // on a geometry read even when only its child list changed.
@@ -1070,11 +1156,17 @@ pub(crate) struct FfiPartialRelayoutHostFacts {
 #[cfg(test)]
 mod tests {
     use super::FfiPartialRelayoutHostFacts;
+    use crate::css::computed_value_types::{ComputedSize, ComputedSizeKind};
+    use crate::css::css_enums::{field_sizing, keyword};
+    use crate::css::display::FfiDisplay;
+    use crate::css::style::layout_style::{LayoutScratchStyle, ScratchGroups};
     use crate::layout::CssPixels;
+    use crate::layout::formatting_context::ReplacedIntrinsicSize;
     use crate::layout::layout_node_arena::{
         FirstLineMaxContent, IntrinsicInlineSizeMeasurement, IntrinsicSizeCacheKey, LayoutNodeArena, NodeAllocation,
     };
     use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
+    use crate::layout::node_facts::ReplacedContentFacts;
     use crate::layout::run_state::LayoutScratch;
 
     fn allocate_box_with_a_dummy_shell(arena: &mut LayoutNodeArena) -> NodeAllocation {
@@ -1288,6 +1380,7 @@ mod tests {
             Some(vec![super::PlannedBoundary {
                 root: svg_root.slot,
                 containing_block: parent.slot,
+                stands: super::BoundaryStands::Always,
             }])
         );
         assert_eq!(plan_with_committed_containing_block(&mut arena, earlier_tree_box), None);
@@ -1409,5 +1502,100 @@ mod tests {
         assert!(!node_is_dirty(&arena, &parent));
         assert_eq!(arena.take_partial_relayout_boundary_roots(), vec![child.slot]);
         free_node(&mut arena, &parent);
+    }
+
+    /// Whether an in-flow text control of `kind`, with the style `edit` writes and the facts its element published, is
+    /// a partial relayout boundary.
+    fn text_control_is_boundary(
+        kind: NodeKind,
+        facts: ReplacedContentFacts,
+        edit: impl FnOnce(&mut ScratchGroups),
+    ) -> bool {
+        let mut arena = LayoutNodeArena::new();
+        let style = LayoutScratchStyle::over_defaults(|style| {
+            style.box_mut().display = FfiDisplay::block();
+            edit(style);
+        });
+        let parent = allocate_box_with_a_dummy_shell(&mut arena);
+        let control = allocate_box_with_a_dummy_shell(&mut arena);
+        arena.write_shape(control.slot).set_kind(kind);
+        arena.set_node_flag(control.slot, NodeFlag::IsHtmlInputElement, true);
+        arena.insert_child(parent.slot, control.slot, NodeSlotId::INVALID);
+        arena.set_node_style(control.slot, 0, Some(style.style()));
+        arena.populate_paintable_row(control.slot);
+        arena.set_replaced_content_facts(control.slot, facts);
+        assert!(
+            !arena.node_is_partial_relayout_boundary(control.slot),
+            "a box that was never laid out has no layout to keep"
+        );
+        let link = crate::layout::fragment_tree::FragmentLink::for_test(control.slot);
+        arena.set_committed_fragment_link(control.slot, link, None);
+        let is_boundary = arena.node_is_partial_relayout_boundary(control.slot);
+        free_node(&mut arena, &parent);
+        is_boundary
+    }
+
+    #[test]
+    fn an_in_flow_text_control_is_a_boundary_unless_its_value_sizes_it() {
+        let size = Some(CssPixels::from_integer(16));
+        let native = ReplacedContentFacts {
+            auto_content_size: ReplacedIntrinsicSize {
+                width: size,
+                height: size,
+                aspect_ratio: None,
+            },
+            ..Default::default()
+        };
+        let without_native_appearance = ReplacedContentFacts {
+            default_preferred_width: size,
+            default_preferred_height: size,
+            text_entry_content_is_ordinary_box: true,
+            ..Default::default()
+        };
+        assert!(text_control_is_boundary(NodeKind::TextInputBox, native, |_| {}));
+        assert!(text_control_is_boundary(NodeKind::TextAreaBox, native, |_| {}));
+        assert!(text_control_is_boundary(
+            NodeKind::BlockContainer,
+            without_native_appearance,
+            |_| {}
+        ));
+
+        let sized_by_its_fields = ReplacedContentFacts {
+            is_sized_by_its_fields: true,
+            ..Default::default()
+        };
+        assert!(!text_control_is_boundary(
+            NodeKind::TextInputBox,
+            sized_by_its_fields,
+            |_| {}
+        ));
+        // A button, whose label sizes it, is an input too.
+        assert!(!text_control_is_boundary(
+            NodeKind::BlockContainer,
+            ReplacedContentFacts::default(),
+            |_| {}
+        ));
+        for (kind, facts) in [
+            (NodeKind::TextInputBox, native),
+            (NodeKind::BlockContainer, without_native_appearance),
+        ] {
+            assert!(!text_control_is_boundary(kind, facts, |style| {
+                style.box_mut().field_sizing = field_sizing::CONTENT;
+            }));
+            assert!(!text_control_is_boundary(kind, facts, |style| {
+                style.box_mut().aspect_ratio.has_preferred_ratio = true;
+            }));
+            assert!(!text_control_is_boundary(kind, facts, |style| {
+                style.box_mut().display = FfiDisplay::from_single_keyword(keyword::FLEX).unwrap();
+            }));
+            for size in [ComputedSizeKind::MinContent, ComputedSizeKind::FitContent] {
+                assert!(!text_control_is_boundary(kind, facts, |style| {
+                    style.sizing_mut().height = ComputedSize::keyword(size);
+                }));
+                assert!(!text_control_is_boundary(kind, facts, |style| {
+                    style.sizing_mut().min_height = ComputedSize::keyword(size);
+                }));
+            }
+        }
     }
 }

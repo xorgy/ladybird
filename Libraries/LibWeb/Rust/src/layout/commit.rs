@@ -620,6 +620,20 @@ impl<'tree> Commit<'_, 'tree> {
         let has_committed_link = node_facts::has_flag(arena.data(node), NodeFlag::HasCommittedFragmentLink);
         let keeps_committed_subtree =
             has_committed_link && !has_more_fragments && self.keeps_committed_subtree(node, link);
+        let link_with_committed_overflow = (keeps_committed_subtree
+            && arena.keeps_committed_overflow_of_boxes_moved_by_transforms(node))
+        .then(|| {
+            arena.with_committed_fragment_link(node, |committed| {
+                committed
+                    .filter(|committed| committed.fragment.identity == link.fragment.identity)
+                    .map(|committed| FragmentLink {
+                        fragment: committed.fragment.clone(),
+                        ..link.clone()
+                    })
+            })
+        })
+        .flatten();
+        let link = link_with_committed_overflow.as_ref().unwrap_or(link);
         let (previous, link_change) = if has_committed_link {
             arena.with_committed_fragment_link(node, |previous_link| {
                 let previous = previous_link
@@ -1538,8 +1552,9 @@ pub(crate) fn commit_replacing(
     let is_full_commit = arena.data(root).kind.get() == NodeKind::Viewport;
     arena.clear_absolute_rect_memo();
     arena.note_hit_test_items_changed();
-    Commit {
-        arena,
+    arena.begin_commit_beside_boxes_moved_by_transforms();
+    let notifications = Commit {
+        arena: &mut *arena,
         messages: Vec::new(),
         viewport_recommitted: false,
         committed_navigable_container_viewports: Vec::new(),
@@ -1555,5 +1570,7 @@ pub(crate) fn commit_replacing(
         line_roots: Vec::new(),
         pieces_only_moved_by_inline_box_slot_index: Vec::new(),
     }
-    .finish(pass_fragments)
+    .finish(pass_fragments);
+    arena.end_commit_beside_boxes_moved_by_transforms(number);
+    notifications
 }

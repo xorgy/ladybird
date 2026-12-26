@@ -1016,19 +1016,28 @@ impl LayoutRoundJob {
             // Among the boundaries are those the build registered where it invalidated what its child list changes
             // reach.
             let boundaries = arena.take_partial_relayout_boundary_roots();
-            if let Some(planned) =
-                arena.plan_partial_relayout_with_pending_rebuilt_roots(arena.layout_root(), &boundaries)
-            {
+            let mut plan = arena.plan_partial_relayout_with_pending_rebuilt_roots(arena.layout_root(), &boundaries);
+            while let Some(planned) = plan {
                 for boundary in &planned {
-                    debug_assert!(node_facts::kind_is_box(arena.data(boundary.root()).kind.get()));
+                    debug_assert!(node_facts::kind_is_box(state.arena().data(boundary.root()).kind.get()));
                 }
                 // NB: A build whose changes left no box to lay out again lays nothing out.
+                let mut layout_around_every_boundary_stands = true;
                 if !planned.is_empty() {
                     sync_enrolled_content_for_layout(state.arena_mut());
-                    lay_out_boundaries(state, planned, stage, &mut answer.commits);
+                    layout_around_every_boundary_stands = lay_out_boundaries(state, planned, stage, &mut answer.commits);
                 }
-                answer.end = LayoutRoundEnd::PartialLayout;
-                return answer;
+                if layout_around_every_boundary_stands {
+                    answer.end = LayoutRoundEnd::PartialLayout;
+                    return answer;
+                }
+                // NB: The next boundary out may confine what moved around a boundary. Each plan reaches farther out than
+                //     the one before, up to the full layout below.
+                let arena = state.arena_mut();
+                let boundaries = arena.take_partial_relayout_boundary_roots();
+                plan = (!boundaries.is_empty())
+                    .then(|| arena.plan_partial_relayout(arena.layout_root(), &boundaries, &[]))
+                    .flatten();
             }
         }
 

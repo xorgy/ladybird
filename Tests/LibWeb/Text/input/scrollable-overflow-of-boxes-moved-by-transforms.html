@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<script src="include.js"></script>
+<style>
+    .place { position: absolute; top: 0; left: 0; width: 300px; height: 500px; }
+    .place * { box-sizing: border-box; }
+    #fresh { left: 400px; }
+    .scroller { overflow: auto; width: 120px; height: 90px; border: 2px solid; }
+    .grid { display: grid; grid-template-columns: 60px 60px; }
+    .flex { display: flex; }
+    .inline { display: inline-block; }
+    .placed { position: absolute; left: 10px; top: 20px; }
+    .holds { position: relative; }
+</style>
+<div class="place" id="place"></div>
+<div class="place" id="fresh"></div>
+<script>
+    // Moves boxes by transforms between layouts of other kinds, and compares the scrollable overflow of every box with
+    // that of a copy of the same boxes, which is laid out from nothing.
+    let seed = 1;
+    const random = below => {
+        seed = (seed * 48271) % 2147483647;
+        return seed % below;
+    };
+    const pick = values => values[random(values.length)];
+
+    function build(depth) {
+        const box = document.createElement("div");
+        box.className = pick(["", "", "scroller", "grid", "flex", "inline", "placed", "holds", "holds scroller"]);
+        if (random(3) === 0)
+            box.style.translate = "1px";
+        if (random(5) === 0)
+            box.style.height = `${10 + random(50)}px`;
+        const count = depth === 0 ? 0 : 1 + random(3);
+        for (let i = 0; i < count; ++i)
+            box.append(build(depth - 1));
+        if (count === 0 || random(3) === 0)
+            box.append(pick(["a", "two words", "some more words than that"]));
+        return box;
+    }
+
+    const changes = {
+        move(box) {
+            box.style.translate = `${random(200) - 50}px ${random(200) - 50}px`;
+        },
+        turn(box) {
+            box.style.rotate = `${random(360)}deg`;
+        },
+        transform(box) {
+            box.style.transform = pick(["scale(1.5)", "scale(3)", "translateX(40px)", "skewX(20deg)", "none"]);
+        },
+        origin(box) {
+            box.style.transformOrigin = `${random(100)}% ${random(100)}%`;
+        },
+        size(box) {
+            box.style.width = pick(["", "40px", "90px", "200px"]);
+        },
+        text(box) {
+            const text = [...box.childNodes].find(node => node.nodeType === Node.TEXT_NODE);
+            if (text)
+                text.data = pick(["b", "three more words", "a longer line of text that wraps"]);
+        },
+        color(box) {
+            box.style.color = pick(["red", "green"]);
+        },
+        overflow(box) {
+            box.style.overflow = pick(["", "hidden", "visible", "auto"]);
+        },
+    };
+    const moves = ["move", "turn", "transform", "origin"];
+    const others = ["size", "text", "color", "overflow"];
+
+    const boxesOf = root => [root, ...root.querySelectorAll("*")];
+    const measure = root => {
+        const origin = root.parentNode.getBoundingClientRect().x;
+        return boxesOf(root).map(box => {
+            const rect = box.getBoundingClientRect();
+            return `${box.scrollWidth}x${box.scrollHeight} at ${Math.round(rect.x - origin)},${Math.round(rect.y)}`;
+        });
+    };
+
+    test(() => {
+        const place = document.getElementById("place");
+        const fresh = document.getElementById("fresh");
+        let compared = 0;
+        for (let tree = 0; tree < 60; ++tree) {
+            const root = build(4);
+            place.replaceChildren(root);
+            const boxes = boxesOf(root);
+            measure(root);
+            for (let step = 0; step < 12; ++step) {
+                const made = [];
+                for (const kinds of [moves, others, moves].slice(random(2), 1 + random(3))) {
+                    const kind = pick(kinds);
+                    changes[kind](pick(boxes));
+                    made.push(kind);
+                    if (random(2) === 0)
+                        document.body.offsetWidth;
+                }
+                for (const box of boxes)
+                    box.scrollTo(0, 0);
+                const found = measure(root);
+                const copy = root.cloneNode(true);
+                fresh.replaceChildren(copy);
+                const expected = measure(copy);
+                fresh.replaceChildren();
+                for (let i = 0; i < found.length; ++i) {
+                    ++compared;
+                    if (found[i] !== expected[i])
+                        println(`tree ${tree} step ${step} box ${i} after ${made}: ${found[i]} instead of ${expected[i]}`);
+                }
+            }
+        }
+        println(compared > 5000 ? "PASS" : `FAIL: ${compared} boxes compared`);
+    });
+</script>

@@ -195,6 +195,10 @@ impl ScratchGroups {
         self.group_mut()
     }
 
+    pub(crate) fn transform_mut(&mut self) -> &mut TransformValues {
+        self.group_mut()
+    }
+
     pub(crate) fn set_position(&mut self, position: u8) {
         let reset = self
             .groups

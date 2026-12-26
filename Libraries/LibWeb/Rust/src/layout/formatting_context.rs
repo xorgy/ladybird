@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::partial_relayout::BoundaryStands;
 use super::partial_relayout::PlannedBoundary;
 use super::*;
 
@@ -4376,7 +4377,7 @@ pub(crate) fn lay_out_boundaries(
     boundaries: Vec<PlannedBoundary>,
     stage: LayoutStageFacts,
     commits: &mut Vec<commit::CommitNotifications>,
-) {
+) -> bool {
     prepare_layout_stage(state);
     let findings = run_state::HostFindingsSink::default();
     let pass = LayoutPass::new(state.arena(), state.layout_scratch(), &findings, stage).forking_runs();
@@ -4396,14 +4397,24 @@ pub(crate) fn lay_out_boundaries(
             .map(|boundary| compute_subtree_layout_fragments(pass, boundary))
             .collect()
     });
+    let mut retries = Vec::new();
     for (root, output) in outputs {
         let arena = state.arena_mut();
+        let Some(output) = output else {
+            retries.push(root);
+            continue;
+        };
         commits.push(output.commit(arena, root));
         // SVG content boxes would need layout instead of an overflow update.
         debug_assert!(!node_facts::kind_is_svg_box(arena.data(root).kind.get()));
         arena.request_fragment_overflow_recalculation_of_containing_block(root);
     }
     finish_layout_stage(state);
+    // Retrying invalidates committed fragments, which must stay stable for the entire pass.
+    for &root in &retries {
+        state.arena_mut().relayout_around_boundary(root);
+    }
+    retries.is_empty()
 }
 
 /// What every layout stage of a round reads besides the arena: the document's viewport and quirks
@@ -4675,11 +4686,15 @@ fn finish_entry_pass(
 
 /// The partial layout stage: computes the fragments of one partial relayout boundary in place,
 /// without the host, in the containing block the planner found the boundary still has.
-fn compute_subtree_layout_fragments(pass: LayoutPass<'_>, boundary: PlannedBoundary) -> (Node, LayoutStageOutput) {
+fn compute_subtree_layout_fragments(
+    pass: LayoutPass<'_>,
+    boundary: PlannedBoundary,
+) -> (Node, Option<LayoutStageOutput>) {
     let root = boundary.root();
     let containing_block = boundary.containing_block();
     let host_findings_outside_runs = run_state::HostFindingsSink::default();
     let pass = pass.noting_host_findings_in(&host_findings_outside_runs);
+    let stands = boundary.stands();
 
     // NB: Either way, the boundary root's own geometry lies in the frame of its containing block.
     let pass = if containing_block.is_invalid() {
@@ -4717,18 +4732,24 @@ fn compute_subtree_layout_fragments(pass: LayoutPass<'_>, boundary: PlannedBound
                 false,
                 None,
             );
-            if root_is_absolutely_positioned {
-                abspos_engine::AbsposEngine::for_run(&entry_run).replay(&entry_run, root);
-            } else {
-                layout_subtree_with_frozen_root_geometry(&entry_run);
+            match stands {
+                BoundaryStands::Always if root_is_absolutely_positioned => {
+                    abspos_engine::AbsposEngine::for_run(&entry_run).replay(&entry_run, root);
+                }
+                BoundaryStands::Always => layout_subtree_with_frozen_root_geometry(&entry_run),
+                BoundaryStands::IfRepeatedRunsAgree => {
+                    if !repeat_runs_of_root(&entry_run) {
+                        return None;
+                    }
+                }
             }
-            finish_entry_pass(
+            Some(finish_entry_pass(
                 entry_run_state,
                 entry_fragments,
                 &pass,
                 &host_findings_outside_runs,
                 false,
-            )
+            ))
         },
     );
     (root, output)
@@ -4741,7 +4762,6 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         .committed_fragment_link(root)
         .expect("partial relayout root must have committed geometry");
     let root_cells = used_values::RootInputCells::of_committed_fragment_link(&committed_root_link, pass.frame);
-    let fragments = run.fragments.expect("partial relayout must build fragments");
     let input = LayoutInput::new(
         AvailableSpace {
             inline_size: AvailableSize::definite(root_cells.content_inline_size),
@@ -4774,6 +4794,80 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         "the run of {root:?} changed the committed geometry of its root"
     );
     let root_geometry = root_layout.placed_child().geometry;
+    let fragment_arrival = root_layout.into_fragment_arrival(run);
+    place_root_where_it_committed(run, &committed_root_link, root_geometry, fragment_arrival);
+}
+
+/// Repeats the runs of the root of `run`, a partial relayout boundary, whose results the committed layout around it took
+/// in, now that its contents changed. Where each hands over the result it did before, that layout stands, so the root
+/// takes the fragment of the run that produced its committed one, in its committed place. Answers whether it did.
+fn repeat_runs_of_root(run: &FormattingContextRun<'_>) -> bool {
+    let root = run.box_;
+    let pass = &run.pass;
+    let Some(store) = pass.fc_run_cache_store() else {
+        return false;
+    };
+    let committed_root_link = pass
+        .committed_fragment_link(root)
+        .expect("partial relayout root must have committed geometry");
+    let Some(stored_runs) = store.runs_the_committed_layout_took_in(root, &committed_root_link.fragment) else {
+        return false;
+    };
+    // NB: A box that establishes an orthogonal flow hands its parent more of its contents than its result.
+    if stored_runs
+        .iter()
+        .any(|stored| stored.key().parent_frame != pass.frame || pass.frame.is_transposed())
+    {
+        return false;
+    }
+    let mut layout_of_committed_run = None;
+    for stored in &stored_runs {
+        let key = stored.key();
+        let request = RunRequest::new(
+            pass,
+            root,
+            key.fc_type,
+            key.input.clone(),
+            key.root_cells,
+            if stored.result.fragment.is_some() {
+                RunCaller::Parent {
+                    collects_fragments: true,
+                }
+            } else {
+                RunCaller::ResultQuery {
+                    root_containing_block: pass.containing_block_for_child_run(root, &key.input.participation),
+                }
+            },
+            run.collects_devtools_layout_data(),
+        );
+        let repeated = run_formatting_context(*pass, request, RunSideInputs::default());
+        if !matches!(&repeated, ChildLayout::Laid(repeated) if stored.agrees_with(repeated)) {
+            return false;
+        }
+        layout_of_committed_run = Some(repeated);
+    }
+    let root_layout = layout_of_committed_run.expect("the run that produced the committed fragment is stored");
+    let root_geometry = fragment_tree::FragmentGeometry {
+        cells: used_values::RootInputCells::of_committed_fragment_link(&committed_root_link, pass.frame),
+        ..root_layout.placed_child().geometry
+    };
+    let fragment_arrival = root_layout.into_fragment_arrival(run);
+    place_root_where_it_committed(run, &committed_root_link, root_geometry, fragment_arrival);
+    true
+}
+
+/// Gives the root of `run`, a partial relayout boundary, the fragment its relayout produced, in the place and with what
+/// its parent decided about it that its committed link holds.
+fn place_root_where_it_committed(
+    run: &FormattingContextRun<'_>,
+    committed_root_link: &fragment_tree::FragmentLink,
+    root_geometry: fragment_tree::FragmentGeometry,
+    fragment_arrival: Option<fragment_tree::RunRootFragment>,
+) {
+    let root = run.box_;
+    let pass = &run.pass;
+    let facts = NodeFacts::new(pass, root);
+    let fragments = run.fragments.expect("partial relayout must build fragments");
     let root_border_box_size = {
         let metrics = &root_geometry.cells;
         let collapsed = metrics.uses_collapsing_borders_model();
@@ -4782,9 +4876,8 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
             metrics.border_box_block_size(collapsed),
         )
     };
-    let fragment_arrival = root_layout.into_fragment_arrival(run);
     let facts_decided_by_parent = run_state::FactsDecidedByParent::of_committed_link(
-        &committed_root_link,
+        committed_root_link,
         pass.frame,
         fragment_tree::committed_content_size_of(pass, committed_root_link.placement.containing_block),
     );
@@ -4810,7 +4903,7 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         root_geometry,
         facts_decided_by_parent,
         None,
-        None,
+        committed_root_link.placement.containing_line_box_index(),
         placement.content_offset_in_containing_block,
         None,
         FfiCssPixelPoint::default(),

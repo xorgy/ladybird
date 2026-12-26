@@ -477,27 +477,53 @@ impl FcRunCacheEntry {
     /// child fragments the run placed in its own scope, which are then what the box's subtree committed. Committed
     /// geometry is current only while nothing inside the box was invalidated since, which also moves the box's own epoch.
     pub(super) fn holds_committed_fragments(&self, arena: &LayoutNodeArena, box_: Node) -> bool {
+        arena.paintable_row_is_populated(box_)
+            && arena
+                .with_current_committed_fragment(box_, |committed| self.produced_contents_of(committed))
+                .unwrap_or(false)
+    }
+
+    /// Whether the fragment `committed` of the root shows what the stored run produced (see
+    /// [`Self::holds_committed_fragments`]), however much of it was invalidated since.
+    fn produced_contents_of(&self, committed: &std::sync::Arc<fragment_tree::Fragment>) -> bool {
         let Some(root) = self.result.fragment.as_ref() else {
             return false;
         };
-        if !root.payloads_past_run().pending_abspos.is_empty() || !arena.paintable_row_is_populated(box_) {
+        if !root.payloads_past_run().pending_abspos.is_empty() {
             return false;
         }
+        if std::sync::Arc::ptr_eq(committed, &root.fragment) {
+            return true;
+        }
         let cells = self.result.cells;
-        arena
-            .with_current_committed_fragment(box_, |committed| {
-                if std::sync::Arc::ptr_eq(committed, &root.fragment) {
-                    return true;
-                }
-                let committed_content_size = self.key.parent_frame.size_from_physical(committed.sides.content_size);
-                committed_content_size.width == cells.content_inline_size
-                    && (committed_content_size.height == cells.content_block_size
-                        || self.result.observed.never_observed.own_block_size
-                            == formatting_context::OwnBlockSizeObservation::Unobserved)
-                    && same_allocation(committed.line_data.as_ref(), self.result.line_data())
-                    && committed.holds_same_contents_as(&root.fragment)
-            })
-            .unwrap_or(false)
+        let committed_content_size = self.key.parent_frame.size_from_physical(committed.sides.content_size);
+        committed_content_size.width == cells.content_inline_size
+            && (committed_content_size.height == cells.content_block_size
+                || self.result.observed.never_observed.own_block_size
+                    == formatting_context::OwnBlockSizeObservation::Unobserved)
+            && same_allocation(committed.line_data.as_ref(), self.result.line_data())
+            && committed.holds_same_contents_as(&root.fragment)
+    }
+
+    /// What the stored run was asked for.
+    pub(super) fn key(&self) -> &LayoutRequest {
+        &self.key
+    }
+
+    /// Whether `repeated`, another run of what the stored run was asked for, hands the parent of the root all that the
+    /// stored run did, other than the contents of the root's fragment.
+    pub(super) fn agrees_with(&self, repeated: &formatting_context::LayoutResult) -> bool {
+        let hands_nothing_past_root = |result: &formatting_context::LayoutResult| {
+            result
+                .fragment
+                .as_ref()
+                .is_none_or(|root| root.payloads_past_run().is_empty())
+        };
+        self.result.cells == repeated.cells
+            && self.result.outcome == repeated.outcome
+            && self.result.observed == repeated.observed
+            && hands_nothing_past_root(&self.result)
+            && hands_nothing_past_root(repeated)
     }
 
     /// Whether the absolutely positioned boxes the stored run laid out against its root would be laid out against the
@@ -583,6 +609,9 @@ struct StoredEntrySummary {
     slot_generation: u8,
     is_stored: bool,
     holds_fragments: bool,
+    /// Of the latest entry's summary alone: whether the store let go of an entry that described the box as well as the
+    /// ones it still holds, so that what the parent of the box took in may no longer be found here.
+    let_go_of_another: bool,
 }
 
 impl StoredEntrySummary {
@@ -592,7 +621,15 @@ impl StoredEntrySummary {
             slot_generation: entry.validity.slot_generation,
             is_stored: true,
             holds_fragments: entry.holds_fragments(),
+            let_go_of_another: false,
         })
+    }
+
+    fn describes_same_contents_as(self, other: Self) -> bool {
+        self.is_stored
+            && other.is_stored
+            && self.slot_generation == other.slot_generation
+            && self.fragment_cache_epoch == other.fragment_cache_epoch
     }
 
     fn may_answer_probe(self, validity: FcRunCacheValidity, needs_fragments: bool) -> bool {
@@ -620,9 +657,23 @@ struct FcRunCacheSlot {
 const _: () = assert!(size_of::<FcRunCacheSlot>() == 64);
 
 impl FcRunCacheSlot {
-    fn refresh_summaries(&mut self) {
+    /// Refreshes the summaries of the entries, after the slot let go of one that was not stale where
+    /// `let_go_of_another`. The slot stays marked as having let go of one until the box's contents change.
+    fn refresh_summaries(&mut self, let_go_of_another: bool) {
+        let summary_before = self.summary_of_contents();
         self.committed_summary = StoredEntrySummary::of(self.committed.as_deref());
+        let let_go_before = self.latest_summary.let_go_of_another;
         self.latest_summary = StoredEntrySummary::of(self.latest.as_deref());
+        self.latest_summary.let_go_of_another = let_go_of_another
+            || (let_go_before && summary_before.describes_same_contents_as(self.summary_of_contents()));
+    }
+
+    fn summary_of_contents(&self) -> StoredEntrySummary {
+        if self.latest_summary.is_stored {
+            self.latest_summary
+        } else {
+            self.committed_summary
+        }
     }
 }
 
@@ -753,6 +804,33 @@ impl FcRunCacheStore {
         })
     }
 
+    /// The stored runs whose results the layout that committed the fragment `committed` of `box_` may have taken in,
+    /// with the run that produced the fragment last, although the contents of the box changed since. None where that
+    /// run is not stored, or the store let go of another.
+    ///
+    /// NB: The sweep at the end of each layout stage leaves only entries that described the committed subtree then, and
+    ///     a change since then makes all of them stale.
+    pub(super) fn runs_the_committed_layout_took_in(
+        &self,
+        box_: Node,
+        committed: &std::sync::Arc<fragment_tree::Fragment>,
+    ) -> Option<smallvec::SmallVec<[std::sync::Arc<FcRunCacheEntry>; 4]>> {
+        self.slots.with_row(box_.slot_index() as usize, |entries| {
+            let entries = entries.filter(|entries| !entries.latest_summary.let_go_of_another)?;
+            let mut runs: smallvec::SmallVec<[_; 4]> = [&entries.latest, &entries.committed]
+                .into_iter()
+                .flatten()
+                .chain(&entries.earlier)
+                .filter(|entry| entry.validity.slot_generation == box_.generation())
+                .cloned()
+                .collect();
+            let producer = runs.iter().position(|entry| entry.produced_contents_of(committed))?;
+            let last = runs.len() - 1;
+            runs.swap(producer, last);
+            Some(runs)
+        })
+    }
+
     pub(crate) fn remove_entry(&mut self, slot: u32) {
         self.slots.reset_row_where(slot as usize, |entries| {
             entries.latest.is_some() || entries.committed.is_some() || !entries.earlier.is_empty()
@@ -849,9 +927,13 @@ impl FcRunCacheStore {
                 }
                 None => {}
             }
+            // NB: The box's contents changed since an entry of another validity, whose key says nothing anymore.
+            let let_go_of_another = displaced
+                .as_ref()
+                .is_some_and(|displaced| displaced.key != entry.key && displaced.validity == entry.validity);
             let stored = shared_entry_in_allocation_of(displaced, entry);
             entries.latest = Some(stored.clone());
-            entries.refresh_summaries();
+            entries.refresh_summaries(let_go_of_another);
             stored
         });
         // NB: Invalidation can occur between probing a run and storing its result.
@@ -883,6 +965,10 @@ impl FcRunCacheStore {
             entries.committed.take_if(|committed| !keep(slot, committed.validity));
             entries.latest.take_if(|latest| !keep(slot, latest.validity));
             earlier.retain(|earlier| keep(slot, earlier.validity));
+            let entries_that_are_not_stale = |entries: &FcRunCacheSlot, earlier: &EarlierEntriesOfBox| {
+                usize::from(entries.latest.is_some()) + usize::from(entries.committed.is_some()) + earlier.len()
+            };
+            let held = entries_that_are_not_stale(entries, &earlier);
             let mut is_committed =
                 |entry: &FcRunCacheEntry| is_committed(Node::new(slot, entry.validity.slot_generation), entry);
             if entries.latest.as_deref().is_some_and(&mut is_committed) {
@@ -908,8 +994,9 @@ impl FcRunCacheStore {
             let may_go_unused = earlier.iter().any(|earlier| earlier.holds_fragments())
                 || (entries.committed.is_some()
                     && entries.latest.as_ref().is_some_and(|latest| latest.holds_fragments()));
+            let let_go_of_another = entries_that_are_not_stale(entries, &earlier) < held;
             entries.earlier = earlier;
-            entries.refresh_summaries();
+            entries.refresh_summaries(let_go_of_another);
             if entries.latest.is_none()
                 && entries.committed.is_none()
                 && let Some(changes) = child_list_changes.get_mut(slot as usize)
@@ -1512,6 +1599,90 @@ mod tests {
             store.sweep_pending_entries(|_, _| true, |_, _| false, layout_pass_count);
         }
         assert_eq!(widths_of_entries(&store, 0), widths(&[300]));
+    }
+
+    fn widths_of_runs_taken_in(
+        store: &FcRunCacheStore,
+        committed: &std::sync::Arc<fragment_tree::Fragment>,
+    ) -> Option<Vec<AvailableSize>> {
+        let runs = store.runs_the_committed_layout_took_in(Node::new(0, 1), committed)?;
+        Some(
+            runs.iter()
+                .map(|entry| entry.key.input.available_space.inline_size)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_runs_a_committed_layout_took_in_end_with_the_one_that_produced_the_fragment() {
+        let store = FcRunCacheStore::for_test();
+        let box_ = Node::new(0, 1);
+        let root = root_with_a_descendant();
+        let committed = root.fragment.clone();
+        store.store(box_, entry(at(300), 1, Some(root), 0), nothing_is_committed);
+        store.store(box_, entry(at(320), 1, None, 0), nothing_is_committed);
+        assert_eq!(widths_of_runs_taken_in(&store, &committed), Some(widths(&[320, 300])));
+        assert_eq!(
+            widths_of_runs_taken_in(&store, &root_with_a_descendant().fragment),
+            None,
+            "no stored run produced the fragment"
+        );
+        assert!(
+            store
+                .runs_the_committed_layout_took_in(Node::new(0, 2), &committed)
+                .is_none(),
+            "the runs are those of another box"
+        );
+    }
+
+    #[test]
+    fn the_runs_a_committed_layout_took_in_are_unknown_once_the_store_let_go_of_one() {
+        let mut store = FcRunCacheStore::for_test();
+        let box_ = Node::new(0, 1);
+        let root = root_with_a_descendant();
+        let committed = root.fragment.clone();
+        for (key, epoch) in [(300, 1), (320, 1), (340, 1), (360, 1)] {
+            store.store(box_, entry(at(key), epoch, None, 0), nothing_is_committed);
+        }
+        store.store(box_, entry(at(380), 1, Some(root.clone()), 0), nothing_is_committed);
+        assert_eq!(widths_of_runs_taken_in(&store, &committed), None);
+        store.sweep_pending_entries(|_, _| true, mark_entries_of_key(at(380)), 1);
+        assert_eq!(widths_of_runs_taken_in(&store, &committed), None);
+
+        // Once the contents of the box change, the runs before the change matter no more.
+        store.store(box_, entry(at(380), 2, Some(root), 1), nothing_is_committed);
+        store.sweep_pending_entries(
+            |_, validity| validity.fragment_cache_epoch == 2,
+            mark_entries_of_key(at(380)),
+            2,
+        );
+        assert_eq!(widths_of_runs_taken_in(&store, &committed), Some(widths(&[380])));
+
+        // An entry whose fragments the box did not commit goes after a while.
+        store.store(
+            box_,
+            entry(at(300), 2, Some(root_with_a_descendant()), 1),
+            entries_of_key_are_committed(at(380)),
+        );
+        store.sweep_pending_entries(|_, _| true, mark_entries_of_key(at(380)), 2);
+        assert_eq!(widths_of_runs_taken_in(&store, &committed), Some(widths(&[300, 380])));
+        store.sweep_pending_entries(|_, _| true, mark_entries_of_key(at(380)), 4);
+        assert_eq!(widths_of_runs_taken_in(&store, &committed), None);
+    }
+
+    #[test]
+    fn a_repeated_run_agrees_only_where_it_hands_the_parent_what_the_stored_one_did() {
+        let stored = entry(at(300), 1, Some(root_with_a_descendant()), 0);
+        let mut repeated = entry(at(300), 2, Some(root_with_a_descendant()), 0).result;
+        assert!(
+            stored.agrees_with(&repeated),
+            "the contents of the fragment do not count"
+        );
+        repeated.outcome.baselines.first = Some(px(3));
+        assert!(!stored.agrees_with(&repeated));
+        repeated.outcome.baselines.first = None;
+        repeated.cells.content_block_size = px(4);
+        assert!(!stored.agrees_with(&repeated));
     }
 
     #[test]

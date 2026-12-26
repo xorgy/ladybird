@@ -3244,7 +3244,12 @@ impl LayoutNodeArena {
         // SAFETY: A row's style is that of the record pinned for it.
         let (previous, new) = unsafe { (previous.view(), new.view()) };
         let is_svg_box = super::node_facts::kind_is_svg_box(self.data(slot).kind.get());
-        crate::css::computed_values::style_payloads_layout_inputs_equal(previous, new, is_svg_box)
+        crate::css::computed_values::style_payloads_layout_inputs_equal(
+            previous,
+            new,
+            is_svg_box,
+            self.transforms_only_move_box(slot),
+        )
     }
 
     /// Whether the box `slot` is one the host has work for as its style moves. Replaced content, form controls, list

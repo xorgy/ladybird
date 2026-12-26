@@ -741,13 +741,32 @@ pub(crate) fn has_gradient_float_shape(style: crate::css::computed_value_views::
         })
 }
 
+/// Whether two transform groups differ at most in where they paint the box. Beside that, layout reads whether the box has
+/// a transform of any kind, as that makes it a containing block, and the values listed first.
+pub(crate) fn transforms_only_move_box_apart(a: &TransformValues, b: &TransformValues) -> bool {
+    a.transform_style == b.transform_style
+        && a.backface_visibility == b.backface_visibility
+        && a.has_perspective == b.has_perspective
+        && a.perspective_px == b.perspective_px
+        && a.perspective_origin_x == b.perspective_origin_x
+        && a.perspective_origin_y == b.perspective_origin_y
+        && a.has_offset_path == b.has_offset_path
+        && a.transformations.pointer.is_null() == b.transformations.pointer.is_null()
+        && a.rotate.pointer.is_null() == b.rotate.pointer.is_null()
+        && a.translate.pointer.is_null() == b.translate.pointer.is_null()
+        && a.scale.pointer.is_null() == b.scale.pointer.is_null()
+}
+
 /// Whether two records' group payloads hold the same values that layout reads (see [`StyleGroupLayoutInputs`]), so a
 /// box whose style moves from one record to the other keeps the layout it cached. The geometry of an SVG box can also
 /// depend on `color`, through `currentColor`, and so can the float area of a float whose shape-outside is a gradient.
+/// Where `transforms_only_move_box`, layout does not read where the box's
+/// transforms paint it, and the caller sees to the scrollable overflow they change.
 pub(crate) fn style_payloads_layout_inputs_equal(
     a: crate::css::computed_value_views::ComputedValuesView<'_>,
     b: crate::css::computed_value_views::ComputedValuesView<'_>,
     is_svg_box: bool,
+    transforms_only_move_box: bool,
 ) -> bool {
     let color_affects_layout = is_svg_box || has_gradient_float_shape(a) || has_gradient_float_shape(b);
     let (a, b) = (&a.record_groups().0, &b.record_groups().0);
@@ -768,8 +787,16 @@ pub(crate) fn style_payloads_layout_inputs_equal(
     }
     (0..group_index::COUNT).all(|group| {
         let (a, b) = (a[group].as_ptr(), b[group].as_ptr());
+        if a == b {
+            return true;
+        }
+        if group == group_index::TRANSFORM && transforms_only_move_box {
+            // SAFETY: Each style holds a live payload of each group.
+            let (first, second) = unsafe { (payload_ref::<TransformValues>(a), payload_ref::<TransformValues>(b)) };
+            return transforms_only_move_box_apart(first, second);
+        }
         // SAFETY: Each style holds a live payload of each group.
-        a == b || unsafe { payload_layout_inputs_equal(group, a, b) }
+        unsafe { payload_layout_inputs_equal(group, a, b) }
     })
 }
 
