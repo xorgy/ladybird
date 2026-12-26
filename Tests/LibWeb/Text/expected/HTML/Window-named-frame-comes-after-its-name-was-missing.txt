@@ -1,0 +1,14 @@
+inserted before: true, false
+inserted after: true, true
+inserted after: true, true
+renamedByScript before: true, false
+renamedByScript after: true, true
+inserted is gone: true
+renamedByItself before: true, false
+renamedByItself after: true, true
+keptAcrossNavigation before: true, false
+keptAcrossNavigation after: true, true
+removed: true, false
+element before: true, false
+element after: true
+innerWidth of a named frame: number

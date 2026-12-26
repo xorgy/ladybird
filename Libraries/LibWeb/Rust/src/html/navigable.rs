@@ -868,6 +868,7 @@ impl LocalNavigableRef {
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-active-history-entry
     pub fn set_active_session_history_entry(self, entry: Rc<SessionHistoryEntry>) {
+        crate::dom::document::invalidate_child_navigables();
         self.local_core().active_session_history_entry.set(Some(entry));
     }
 

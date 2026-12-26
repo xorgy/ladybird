@@ -242,6 +242,7 @@ pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, eleme
     // 9. Set element's content navigable to navigable.
     let state = ensure_state(main_thread, element);
     state.content_navigable.set(Some(*navigable));
+    crate::dom::document::invalidate_child_navigables();
     forget_reports(element);
     navigable.set_container(Some(element));
     // SAFETY: The element is live.
@@ -279,6 +280,7 @@ pub(super) fn destroy_the_child_navigable(main_thread: &mut MainThread<'_>, cont
     // 3. Set container's content navigable to null.
     if let Some(state) = state(container) {
         state.content_navigable.set(None);
+        crate::dom::document::invalidate_child_navigables();
     }
     forget_reports(container);
     navigable.set_container(None);
@@ -714,6 +716,7 @@ pub extern "C" fn rust_html_navigable_container_set_content_navigable(
     ensure_state(&mut main_thread, container)
         .content_navigable
         .set(Some(navigable));
+    crate::dom::document::invalidate_child_navigables();
 }
 
 /// Forgets what `container` reported to the UI process about its content navigable, so that it reports it again.

@@ -253,6 +253,7 @@ impl DocumentState {
 
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-nav-target-name
     pub fn set_navigable_target_name(&self, navigable_target_name: ak::Utf16String) {
+        crate::dom::document::invalidate_child_navigables();
         // SAFETY: The field holds a string, whose code units nothing borrows.
         drop(unsafe { self.navigable_target_name.replace(navigable_target_name) });
     }

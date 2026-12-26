@@ -936,6 +936,90 @@ pub unsafe extern "C" fn rust_dom_document_encoding_parse_url(
     true
 }
 
+// Keep one document's child list weakly. A cached name only rules out misses.
+// Hits must still pass the normal origin and container-name checks.
+struct ChildNavigables {
+    document: libgc_api::WeakImpl,
+    version: u64,
+    epoch: u64,
+    children: Vec<libgc_api::WeakImpl>,
+    names: std::collections::HashSet<ak::Utf16FlyString>,
+}
+
+std::thread_local! {
+    static CHILDREN: std::cell::RefCell<Option<ChildNavigables>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn invalidate_child_navigables() {
+    CHILDREN.with(|slot| slot.replace(None));
+}
+
+fn with_children<T>(document: NodeRef, read: impl FnOnce(&ChildNavigables) -> T) -> T {
+    let version = super::tree_version::dom_tree_version(document);
+    let epoch = FULL_ACTIVITY_EPOCH.load(Ordering::Relaxed);
+    let cell = NonNull::from(document.cell()).cast();
+    CHILDREN.with(|slot| {
+        if let Some(cache) = slot.borrow().as_ref()
+            && cache.document.cell() == Some(cell)
+            && cache.version == version
+            && cache.epoch == epoch
+        {
+            return read(cache);
+        }
+        let roots = collect_child_navigables(document);
+        let cache = ChildNavigables {
+            // SAFETY: The caller holds the document live.
+            document: unsafe { libgc_api::WeakImpl::for_cell(cell) },
+            version,
+            epoch,
+            children: roots
+                .iter()
+                .map(|child| {
+                    // SAFETY: Each child is rooted during construction.
+                    unsafe { libgc_api::WeakImpl::for_cell(child.cell()) }
+                })
+                .collect(),
+            names: roots
+                .iter()
+                .map(|child| ak::Utf16FlyString::from_utf16_string(&rooted_navigable(child).target_name()))
+                .collect(),
+        };
+        let result = read(&cache);
+        slot.replace(Some(cache));
+        result
+    })
+}
+
+pub(crate) fn child_count(document: NodeRef) -> usize {
+    with_children(document, |cache| cache.children.len())
+}
+
+pub(crate) fn child_may_have_name(document: NodeRef, name: &ak::Utf16FlyString) -> bool {
+    with_children(document, |cache| cache.names.contains(name))
+}
+
+pub(crate) fn child_at(document: NodeRef, index: usize) -> Option<ForeignCellRoot> {
+    with_children(document, |cache| {
+        let cell = cache.children.get(index)?.cell()?;
+        // SAFETY: The weak reference yielded a live navigable on the main thread.
+        Some(unsafe { ForeignCellRoot::new(cell) })
+    })
+}
+
+pub(crate) fn document_tree_child_navigables(document: NodeRef) -> Vec<ForeignCellRoot> {
+    with_children(document, |cache| {
+        cache
+            .children
+            .iter()
+            .filter_map(|weak| {
+                let cell = weak.cell()?;
+                // SAFETY: Each weak reference was made from a live navigable.
+                Some(unsafe { ForeignCellRoot::new(cell) })
+            })
+            .collect()
+    })
+}
+
 static FULL_ACTIVITY_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn invalidate_full_activity() {
@@ -1292,7 +1376,7 @@ pub(crate) fn inclusive_descendant_navigables(document: NodeRef) -> Vec<ForeignC
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigables
-pub(crate) fn document_tree_child_navigables(document: NodeRef) -> Vec<ForeignCellRoot> {
+fn collect_child_navigables(document: NodeRef) -> Vec<ForeignCellRoot> {
     // 1. If document's node navigable is null, then return the empty list.
     // AD-HOC: A document in a destroyed navigable's subtree is no longer in the navigable tree, although it keeps its
     //         navigable until the destruction completes.

@@ -138,6 +138,7 @@ impl SessionHistoryEntry {
 
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#she-document-state
     pub fn set_document_state(&self, document_state: Option<Rc<DocumentState>>) {
+        crate::dom::document::invalidate_child_navigables();
         self.document_state.set(document_state);
     }
 

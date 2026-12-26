@@ -404,6 +404,22 @@ impl CppDocument {
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigables
+    pub(crate) fn child_count(&self) -> usize {
+        // SAFETY: The bindings run on the main thread.
+        dom_bindings::document_child_count(unsafe { OnMainThreadByContract::new() }, self.cell())
+    }
+
+    pub(crate) fn child_may_have_name(&self, name: &ak::Utf16FlyString) -> bool {
+        // SAFETY: The bindings run on the main thread.
+        dom_bindings::document_child_may_have_name(unsafe { OnMainThreadByContract::new() }, self.cell(), name)
+    }
+
+    pub(crate) fn child_at<'vm>(&self, vm: &'vm Vm, index: usize) -> MarkedVec<'vm, CppNavigable> {
+        // SAFETY: The bindings run on the main thread.
+        let cx = unsafe { OnMainThreadByContract::new() };
+        marked_navigables(vm, dom_bindings::document_child_at(cx, self.cell(), index).as_slice())
+    }
+
     pub(crate) fn document_tree_child_navigables<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, CppNavigable> {
         // SAFETY: The bindings run on the main thread.
         let cx = unsafe { OnMainThreadByContract::new() };

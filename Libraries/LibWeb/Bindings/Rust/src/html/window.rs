@@ -329,9 +329,9 @@ impl Window {
     }
 
     // https://html.spec.whatwg.org/multipage/window-object.html#dom-length
-    fn length(&self, vm: &Vm) -> u32 {
+    fn length(&self, _vm: &Vm) -> u32 {
         // The length getter steps are to return this's associated Document's document-tree child navigables's size.
-        self.associated_document().document_tree_child_navigables(vm).len() as u32
+        self.associated_document().child_count() as u32
     }
 
     // INTEROP: Browsers discard the navigables of a removed navigable container right away, while the spec only destroys
@@ -492,6 +492,9 @@ impl Window {
         let main_thread = unsafe { OnMainThreadByContract::new() };
         if dom_bindings::window_has_named_element(main_thread, self.associated_document().cell(), name) {
             return true;
+        }
+        if !self.associated_document().child_may_have_name(name) {
+            return false;
         }
         let children = self.associated_document().document_tree_child_navigables(vm);
         // OPTIMIZATION: Most documents have no child navigables, and so need no origin to compare theirs with.

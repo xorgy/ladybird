@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<body>
+<script>
+    // The list of a window's child navigables is kept between reads, so each change of the tree or of a frame has to show.
+    asyncTest(async done => {
+        const add = name => {
+            const frame = document.createElement("iframe");
+            frame.name = name;
+            document.body.append(frame);
+            return frame;
+        };
+        const names = () => Array.from({ length: window.length }, (_, index) => window[index].name).join(" ") + ` (${window.length}, ${window.length in window})`;
+        println(`none: ${names()}`);
+        const [a, b, c] = ["a", "b", "c"].map(add);
+        println(`three: ${names()}`);
+        document.body.prepend(b);
+        println(`b first: ${names()}`);
+        const kept = c.contentWindow;
+        if (document.body.moveBefore)
+            document.body.moveBefore(c, b);
+        println(`c moved to the front: ${names()}, the same window: ${window[0] === kept}`);
+        const host = document.createElement("div");
+        document.body.append(host);
+        host.attachShadow({ mode: "open" }).append(document.createElement("iframe"));
+        println(`one in a shadow tree: ${names()}`);
+        a.remove();
+        println(`a removed: ${names()}`);
+        b.contentWindow.name = "renamed";
+        println(`b renamed: ${names()}, by name: ${window.renamed === b.contentWindow}`);
+        document.body.replaceChildren();
+        println(`emptied: ${names()}, by name: ${window.renamed}`);
+        done();
+    });
+</script>

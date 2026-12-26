@@ -5001,6 +5001,18 @@ pub fn document_descendant_navigables(cx: impl OnMainThread, document: &NodeCell
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigables
+pub fn document_child_count(cx: impl OnMainThread, document: &NodeCell) -> usize {
+    super::document::child_count(node(cx, document))
+}
+
+pub fn document_child_at(cx: impl OnMainThread, document: &NodeCell, index: usize) -> Option<ForeignCellRoot> {
+    super::document::child_at(node(cx, document), index)
+}
+
+pub fn document_child_may_have_name(cx: impl OnMainThread, document: &NodeCell, name: &ak::Utf16FlyString) -> bool {
+    super::document::child_may_have_name(node(cx, document), name)
+}
+
 pub fn document_document_tree_child_navigables(cx: impl OnMainThread, document: &NodeCell) -> Vec<ForeignCellRoot> {
     super::document::document_tree_child_navigables(node(cx, document))
 }

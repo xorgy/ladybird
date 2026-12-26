@@ -1,0 +1,8 @@
+none:  (0, false)
+three: a b c (3, false)
+b first: b a c (3, false)
+c moved to the front: c b a (3, false), the same window: true
+one in a shadow tree: c b a (3, false)
+a removed: c b (2, false)
+b renamed: c renamed (2, false), by name: true
+emptied:  (0, false), by name: undefined

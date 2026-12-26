@@ -460,6 +460,10 @@ impl WindowProxy {
     /// The active WindowProxy of children[index], where children is the sorted document-tree child navigables of W's
     /// associated Document, if index is less than children's size.
     fn document_tree_child_navigable(self, vm: &Vm, index: u32) -> Option<Value> {
+        if let WindowOrRemoteWindow::Window(window) = self.window() {
+            let children = associated_document_of(&window).child_at(vm, index as usize);
+            return children.values().first().map(|child| self.active_window_proxy_value(vm, child.active_window_proxy()));
+        }
         self.document_tree_child_navigables(vm)
             .values()
             .get(index as usize)
@@ -469,6 +473,11 @@ impl WindowProxy {
     /// The active WindowProxy of the named object of W with the name P, if P is in W's document-tree child navigable
     /// target name property set.
     fn document_tree_child_navigable_target_named(self, vm: &Vm, name: &ak::Utf16FlyString) -> Option<Value> {
+        if let WindowOrRemoteWindow::Window(window) = self.window()
+            && !associated_document_of(&window).child_may_have_name(name)
+        {
+            return None;
+        }
         let children = self.document_tree_child_navigables(vm);
         document_tree_child_navigable_target_name_property_set(&children.values(), &self.window_origin())
             .get(name)
@@ -865,7 +874,10 @@ unsafe extern "C" fn own_property_keys(object: *mut JSObject, keys: *mut JSValue
     // 1. Let W be the value of the [[Window]] internal slot of this.
 
     // 2. Let maxProperties be W's associated Document's document-tree child navigables's size.
-    let max_properties = this.document_tree_child_navigables(vm).len();
+    let max_properties = match this.window() {
+        WindowOrRemoteWindow::Window(window) => associated_document_of(&window).child_count(),
+        WindowOrRemoteWindow::RemoteWindow(_) => this.document_tree_child_navigables(vm).len(),
+    };
 
     // 3. Let keys be the range 0 to maxProperties, exclusive.
     for index in 0..max_properties {

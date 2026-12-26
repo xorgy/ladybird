@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // Each name is read while no frame has it, which the window may remember, and again once a frame does.
+    asyncTest(async done => {
+        const missing = name => println(`${name} before: ${window[name] === undefined}, ${name in window}`);
+        const found = (name, frame) => println(`${name} after: ${window[name] === frame.contentWindow}, ${name in window}`);
+        const frame = attributes => {
+            const element = Object.assign(document.createElement("iframe"), attributes);
+            const loaded = new Promise(resolve => element.addEventListener("load", resolve, { once: true }));
+            document.body.appendChild(element);
+            return [element, loaded];
+        };
+
+        missing("inserted");
+        const [first, firstLoaded] = frame({ name: "inserted" });
+        found("inserted", first);
+        await firstLoaded;
+        found("inserted", first);
+
+        missing("renamedByScript");
+        first.contentWindow.name = "renamedByScript";
+        found("renamedByScript", first);
+        println(`inserted is gone: ${window.inserted === undefined}`);
+
+        missing("renamedByItself");
+        const [second, secondLoaded] = frame({ srcdoc: "<script>window.name = 'renamedByItself';<\/script>" });
+        await secondLoaded;
+        found("renamedByItself", second);
+
+        missing("keptAcrossNavigation");
+        const [third, thirdLoaded] = frame({ name: "keptAcrossNavigation", srcdoc: "one" });
+        await thirdLoaded;
+        const navigated = new Promise(resolve => third.addEventListener("load", resolve, { once: true }));
+        third.srcdoc = "two";
+        await navigated;
+        found("keptAcrossNavigation", third);
+
+        third.remove();
+        println(`removed: ${window.keptAcrossNavigation === undefined}, ${"keptAcrossNavigation" in window}`);
+
+        missing("element");
+        const div = document.createElement("div");
+        div.id = "element";
+        document.body.appendChild(div);
+        println(`element after: ${window.element === div}`);
+        println(`innerWidth of a named frame: ${typeof window.renamedByScript.innerWidth}`);
+        first.remove();
+        second.remove();
+        div.remove();
+        done();
+    });
+</script>
