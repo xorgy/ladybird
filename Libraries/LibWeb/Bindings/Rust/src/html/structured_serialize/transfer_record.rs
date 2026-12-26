@@ -11,13 +11,14 @@ use core::cell::RefCell;
 use core::ffi::c_void;
 
 use libjs_rust::api::{
-    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, NO_DESCRIPTOR, RawDescriptor, SharedStorePin,
-    Trace, Vm, into_raw_descriptor, lifeline_into_raw_descriptor,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, ExternalMemorySize, Gc, GcRefCell, NO_DESCRIPTOR,
+    RawDescriptor, SharedStorePin, Trace, Vm, into_raw_descriptor, lifeline_into_raw_descriptor,
 };
 
 use super::cpp::{OwnedSerializedTransferRecord, SerializedTransferRecord, SharedArrayBufferSideTable};
 use super::message_record::{MessageRecord, SharedMemory};
 use super::transfer_data_holder::TransferPayload;
+use crate::bindings::cpp_cell::vm_of_cell;
 use crate::file_api::blob::SharedBytes;
 use libipc_rust::wire::File;
 use libipc_rust::{DecodeError, Decoder, EncodeError, Encoder};
@@ -73,7 +74,23 @@ pub(crate) struct TransferRecord {
     pub(crate) data_holders: RefCell<Vec<TransferPayload>>,
 }
 
-static TRANSFER_RECORD_CLASS: EmbedderClass<TransferRecord> = EmbedderClass::new("SerializedTransferRecord");
+impl ExternalMemorySize for TransferRecord {
+    /// What was serialized or transferred, which belongs to nothing else until the record is deserialized. A record waits
+    /// for that for as long as the port it was sent to is not started.
+    fn external_memory_size(&self) -> usize {
+        let serialized = self.serialized.borrow().as_ref().map_or(0, |message| {
+            message.bytes.capacity() + message.shared_memory.iter().map(|memory| memory.size).sum::<usize>()
+        });
+        // NB: The payloads are borrowed while transferred objects are made of them, which can collect.
+        let transferred = self.data_holders.try_borrow().map_or(0, |data_holders| {
+            data_holders.iter().map(|holder| holder.bytes.capacity()).sum::<usize>()
+        });
+        serialized + transferred
+    }
+}
+
+static TRANSFER_RECORD_CLASS: EmbedderClass<TransferRecord> =
+    EmbedderClass::new_with_external_memory_size("SerializedTransferRecord");
 
 impl EmbedderValue for TransferRecord {
     const CLASS: &'static EmbedderClass<Self> = &TRANSFER_RECORD_CLASS;
@@ -193,7 +210,16 @@ impl Drop for PortMessage {
 }
 
 impl TransferRecord {
+    /// Takes what the record holds off what counts towards the next collection, before it is handed over or dropped.
+    fn uncount(record: TransferRecordRef) {
+        // SAFETY: The record is a live cell, which lives in the heap of its VM.
+        let vm = unsafe { vm_of_cell(record.as_ptr().cast()) };
+        vm.heap()
+            .did_free_patient_external_memory(record.external_memory_size());
+    }
+
     pub(crate) fn discard(record: TransferRecordRef) {
+        Self::uncount(record);
         record.serialized.replace(None);
         record.data_holders.borrow_mut().clear();
     }
@@ -203,13 +229,17 @@ impl TransferRecord {
         build: impl FnOnce(&DeferGc<'_>) -> MessageRecord,
         data_holders: Vec<TransferPayload>,
     ) -> TransferRecordRef {
-        TRANSFER_RECORD_CLASS.allocate(vm, |defer_gc| Self {
+        let record = TRANSFER_RECORD_CLASS.allocate(vm, |defer_gc| Self {
             serialized: GcRefCell::new(Some(build(defer_gc))),
             data_holders: RefCell::new(data_holders),
-        })
+        });
+        vm.heap()
+            .did_allocate_patient_external_memory(record.external_memory_size());
+        record
     }
 
     pub(crate) fn into_cpp(record: TransferRecordRef, vm: &Vm) -> OwnedSerializedTransferRecord {
+        Self::uncount(record);
         DeferGc::scope(vm, |_defer_gc| {
             let mut message = record.serialized.replace(None).expect("a record is handed over once");
             let side_table = SharedArrayBufferSideTable::into_raw(&message.shared_array_buffers);
@@ -260,6 +290,7 @@ impl TransferRecord {
     /// What of the record can leave the heap of the sender. The side table of same-agent SharedArrayBuffers stays behind,
     /// as the bytes name those by the id of their store too.
     pub(crate) fn into_port_message(record: TransferRecordRef, vm: &Vm) -> PortMessage {
+        Self::uncount(record);
         DeferGc::scope(vm, |_| {
             let mut message = record.serialized.replace(None).expect("a record is handed over once");
             PortMessage {

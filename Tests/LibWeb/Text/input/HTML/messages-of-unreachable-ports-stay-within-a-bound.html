@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    // The buffers that wait in a port nobody started count towards the next collection, and go with the port. This page
+    // allocates next to nothing else, and never asks for a collection.
+    promiseTest(async () => {
+        const size = 1024 * 1024;
+        const count = 150;
+        const weakPorts = [];
+        let most = 0;
+        for (let i = 0; i < count; i++) {
+            (() => {
+                const channel = new MessageChannel();
+                const buffer = new ArrayBuffer(size);
+                channel.port1.postMessage(buffer, [buffer]);
+                weakPorts.push(new WeakRef(channel.port2));
+            })();
+            await timeout(0);
+            most = Math.max(most, weakPorts.filter(weak => weak.deref()).length * size);
+        }
+        println(`at most 96 MiB of 150 MiB held: ${most <= 96 * 1024 * 1024 || `no, ${most}`}`);
+    });
+</script>

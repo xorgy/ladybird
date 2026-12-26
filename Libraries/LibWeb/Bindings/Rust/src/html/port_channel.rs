@@ -20,6 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use libipc_rust::TransportHandle;
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
 use libipc_rust::transport::Transport;
 
 use crate::html::structured_serialize::transfer_record::PortMessage;
@@ -61,6 +62,14 @@ fn lock(sides: &Mutex<Sides>) -> MutexGuard<'_, Sides> {
     sides.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Both ends travel, so neither gets a transport here: starting its IO can bind an end to this process.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn create_paired_handles() -> (TransportHandle, TransportHandle) {
+    let (local, remote) = std::os::unix::net::UnixStream::pair().expect("a transport pair can be created");
+    (TransportHandle(local.into()), TransportHandle(remote.into()))
+}
+
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
 fn create_paired_handles() -> (TransportHandle, TransportHandle) {
     let (local, remote) = Transport::create_paired().expect("a transport pair can be created");
     let local = local
