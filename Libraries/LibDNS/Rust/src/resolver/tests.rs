@@ -521,6 +521,160 @@ fn truncated_udp_response_is_retried_over_tcp() {
 }
 
 #[test]
+fn a_server_is_told_how_much_an_answer_over_udp_may_hold() {
+    let offered = |query: &[u8]| {
+        let query = Message::from_wire(query).unwrap();
+        query.additional_records.iter().find_map(|record| match &record.data {
+            RecordData::Opt(opt) => Some(opt.udp_payload_size),
+            _ => None,
+        })
+    };
+    let mut harness = Harness::udp();
+    let lookup = harness.lookup_with("example.com", &[ResourceType::A], LookupOptions::default());
+    let connection = harness.connects[0].connection;
+    harness.connected(connection);
+    let (_, query) = harness.take_writes().remove(0);
+    assert_eq!(offered(&query), Some(UDP_PAYLOAD_SIZE));
+
+    // A server that knows nothing of that says so, and gets the question again at once, and later ones, as it takes them.
+    let refusal = respond(&query, |response| {
+        response.header.options.set_response_code(ResponseCode::FORMAT_ERROR);
+        response.header.question_count = 0;
+        response.questions.clear();
+        response.answers.clear();
+    });
+    harness.receive(connection, &refusal);
+    let (_, query) = harness.take_writes().remove(0);
+    assert_eq!(offered(&query), None);
+    harness.receive(connection, &respond(&query, |_| {}));
+    assert!(harness.result(lookup).is_ok());
+    harness.lookup_with("example.org", &[ResourceType::A], LookupOptions::default());
+    let (_, query) = harness.take_writes().remove(0);
+    assert_eq!(offered(&query), None);
+}
+
+#[test]
+fn a_server_that_drops_queries_with_an_edns_record_is_asked_without_one() {
+    let mut harness = Harness::udp();
+    harness.lookup_with("example.com", &[ResourceType::A], LookupOptions::default());
+    let mut with_edns = Vec::new();
+    for attempt in 0..QUERY_MAX_ATTEMPTS {
+        harness.connected(harness.connects[attempt].connection);
+        let (_, query) = harness.take_writes().remove(0);
+        with_edns.push(!Message::from_wire(&query).unwrap().additional_records.is_empty());
+        harness.advance(QUERY_RETRY_INTERVAL);
+    }
+    assert_eq!(with_edns, [true, true, true, false, false]);
+}
+
+// The resolvers of an internet provider answer over UDP and drop TCP. A page of theguardian.com took 16 s to load for a
+// name with 30 addresses.
+#[test]
+fn a_truncated_answer_serves_once_the_server_takes_no_tcp_connection() {
+    for addresses in [1, 0] {
+        let mut harness = Harness::udp();
+        let lookup = harness.lookup_with("example.com", &[ResourceType::A], LookupOptions::default());
+        let udp = harness.connects[0].connection;
+        harness.connected(udp);
+        let (_, query) = harness.take_writes().remove(0);
+        let truncated = respond(&query, |response| {
+            response.header.options.set_is_truncated(true);
+            response.answers.truncate(addresses);
+        });
+        harness.receive(udp, &truncated);
+        assert_eq!(harness.connects[1].kind, ConnectKind::Tcp);
+        harness.advance(TCP_FALLBACK_CONNECT_TIMEOUT - Duration::from_millis(1));
+        assert!(harness.done.is_empty());
+        harness.advance(Duration::from_millis(1));
+        if addresses == 0 {
+            assert!(harness.result(lookup).is_err());
+        } else {
+            assert_eq!(harness.addresses(lookup), [IpAddr::V4(A_ADDRESS)]);
+        }
+    }
+}
+
+// Answers the question for the type that was written.
+fn answer_family(harness: &mut Harness, writes: &[(ConnectionId, Vec<u8>)], rtype: ResourceType) {
+    let (connection, query) = writes
+        .iter()
+        .find(|(_, query)| Message::from_wire(query).unwrap().questions[0].rtype == rtype)
+        .expect("a question for the type");
+    let response = respond(query, |response| {
+        response.answers.retain(|record| record.rtype == rtype)
+    });
+    harness.receive(*connection, &response);
+}
+
+#[test]
+fn a_lost_answer_for_one_address_family_does_not_hold_up_the_other() {
+    let mut harness = Harness::udp();
+    let lookup = harness.lookup("example.com");
+    harness.connected(harness.connects[0].connection);
+    let writes = harness.take_writes();
+    answer_family(&mut harness, &writes, ResourceType::A);
+    assert!(harness.done.is_empty());
+    assert_eq!(
+        harness.resolver.next_deadline(),
+        Some(harness.now + IPV6_RESOLUTION_DELAY)
+    );
+    harness.advance(IPV6_RESOLUTION_DELAY);
+    assert_eq!(harness.addresses(lookup), [IpAddr::V4(A_ADDRESS)]);
+
+    // Whoever asks meanwhile gets the same at once, and nothing is asked twice.
+    let joined = harness.lookup("example.com");
+    assert_eq!(harness.addresses(joined), [IpAddr::V4(A_ADDRESS)]);
+    assert!(harness.writes.is_empty());
+
+    // The other question is asked again, and what it brings is there for the lookups after it.
+    harness.advance(QUERY_RETRY_INTERVAL);
+    let writes = harness.take_writes();
+    assert_eq!(writes.len(), 1);
+    answer_family(&mut harness, &writes, ResourceType::AAAA);
+    let later = harness.lookup("example.com");
+    assert_eq!(harness.addresses(later).len(), 2);
+    assert!(harness.writes.is_empty());
+}
+
+#[test]
+fn ipv4_addresses_are_waited_for_where_ipv6_is_out_of_reach() {
+    for reachable in [true, false] {
+        let mut harness = Harness::udp();
+        harness.ipv6_reachable.set(reachable);
+        let lookup = harness.lookup("example.com");
+        harness.connected(harness.connects[0].connection);
+        let writes = harness.take_writes();
+        answer_family(&mut harness, &writes, ResourceType::AAAA);
+        harness.advance(IPV4_RESOLUTION_DELAY);
+        assert_eq!(harness.done.contains_key(&lookup), reachable);
+        if !reachable {
+            let writes = harness.take_writes();
+            answer_family(&mut harness, &writes, ResourceType::A);
+            assert_eq!(harness.addresses(lookup).len(), 2);
+        }
+    }
+}
+
+#[test]
+fn an_address_family_the_server_fails_on_leaves_the_addresses_of_the_other() {
+    let mut harness = Harness::udp();
+    let lookup = harness.lookup("example.com");
+    harness.connected(harness.connects[0].connection);
+    for (connection, query) in harness.take_writes() {
+        let response = respond(&query, |response| {
+            if response.questions[0].rtype == ResourceType::AAAA {
+                response.header.options.set_response_code(ResponseCode::SERVER_FAILURE);
+                response.answers.clear();
+            } else {
+                response.answers.truncate(1);
+            }
+        });
+        harness.receive(connection, &response);
+    }
+    assert_eq!(harness.addresses(lookup), [IpAddr::V4(A_ADDRESS)]);
+}
+
+#[test]
 fn truncated_response_over_a_stream_fails() {
     let mut harness = Harness::tls("9.9.9.9");
     let lookup = harness.lookup_with("example.com", &[ResourceType::A], LookupOptions::default());

@@ -37,6 +37,14 @@ const REPLACED_CONNECTION_DRAIN_TIME: Duration = Duration::from_secs(5);
 const MAX_CACHE_ENTRIES: usize = 4096;
 // How long connecting to the server may take, including looking up its name and any TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// How long the server may take to accept a TCP connection for an answer that was too large for UDP. Some servers drop
+// TCP and never refuse it. This leaves time for two more SYNs.
+const TCP_FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+// The largest answer that we tell a server it may send over UDP. No link in use splits up a datagram of this size.
+// Without it, a server cuts an answer off at 512 bytes, which about 25 IPv4 addresses take.
+const UDP_PAYLOAD_SIZE: u16 = 1232;
+// A server or a firewall that drops queries with an EDNS record gets the later attempts without one.
+const ATTEMPTS_WITH_EDNS: usize = 3;
 const IPV6_REACHABILITY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const SYSTEM_RESOLVER_SYNTHETIC_TTL_SECONDS: u32 = 60;
 // How long the system resolver may take to answer for a family, after which it counts as having failed. Its answer can
@@ -206,6 +214,10 @@ struct InFlightQuery {
     dnssec_ok: bool,
     // Set once a response came back truncated; the question is asked again over TCP from then on.
     over_tcp_fallback: bool,
+    // The truncated response, for when the server takes no TCP connection.
+    truncated_response: Option<Message>,
+    // Whether the question last went out with an EDNS record that only tells the server how much we take over UDP.
+    offered_udp_payload_size: bool,
     attempts: usize,
     waiters: Vec<QueryWaiter>,
     retry_at: Option<Instant>,
@@ -224,7 +236,60 @@ struct PendingLookup {
     validate: bool,
     // Each with when it arrived, which is when the lifetimes of its records start.
     responses: Vec<Option<(Message, Instant)>>,
+    // Why there is no response for a type, in a lookup for both address families, which one of them can answer alone.
+    failures: Vec<Option<Error>>,
     validations: Vec<Option<ValidationResult>>,
+    // Once one address family has addresses: until when the lookup waits for the other one.
+    grace_deadline: Option<Instant>,
+    // The waiters got the addresses of one family. The question for the other one is still out, for the cache.
+    went_ahead: bool,
+}
+
+impl PendingLookup {
+    fn is_for_both_address_families(&self) -> bool {
+        !self.validate
+            && self.desired_types.len() == 2
+            && self.desired_types.contains(&ResourceType::A)
+            && self.desired_types.contains(&ResourceType::AAAA)
+    }
+
+    fn is_outstanding(&self, index: usize) -> bool {
+        self.responses[index].is_none() && self.failures[index].is_none()
+    }
+
+    fn answers(&self, index: usize) -> Vec<ResourceRecord> {
+        let Some((response, _)) = &self.responses[index] else {
+            return Vec::new();
+        };
+        response.answers_to(&Question {
+            name: self.domain_name.clone(),
+            rtype: self.desired_types[index],
+            class: self.class,
+        })
+    }
+
+    fn has_addresses(&self, rtype: ResourceType) -> bool {
+        self.desired_types
+            .iter()
+            .position(|desired| *desired == rtype)
+            .is_some_and(|index| self.answers(index).iter().any(|record| record.rtype == rtype))
+    }
+
+    /// The addresses that have arrived so far, if there are any.
+    fn addresses_so_far(&self) -> Option<Arc<LookupResult>> {
+        if !self.has_addresses(ResourceType::A) && !self.has_addresses(ResourceType::AAAA) {
+            return None;
+        }
+        let mut entry = CacheEntry::new(self.domain_name.clone());
+        for (index, response) in self.responses.iter().enumerate() {
+            if let Some((_, received_at)) = response {
+                for record in self.answers(index) {
+                    entry.add_record(record, *received_at);
+                }
+            }
+        }
+        Some(entry.snapshot())
+    }
 }
 
 // Validating one response of a lookup. Validation never waits: when it needs a DS or DNSKEY RRset it does not have yet,
@@ -286,6 +351,8 @@ struct PendingSystemResolution {
 pub struct Resolver {
     server: Option<ServerConfig>,
     // Where the server is, and which of those addresses to connect to next.
+    // The server answered a query with an EDNS record as one that it could not read.
+    server_knows_no_edns: bool,
     server_addresses: Vec<SocketAddr>,
     next_server_address: usize,
     links: Vec<Link>,
@@ -325,6 +392,7 @@ impl Resolver {
     pub fn new(is_ipv6_globally_reachable: Box<dyn FnMut() -> bool>, random: Box<dyn FnMut() -> Option<u16>>) -> Self {
         Self {
             server: None,
+            server_knows_no_edns: false,
             server_addresses: Vec::new(),
             next_server_address: 0,
             links: Vec::new(),
@@ -394,7 +462,11 @@ impl Resolver {
             .values()
             .flat_map(|state| [state.grace_deadline, Some(state.give_up_at)])
             .flatten();
-        links.chain(retries).chain(system).min()
+        let lookups = self
+            .pending_lookups
+            .values()
+            .filter_map(|pending| pending.grace_deadline);
+        links.chain(retries).chain(system).chain(lookups).min()
     }
 
     /// Without a server, every name goes to the system resolver.
@@ -415,6 +487,7 @@ impl Resolver {
             return;
         }
         self.server = server;
+        self.server_knows_no_edns = false;
         self.server_addresses.clear();
         self.next_server_address = 0;
         self.reset_connection(now);
@@ -645,6 +718,11 @@ impl Resolver {
         }
 
         if let Some(pending) = self.pending_lookups.get_mut(&key) {
+            if pending.went_ahead
+                && let Some(result) = pending.addresses_so_far()
+            {
+                return self.settle_lookup_waiter(waiter, Ok(result), now);
+            }
             pending.waiters.push(waiter);
             return;
         }
@@ -659,7 +737,10 @@ impl Resolver {
                 desired_types: desired_types.to_vec(),
                 validate: options.validate_dnssec_locally,
                 responses: vec![None; desired_types.len()],
+                failures: vec![None; desired_types.len()],
                 validations: vec![None; desired_types.len()],
+                grace_deadline: None,
+                went_ahead: false,
             },
         );
         for (index, rtype) in desired_types.iter().enumerate() {
@@ -693,13 +774,34 @@ impl Resolver {
         let Some(pending) = self.pending_lookups.get_mut(key) else {
             return;
         };
-        let message = match result {
-            Ok(message) => message,
-            Err(error) => return self.settle_pending_lookup(key, Err(error), now),
-        };
-        pending.responses[index] = Some((message, now));
-        if pending.responses.iter().any(Option::is_none) {
-            return;
+        if pending.is_for_both_address_families() {
+            // What goes wrong for one address family leaves the addresses of the other one as good as they are.
+            match result.and_then(|message| {
+                if looked_the_name_up(&message) {
+                    Ok(message)
+                } else {
+                    Err(Error::new(SERVER_RETURNED_AN_ERROR))
+                }
+            }) {
+                Ok(message) => pending.responses[index] = Some((message, now)),
+                Err(error) => pending.failures[index] = Some(error),
+            }
+            if (0..pending.desired_types.len()).any(|index| pending.is_outstanding(index)) {
+                return self.wait_briefly_for_other_address_family(key, now);
+            }
+            if let Some(error) = pending.failures.iter().flatten().next().cloned() {
+                let result = pending.addresses_so_far().ok_or(error);
+                return self.settle_pending_lookup(key, result, now);
+            }
+        } else {
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => return self.settle_pending_lookup(key, Err(error), now),
+            };
+            pending.responses[index] = Some((message, now));
+            if pending.responses.iter().any(Option::is_none) {
+                return;
+            }
         }
 
         if pending.validate {
@@ -734,6 +836,37 @@ impl Resolver {
 
         let result = self.finish_lookup(key, now);
         self.settle_pending_lookup(key, result, now);
+    }
+
+    // One answer of two has arrived. The other one can take seconds, as when it or its question got lost, or not come.
+    fn wait_briefly_for_other_address_family(&mut self, key: &str, now: Instant) {
+        // NB: Only IPv4 addresses are of use to a host that cannot reach the IPv6 internet, so those are waited for.
+        let ipv6_is_reachable = self.ipv6_globally_reachable(now);
+        let Some(pending) = self.pending_lookups.get_mut(key) else {
+            return;
+        };
+        if pending.went_ahead || pending.grace_deadline.is_some() {
+            return;
+        }
+        if pending.has_addresses(ResourceType::A) {
+            pending.grace_deadline = Some(now + IPV6_RESOLUTION_DELAY);
+        } else if ipv6_is_reachable && pending.has_addresses(ResourceType::AAAA) {
+            pending.grace_deadline = Some(now + IPV4_RESOLUTION_DELAY);
+        }
+    }
+
+    fn go_ahead_with_one_address_family(&mut self, key: &str, now: Instant) {
+        let Some(pending) = self.pending_lookups.get_mut(key) else {
+            return;
+        };
+        pending.grace_deadline = None;
+        let Some(result) = pending.addresses_so_far() else {
+            return;
+        };
+        pending.went_ahead = true;
+        for waiter in std::mem::take(&mut pending.waiters) {
+            self.settle_lookup_waiter(waiter, Ok(result.clone()), now);
+        }
     }
 
     fn run_validation(&mut self, id: u64, now: Instant) {
@@ -848,8 +981,7 @@ impl Resolver {
                 rtype: *rtype,
                 class: pending.class,
             };
-            let rcode = response.header.options.response_code();
-            if rcode != ResponseCode::NO_ERROR && rcode != ResponseCode::NAME_ERROR {
+            if !looked_the_name_up(&response) {
                 return Err(Error::new(SERVER_RETURNED_AN_ERROR));
             }
             let answers = response.answers_to(&question);
@@ -1252,6 +1384,8 @@ impl Resolver {
                 },
                 dnssec_ok,
                 over_tcp_fallback: false,
+                truncated_response: None,
+                offered_udp_payload_size: false,
                 attempts: 0,
                 waiters: vec![waiter],
                 retry_at: None,
@@ -1282,15 +1416,26 @@ impl Resolver {
         options.set_op_code(OpCode::QUERY);
         message.questions.push(query.question.clone());
 
-        if query.dnssec_ok {
-            options.set_checking_disabled(true);
-            options.set_authenticated_data(true);
+        query.offered_udp_payload_size = !query.dnssec_ok
+            && !query.over_tcp_fallback
+            && query.attempts <= ATTEMPTS_WITH_EDNS
+            && !self.server_knows_no_edns
+            && self
+                .server
+                .as_ref()
+                .is_some_and(|server| server.transport == ServerTransport::Udp);
+        if query.dnssec_ok || query.offered_udp_payload_size {
             message.header.additional_count = 1;
             let mut opt = Opt {
-                udp_payload_size: 4096,
+                udp_payload_size: UDP_PAYLOAD_SIZE,
                 ..Opt::default()
             };
-            opt.set_dnssec_ok(true);
+            if query.dnssec_ok {
+                options.set_checking_disabled(true);
+                options.set_authenticated_data(true);
+                opt.udp_payload_size = 4096;
+                opt.set_dnssec_ok(true);
+            }
             message.additional_records.push(ResourceRecord {
                 name: DomainName::root(),
                 rtype: ResourceType::OPT,
@@ -1408,7 +1553,14 @@ impl Resolver {
             id,
             role,
             kind,
-            connection: Connection::new(transport_kind, now, CONNECT_TIMEOUT),
+            connection: Connection::new(
+                transport_kind,
+                now,
+                match role {
+                    LinkRole::Primary => CONNECT_TIMEOUT,
+                    LinkRole::TcpFallback => TCP_FALLBACK_CONNECT_TIMEOUT,
+                },
+            ),
             connected: false,
             last_received: None,
             answered: false,
@@ -1569,6 +1721,16 @@ impl Resolver {
         self.close_drained_links(now);
 
         let due: Vec<String> = self
+            .pending_lookups
+            .iter()
+            .filter(|(_, pending)| pending.grace_deadline.is_some_and(|at| at <= now))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            self.go_ahead_with_one_address_family(&key, now);
+        }
+
+        let due: Vec<String> = self
             .system_resolutions
             .iter()
             .filter(|(_, state)| state.grace_deadline.is_some_and(|at| at <= now))
@@ -1710,7 +1872,23 @@ impl Resolver {
             .collect();
         let error = Error::from(error);
         for key in stranded {
-            self.settle_query(&key, Err(error.clone()), now);
+            // RFC 2181, 9. The TC (truncated) header bit.
+            // When a DNS client receives a reply with TC set, it should ignore that response, and query again, using a
+            // mechanism, such as a TCP connection, that will permit larger replies.
+            // AD-HOC: A server that takes no TCP connection has nothing better to give than the addresses it did send.
+            let truncated_response = self
+                .in_flight
+                .get_mut(&key)
+                .and_then(|query| query.truncated_response.take())
+                .filter(|response| {
+                    let question = &response.questions[0];
+                    looked_the_name_up(response)
+                        && response
+                            .answers_to(question)
+                            .iter()
+                            .any(|record| record.rtype == question.rtype)
+                });
+            self.settle_query(&key, truncated_response.ok_or(error.clone()), now);
         }
     }
 
@@ -1747,6 +1925,19 @@ impl Resolver {
             return;
         }
 
+        // RFC 6891, 7. Transport Considerations
+        // Responders that choose not to implement the protocol extensions defined in this document MUST respond with a
+        // return code (RCODE) of FORMERR to messages containing an OPT RR in the additional section.
+        // NB: Such a response may leave the question out.
+        let response_code = message.header.options.response_code();
+        if query.offered_udp_payload_size
+            && (response_code == ResponseCode::FORMAT_ERROR || response_code == ResponseCode::NOT_IMPLEMENTED)
+        {
+            query.attempts = 0;
+            self.server_knows_no_edns = true;
+            return self.retry_query(&key, now);
+        }
+
         // The response has to echo our question; anything else is not an answer to it.
         let Some(question) = message.questions.first() else {
             return;
@@ -1767,12 +1958,19 @@ impl Resolver {
                 return self.settle_query(&key, Err(Error::new("DNS response was truncated")), now);
             }
             query.over_tcp_fallback = true;
+            query.truncated_response = Some(message);
             query.attempts = 0;
             return self.retry_query(&key, now);
         }
 
         self.settle_query(&key, Ok(message), now);
     }
+}
+
+// Whether the server looked the name up, be it to find that there is none.
+fn looked_the_name_up(response: &Message) -> bool {
+    let response_code = response.header.options.response_code();
+    response_code == ResponseCode::NO_ERROR || response_code == ResponseCode::NAME_ERROR
 }
 
 pub fn is_link_local_name(name: &str) -> bool {
