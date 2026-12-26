@@ -78,6 +78,14 @@ ImmutableBytes ImmutableBytes::slice(size_t offset, size_t length) const
     return slice;
 }
 
+bool ImmutableBytes::append_if_adjacent(ImmutableBytes const& other)
+{
+    if (!m_impl || m_impl != other.m_impl || m_offset + m_length != other.m_offset)
+        return false;
+    m_length += other.m_length;
+    return true;
+}
+
 ImmutableBytes::ImmutableBytes(NonnullRefPtr<Impl> impl)
     : m_impl(move(impl))
     , m_length(m_impl->bytes().size())

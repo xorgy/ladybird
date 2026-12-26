@@ -68,6 +68,22 @@ TEST_CASE(slice_views_the_same_storage)
     EXPECT(bytes.slice(4, 0).is_empty());
 }
 
+TEST_CASE(adjacent_slices_of_one_storage_join)
+{
+    auto bytes = MUST(Core::ImmutableBytes::copy("0123456789"sv.bytes()));
+
+    auto joined = bytes.slice(1, 3);
+    EXPECT(joined.append_if_adjacent(bytes.slice(4, 2)));
+    EXPECT_EQ(joined.bytes(), "12345"sv.bytes());
+    EXPECT_EQ(joined.bytes().data(), bytes.bytes().data() + 1);
+
+    // Neither a gap, nor an overlap, nor another storage joins.
+    EXPECT(!joined.append_if_adjacent(bytes.slice(7, 2)));
+    EXPECT(!joined.append_if_adjacent(bytes.slice(5, 2)));
+    EXPECT(!joined.append_if_adjacent(MUST(Core::ImmutableBytes::copy("6"sv.bytes()))));
+    EXPECT_EQ(joined.bytes(), "12345"sv.bytes());
+}
+
 TEST_CASE(a_slice_past_the_end_of_its_view_dies)
 {
     auto bytes = MUST(Core::ImmutableBytes::copy("0123456789"sv.bytes()));

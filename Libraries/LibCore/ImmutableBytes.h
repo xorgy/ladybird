@@ -48,6 +48,9 @@ public:
     // A view of part of the same storage, which it keeps alive.
     [[nodiscard]] ImmutableBytes slice(size_t offset, size_t length) const;
 
+    // Grows this by the bytes of the other, if they come right after it in the same storage.
+    [[nodiscard]] bool append_if_adjacent(ImmutableBytes const&);
+
 private:
     class Impl final : public AtomicRefCounted<Impl> {
     public:
