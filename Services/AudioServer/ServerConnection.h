@@ -53,7 +53,7 @@ private:
     virtual void declare_session(u64 session_id, PlaybackGroupId group) override;
     virtual void rebind_session(u64 session_id, PlaybackGroupId group) override;
     virtual void destroy_session(u64 session_id) override;
-    virtual void create_stream(u64 stream_id, u64 session_id, IPC::Reply<Optional<SampleSpecification>, u32> reply) override;
+    virtual void create_stream(u64 stream_id, u64 session_id, u32 target_latency_ms, IPC::Reply<Optional<SampleSpecification>, u32> reply) override;
     virtual void destroy_stream(u64 stream_id) override;
     virtual void attach_stream_ring(u64 stream_id, SharedAudioFrameRing ring) override;
     virtual void resume_stream(u64 stream_id, IPC::Reply<> reply) override;
@@ -72,6 +72,7 @@ private:
     struct StreamState {
         MixerClientId mixer_client_id { 0 };
         u64 session_id { 0 };
+        u32 target_latency_ms { 0 };
         Optional<IPC::Reply<Optional<SampleSpecification>, u32>> creation_reply;
         bool has_ring { false };
         // Requests that the client sent before hearing of the loss are answered as though they were carried out.

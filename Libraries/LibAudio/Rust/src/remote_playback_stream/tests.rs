@@ -273,6 +273,121 @@ fn pump_dates_each_buffer_by_what_the_ring_still_holds() {
 }
 
 #[test]
+fn a_resumed_stream_has_started_once_the_device_has_played_from_it() {
+    let source = Source::new();
+    let fixture = RemoteFixture::create();
+    let stream = fixture.create_stream(OutputState::Suspended, &source);
+    assert!(stream.has_started());
+    for _ in 0..2 {
+        let requests = source.requests.load(Ordering::SeqCst);
+        stream.resume(ignore_completion());
+        assert!(fixture.pump_until(|| source.requests.load(Ordering::SeqCst) > requests
+            && fixture.server_fixture.device_is_playing()));
+        // The pump looks often meanwhile, as the device says nothing when it starts.
+        assert!(!stream.has_started());
+        assert_eq!(stream.pump_period(), STARTING_PUMP_PERIOD.min(stream.pump_period));
+        // At the pace of a device, as one that runs ahead of the pump finds nothing to play.
+        assert!(fixture.pump_until(|| {
+            let _ = fixture.server_fixture.render(480);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            stream.has_started()
+        }));
+        assert_eq!(stream.pump_period(), stream.pump_period);
+        let (discarded, completion) = completion_flag();
+        stream.discard_buffer_and_suspend(completion);
+        assert!(fixture.pump_until(|| is_set(&discarded)));
+    }
+}
+
+// Whoever gave all it had before the device started is asked once more, or it would never hear of the start: also when the
+// sound was over before the pump looked.
+#[test]
+fn a_short_sound_tells_of_its_start() {
+    for renders_it_whole in [false, true] {
+        let source = Source::new();
+        let fixture = RemoteFixture::create();
+        let stream = fixture.create_stream(OutputState::Suspended, &source);
+        stream.resume(ignore_completion());
+        assert!(fixture.pump_until(
+            || source.requests.load(Ordering::SeqCst) > 0 && fixture.server_fixture.device_is_playing()
+        ));
+        source.starved.store(true, Ordering::SeqCst);
+        // A request is counted before its sound is in the ring, and this device renders only here.
+        assert!(fixture.pump_until(|| {
+            let locker = stream.mutex.lock().unwrap();
+            locker.ring.as_ref().is_some_and(|ring| ring.frames_written() > 0)
+        }));
+        if renders_it_whole {
+            for _ in 0..20 {
+                let _ = fixture.server_fixture.render(480);
+            }
+        } else {
+            let _ = fixture.server_fixture.render(480);
+        }
+        assert!(fixture.pump_until(|| stream.has_started()));
+        let requests = source.requests.load(Ordering::SeqCst);
+        assert!(requests >= 2 || fixture.pump_until(|| source.requests.load(Ordering::SeqCst) >= 2));
+        // And then no more.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let requests = source.requests.load(Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(source.requests.load(Ordering::SeqCst), requests);
+    }
+}
+
+// As a device does that asks before the first sound is there, and goes on asking.
+#[test]
+fn a_device_that_never_rests_tells_of_the_start() {
+    let source = Source::new();
+    let fixture = RemoteFixture::create();
+    let stream = fixture.create_stream(OutputState::Suspended, &source);
+    stream.resume(ignore_completion());
+    assert!(fixture.render_until(|| source.requests.load(Ordering::SeqCst) > 0));
+    source.starved.store(true, Ordering::SeqCst);
+    assert!(fixture.render_until(|| stream.has_started()));
+}
+
+// The pump comes back empty before the device has started, and nothing but itself wakes it afterwards.
+#[test]
+fn a_sound_shorter_than_the_ring_tells_of_a_late_start() {
+    const FRAMES: usize = 480;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let fixture = RemoteFixture::create();
+    let created = Arc::new(Mutex::new(None));
+    fixture.client().create_stream(
+        OutputState::Suspended,
+        RemoteFixture::TARGET_LATENCY_MS,
+        fixture.session.clone(),
+        Box::new({
+            let requests = requests.clone();
+            move |buffer: &mut [f32], _| {
+                if requests.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return 0;
+                }
+                assert!(buffer.len() > FRAMES * CHANNEL_COUNT);
+                buffer[..FRAMES * CHANNEL_COUNT].fill(1.0);
+                FRAMES * CHANNEL_COUNT
+            }
+        }),
+        Box::new({
+            let created = created.clone();
+            move |stream| *created.lock().unwrap() = Some(stream)
+        }),
+    );
+    assert!(fixture.pump_until(|| created.lock().unwrap().is_some()));
+    let stream = created.lock().unwrap().take().unwrap().ok().unwrap();
+    stream.resume(ignore_completion());
+    assert!(fixture.pump_until(|| requests.load(Ordering::SeqCst) == 2 && fixture.server_fixture.device_is_playing()));
+    // Whatever else woke the pump for the resume is over.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!stream.has_started());
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let _ = fixture.server_fixture.render(FRAMES);
+    assert!(fixture.pump_until_with_timeout(|| requests.load(Ordering::SeqCst) == 3, Duration::from_seconds(2)));
+    assert!(stream.has_started());
+}
+
+#[test]
 fn resume_after_a_drain_plays_again() {
     let source = Source::new();
     let fixture = RemoteFixture::create();
@@ -467,6 +582,7 @@ fn naming_an_undeclared_session_disconnects_the_client() {
             client.post(server_messages::CreateStream {
                 stream_id: 1,
                 session_id: UNDECLARED_SESSION_ID,
+                target_latency_ms: 100,
             });
         },
         |client| {

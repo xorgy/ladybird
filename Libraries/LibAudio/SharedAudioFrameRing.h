@@ -110,6 +110,11 @@ public:
     // Consumer only.
     // Adds this ring's next frames, scaled by gain, into `mix` and returns how many frames it added.
     size_t pop_mixing_into(Span<float> mix, float gain);
+    // The same, but the frames stay in the ring.
+    size_t mix_next_into(Span<float> mix, float gain) const;
+    // How many of this ring's next frames come before the first that reaches the magnitude, scaled by gain. The first
+    // `frames_to_skip` are known not to.
+    Optional<size_t> frames_before_magnitude(float magnitude, float gain, size_t frames_to_skip) const;
     struct CapturedFrames {
         size_t frame_count { 0 };
         MonotonicTime captured_at;

@@ -60,9 +60,10 @@ impl State {
         sample_specification: SampleSpecification,
         initial_output_state: OutputState,
         target_latency_ms: u32,
+        period_ms: u32,
     ) -> Self {
         let period_frames =
-            (i64::from(sample_specification.sample_rate()).saturating_mul(i64::from(PERIOD_MS)) / 1000).max(1);
+            (i64::from(sample_specification.sample_rate()).saturating_mul(i64::from(period_ms)) / 1000).max(1);
         let target_lookahead_frames = period_frames
             .max(i64::from(sample_specification.sample_rate()).saturating_mul(i64::from(target_latency_ms)) / 1000);
         Self {
@@ -316,6 +317,10 @@ impl State {
                 let locked = &mut *locker;
                 if Self::is_advancing_while_locked(locked) {
                     self.reanchor_while_locked(locked, MonotonicTime::now());
+                    // These frames play from when the callback was told, however long it took.
+                    if locked.anchor_frames_played == locked.frames_written {
+                        locked.anchor_time = data_request.buffer_starts_playing_at;
+                    }
                     locked.frames_written = locked
                         .frames_written
                         .saturating_add(i64::try_from(written_frames).unwrap_or(i64::MAX));
@@ -387,10 +392,29 @@ impl NullPlaybackStream {
         target_latency_ms: u32,
         data_request_callback: AudioDataRequestCallback,
     ) -> Arc<dyn PlaybackStream> {
+        Self::create_with_period(
+            sample_specification,
+            initial_output_state,
+            target_latency_ms,
+            PERIOD_MS,
+            data_request_callback,
+        )
+    }
+
+    // The longer the period, the less often anything wakes. The position is computed from the clock whenever somebody
+    // asks for it, so it is as precise with any period.
+    pub fn create_with_period(
+        sample_specification: SampleSpecification,
+        initial_output_state: OutputState,
+        target_latency_ms: u32,
+        period_ms: u32,
+        data_request_callback: AudioDataRequestCallback,
+    ) -> Arc<dyn PlaybackStream> {
         let state = Arc::new(State::new(
             sample_specification,
             initial_output_state,
             target_latency_ms,
+            period_ms,
         ));
         state.start(data_request_callback);
         Arc::new(NullPlaybackStream { state })
@@ -410,6 +434,10 @@ impl PlaybackStream for NullPlaybackStream {
 
     fn name(&self) -> String {
         "Null".into()
+    }
+
+    fn plays_to_a_device(&self) -> bool {
+        false
     }
 
     fn resume(&self, completion: PlaybackStreamRequestCompletion) {

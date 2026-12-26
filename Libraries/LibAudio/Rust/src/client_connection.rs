@@ -78,7 +78,8 @@ struct PumpState {
     requests: Vec<QueuedRequest>,
     pump_should_exit: bool,
     pump_woken: bool,
-    pump_period: Duration,
+    #[cfg(test)]
+    pump_rounds: u64,
 }
 
 struct Pump {
@@ -157,7 +158,8 @@ impl ClientConnection {
                     requests: Vec::new(),
                     pump_should_exit: false,
                     pump_woken: false,
-                    pump_period: Duration::from_milliseconds(25),
+                    #[cfg(test)]
+                    pump_rounds: 0,
                 }),
                 condition: Condvar::new(),
             });
@@ -275,9 +277,13 @@ impl ClientConnection {
             stream_id
         };
         let client = Arc::downgrade(self);
-        let result = self
-            .connection
-            .call(messages::CreateStream { stream_id, session_id }, move |response| {
+        let result = self.connection.call(
+            messages::CreateStream {
+                stream_id,
+                session_id,
+                target_latency_ms,
+            },
+            move |response| {
                 let (Some(client), Ok(response)) = (client.upgrade(), response) else {
                     return completion(Err(Error::from_string_literal(
                         "Audio server connection died before the stream was created",
@@ -300,12 +306,6 @@ impl ClientConnection {
                 if target_latency_ms > device_latency_ms.wrapping_add(MINIMUM_RING_LATENCY_MS) {
                     ring_latency_ms = target_latency_ms.wrapping_sub(device_latency_ms);
                 }
-                {
-                    let mut pump_state = client.pump.mutex.lock().unwrap();
-                    pump_state.pump_period = pump_state
-                        .pump_period
-                        .min(Duration::from_milliseconds(i64::from((ring_latency_ms / 4).max(1))));
-                }
                 let stream = RemotePlaybackStream::create(
                     &client,
                     stream_id,
@@ -316,7 +316,8 @@ impl ClientConnection {
                     callback,
                 );
                 completion(Ok(stream));
-            });
+            },
+        );
         if let Err(unsent) = result {
             unsent.fail();
         }
@@ -464,17 +465,24 @@ fn pump_thread_main(pump: &Pump, control_loop: &EventLoopHandle) {
     while !locker.pump_should_exit {
         streams.extend(locker.streams.iter().filter_map(|(_, stream)| stream.upgrade()));
         locker.pump_woken = false;
+        #[cfg(test)]
+        {
+            locker.pump_rounds += 1;
+        }
 
         if streams.is_empty() && locker.requests.is_empty() {
             locker = pump.condition.wait(locker).unwrap();
             continue;
         }
 
-        let period = locker.pump_period;
         drop(locker);
         apply_queued_requests(pump, control_loop);
+        // The shortest period of those that play.
+        let mut period: Option<Duration> = None;
         for stream in &streams {
-            stream.fill(&mut scratch);
+            if stream.fill(&mut scratch) {
+                period = Some(period.map_or(stream.pump_period(), |period| period.min(stream.pump_period())));
+            }
             // A request that came during the callback applies before the next stream is asked for data.
             apply_queued_requests(pump, control_loop);
         }
@@ -482,9 +490,15 @@ fn pump_thread_main(pump: &Pump, control_loop: &EventLoopHandle) {
         streams.clear();
         locker = pump.mutex.lock().unwrap();
 
-        if !locker.pump_woken && !locker.pump_should_exit {
-            locker = pump.condition.wait_timeout(locker, period.to_std_duration()).unwrap().0;
+        if locker.pump_woken || locker.pump_should_exit {
+            continue;
         }
+        // Whatever gives another stream something to do wakes the pump.
+        locker = if let Some(period) = period {
+            pump.condition.wait_timeout(locker, period.to_std_duration()).unwrap().0
+        } else {
+            pump.condition.wait(locker).unwrap()
+        };
     }
     drop(locker);
     // The requests that are left are for streams that are gone, and still have to complete.

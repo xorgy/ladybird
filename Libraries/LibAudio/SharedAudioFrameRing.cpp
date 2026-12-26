@@ -140,6 +140,11 @@ SharedAudioFrameRing::CapturedFrames SharedAudioFrameRing::try_pop_captured(Span
 
 size_t SharedAudioFrameRing::pop_mixing_into(Span<float> mix, float gain)
 {
+    return discard(mix_next_into(mix, gain));
+}
+
+size_t SharedAudioFrameRing::mix_next_into(Span<float> mix, float gain) const
+{
     auto channel_count = m_channel_count;
     auto frame_capacity = m_frame_capacity;
     VERIFY(mix.size() % channel_count == 0);
@@ -162,9 +167,21 @@ size_t SharedAudioFrameRing::pop_mixing_into(Span<float> mix, float gain)
         if (++ring_index == sample_capacity)
             ring_index = 0;
     }
-
-    m_header->head.store(head + frames_to_read, AK::MemoryOrder::memory_order_release);
     return frames_to_read;
+}
+
+Optional<size_t> SharedAudioFrameRing::frames_before_magnitude(float magnitude, float gain, size_t frames_to_skip) const
+{
+    auto frame_count = frames_available();
+    auto head = m_header->head.load(AK::MemoryOrder::memory_order_relaxed);
+    for (auto frame = frames_to_skip; frame < frame_count; ++frame) {
+        auto samples = m_samples.slice(((head + frame) & (m_frame_capacity - 1)) * m_channel_count, m_channel_count);
+        for (size_t channel = 0; channel < m_channel_count; ++channel) {
+            if (auto sample = samples[channel]; isfinite(sample) && fabsf(sample * gain) >= magnitude)
+                return frame;
+        }
+    }
+    return {};
 }
 
 size_t SharedAudioFrameRing::discard(size_t maximum_frame_count)

@@ -11,6 +11,7 @@ use crate::output_session::OutputSession;
 use crate::sample_specification::SampleSpecification;
 use ak::error::{Error, ErrorOr};
 use ak::time::MonotonicTime;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +43,17 @@ pub trait PlaybackStream: Send + Sync {
     fn sample_specification(&self) -> SampleSpecification;
     // Describes where the stream plays, for people diagnosing playback.
     fn name(&self) -> String;
+    // Whether the stream can be heard, rather than stand in for a device that is not there.
+    fn plays_to_a_device(&self) -> bool {
+        true
+    }
+
+    // Whether the output has played anything since it was last resumed. Until then nobody knows how long the device takes
+    // to start, so the times that the data callback is told are guesses, which no clock should run by. May be called by
+    // the data callback.
+    fn has_started(&self) -> bool {
+        true
+    }
 
     // Resume playback from the suspended state, requesting new data for audio buffers as soon as possible.
     fn resume(&self, completion: PlaybackStreamRequestCompletion);
@@ -81,7 +93,12 @@ fn fall_back_to_null(
     shared_callback: &SharedDataRequestCallback,
     completion: PlaybackStreamCreationCompletion,
 ) {
-    ak::warnln!("Failed to create playback stream: {error}; falling back to null output");
+    // Whoever wants to be heard tries again from time to time.
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+    let failures = FAILURES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if failures.is_power_of_two() {
+        ak::warnln!("Failed to create playback stream: {error}; falling back to null output (failure {failures})");
+    }
     completion(Ok(NullPlaybackStream::create(
         initial_output_state,
         target_latency_ms,

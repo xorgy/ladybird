@@ -6,6 +6,7 @@
 
 #include <AK/Vector.h>
 #include <AudioServer/PlaybackStreamMixer.h>
+#include <LibAudio/NullPlaybackStream.h>
 #include <LibCore/EventLoop.h>
 #include <LibTest/TestCase.h>
 #include <Tests/LibAudio/FakeDeviceStream.h>
@@ -62,11 +63,11 @@ struct MixerFixture {
     }
 
     // The client side of a ring, registered with the mixer under `id`.
-    Audio::SharedAudioFrameRing add_client(Audio::MixerClientId id, float gain = 1.0f, Optional<Audio::PlaybackGroupId> group = AUTHORIZED_GROUP)
+    Audio::SharedAudioFrameRing add_client(Audio::MixerClientId id, float gain = 1.0f, Optional<Audio::PlaybackGroupId> group = AUTHORIZED_GROUP, u32 target_latency_ms = 120)
     {
         auto producer = MUST(Audio::SharedAudioFrameRing::create(SAMPLE_RATE, CHANNEL_COUNT, 1024));
         auto consumer = MUST(Audio::SharedAudioFrameRing::create(producer.buffer()));
-        mixer->add_client(id, move(consumer), gain, group);
+        mixer->add_client(id, move(consumer), gain, group, target_latency_ms);
         return producer;
     }
 
@@ -317,13 +318,71 @@ TEST_CASE(device_plays_only_while_a_client_is_active)
     EXPECT(fixture.device->is_playing());
     fixture.mixer->discard_client(1);
     EXPECT(!fixture.device->is_playing());
-    EXPECT_EQ(fixture.device->drain_count, 1u);
+    // What the device still held is not to be heard after the discard.
+    EXPECT_EQ(fixture.device->discard_count, 1u);
+    EXPECT_EQ(fixture.device->drain_count, 0u);
     EXPECT_EQ(fixture.mixer->active_client_count(), 0u);
 
     // Resuming again reopens.
     fixture.mixer->resume_client(1);
     EXPECT(fixture.device->is_playing());
     EXPECT_EQ(fixture.device->resume_count, 2u);
+}
+
+TEST_CASE(the_end_of_a_stream_is_played_out_and_not_discarded)
+{
+    MixerFixture fixture;
+    auto client = fixture.add_client(1);
+    EXPECT_EQ(client.try_push(constant_frames(16, 1.0f)), 16u);
+    fixture.mixer->resume_client(1);
+    bool drained = false;
+    fixture.mixer->drain_client(1, [&] { drained = true; });
+    (void)fixture.device->render(32);
+    EXPECT(fixture.pump_until([&] { return drained; }));
+    EXPECT(!fixture.device->is_playing());
+    EXPECT_EQ(fixture.device->drain_count, 1u);
+    EXPECT_EQ(fixture.device->discard_count, 0u);
+}
+
+TEST_CASE(a_discard_leaves_the_sound_of_other_clients_alone)
+{
+    MixerFixture fixture;
+    auto paused = fixture.add_client(1);
+    auto ending = fixture.add_client(2);
+    fixture.mixer->resume_client(1);
+    fixture.mixer->resume_client(2);
+    fixture.mixer->discard_client(1);
+    EXPECT(fixture.device->is_playing());
+    EXPECT_EQ(fixture.device->discard_count, 0u);
+
+    // A discard while the end of another plays lets that one play out.
+    EXPECT_EQ(ending.try_push(constant_frames(16, 1.0f)), 16u);
+    bool drained = false;
+    fixture.mixer->drain_client(2, [&] { drained = true; });
+    fixture.mixer->resume_client(1);
+    fixture.mixer->discard_client(1);
+    fixture.expect_render_of(16, 1.0f);
+    EXPECT(fixture.pump_until([&] { return drained; }));
+    EXPECT_EQ(fixture.device->drain_count, 1u);
+    EXPECT_EQ(fixture.device->discard_count, 0u);
+}
+
+TEST_CASE(the_device_hears_the_shortest_latency_of_the_active_clients)
+{
+    MixerFixture fixture;
+    auto film = fixture.add_client(1, 1.0f, AUTHORIZED_GROUP, 120);
+    auto game = fixture.add_client(2, 1.0f, AUTHORIZED_GROUP, 20);
+    // A client that does not play asks for nothing.
+    fixture.mixer->resume_client(1);
+    EXPECT_EQ(fixture.device->target_latency_ms, 120u);
+    fixture.mixer->resume_client(2);
+    EXPECT_EQ(fixture.device->target_latency_ms, 20u);
+    fixture.mixer->discard_client(2);
+    EXPECT_EQ(fixture.device->target_latency_ms, 120u);
+    fixture.mixer->resume_client(2);
+    EXPECT_EQ(fixture.device->target_latency_ms, 20u);
+    fixture.mixer->remove_client(2);
+    EXPECT_EQ(fixture.device->target_latency_ms, 120u);
 }
 
 TEST_CASE(drain_completes_once_the_ring_has_played_out)
@@ -472,6 +531,57 @@ TEST_CASE(gain_changes_apply_to_the_next_callback)
     auto output = fixture.device->render(64);
     for (auto sample : output)
         EXPECT_EQ(sample, 0.25f);
+}
+
+TEST_CASE(the_device_is_told_of_another_gain_for_the_only_sound_it_holds)
+{
+    using SourceGain = Audio::PlaybackStream::SourceGain;
+    MixerFixture fixture;
+    auto film = fixture.add_client(1, 0.5f);
+    auto click = fixture.add_client(2, 1.0f, OTHER_GROUP);
+    fixture.mixer->set_group_authorization(OTHER_GROUP, Audio::PlaybackGroupAuthorization::Authorized);
+    fixture.mixer->resume_client(1);
+    fixture.mixer->resume_client(2);
+    auto& device = *fixture.device;
+    auto change = [&](SourceGain expected, auto&& what) {
+        device.queued_gains.clear();
+        what();
+        EXPECT_EQ(device.queued_gains.size(), 1u);
+        if (!device.queued_gains.is_empty())
+            EXPECT(device.queued_gains.last() == expected);
+    };
+
+    // The samples have the gain, and the device knows whose and which.
+    film.try_push(constant_frames(512, 1.0f));
+    fixture.expect_render_of(16, 0.5f);
+    EXPECT(device.buffer_gain == SourceGain { 1, 0.5f });
+    change({ 1, 0.25f }, [&] { fixture.mixer->set_client_gain(1, 0.25f); });
+    // Once, and not for one that nobody hears.
+    device.queued_gains.clear();
+    fixture.mixer->set_client_gain(1, 0.25f);
+    fixture.mixer->set_client_gain(2, 0.5f);
+    EXPECT(device.queued_gains.is_empty());
+    fixture.expect_render_of(16, 0.25f);
+    EXPECT(device.buffer_gain == SourceGain { 1, 0.25f });
+
+    // A mute is one as well, and what is still held comes back with the unmute.
+    change({ 1, 0.0f }, [&] { fixture.mixer->set_group_mute_state(AUTHORIZED_GROUP, Audio::PlaybackGroupMuteState::Muted); });
+    fixture.expect_render_of(16, 0.0f);
+    EXPECT(!device.buffer_gain.has_value());
+    change({ 1, 0.25f }, [&] { fixture.mixer->set_group_mute_state(AUTHORIZED_GROUP, Audio::PlaybackGroupMuteState::Unmuted); });
+
+    // Two sounds in one buffer cannot be told apart any more.
+    click.try_push(constant_frames(16, 0.5f));
+    fixture.expect_render_of(16, 0.5f);
+    EXPECT(!device.buffer_gain.has_value());
+    device.queued_gains.clear();
+    fixture.mixer->set_client_gain(1, 1.0f);
+    EXPECT(device.queued_gains.is_empty());
+
+    // The other has ended.
+    fixture.expect_render_of(16, 1.0f);
+    EXPECT(device.buffer_gain == SourceGain { 1, 1.0f });
+    change({ 1, 0.0f }, [&] { fixture.mixer->set_group_authorization(AUTHORIZED_GROUP, Audio::PlaybackGroupAuthorization::Unauthorized); });
 }
 
 TEST_CASE(the_mix_is_clipped_to_what_devices_play)
@@ -800,21 +910,20 @@ TEST_CASE(the_device_takes_over_with_the_first_audible_mix)
     fixture.mixer->resume_client(1);
     EXPECT(!fixture.device->is_playing());
 
-    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
-    // The silent stream takes nothing more once the mix is the device's.
+    // The silent stream takes nothing that is heard.
+    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 0u);
     EXPECT_EQ(client.try_push(constant_frames(16, 0.25f)), 16u);
     EXPECT_EQ(fixture.silent_stream->render_what_is_written(16), 0u);
-    EXPECT_EQ(client.frames_free(), 1024u - 16u);
-    // The client's time holds at what was taken until the device plays it.
+    EXPECT_EQ(client.frames_free(), 1024u - 48u);
+    // The client's time holds until the device plays it.
     auto anchor = client.consumption_anchor().value();
-    EXPECT_EQ(anchor.frames_consumed, 32u);
+    EXPECT_EQ(anchor.frames_consumed, 0u);
     EXPECT(!anchor.playing);
 
     fixture.pump();
     EXPECT(fixture.device->is_playing());
     EXPECT(!fixture.silent_stream->is_playing());
 
-    // The device first plays what the silent stream took, and then goes on from there.
     auto output = fixture.device->render(64);
     for (size_t i = 0; i < output.size(); ++i) {
         auto frame = i / CHANNEL_COUNT;
@@ -827,13 +936,332 @@ TEST_CASE(the_device_takes_over_with_the_first_audible_mix)
     EXPECT(!fixture.silent_stream->is_playing());
 }
 
+static Vector<float> numbered_frames(size_t first, size_t frame_count)
+{
+    Vector<float> samples;
+    for (size_t frame = first; frame < first + frame_count; ++frame) {
+        for (size_t channel = 0; channel < CHANNEL_COUNT; ++channel)
+            samples.append(static_cast<float>(frame + 1) / 1024);
+    }
+    return samples;
+}
+
+TEST_CASE(clocks_run_on_evenly_while_the_device_stands_still)
+{
+    auto frames = [](i64 count) { return AK::Duration::from_time_units(count, 1, SAMPLE_RATE); };
+    auto start = MonotonicTime::now() + AK::Duration::from_seconds(10);
+    MixerFixture fixture { Audio::AUDIBILITY_SMOOTHING, NEVER_RELEASED };
+    auto client = fixture.add_client(1);
+    EXPECT_EQ(client.try_push(numbered_frames(0, 960)), 960u);
+    fixture.mixer->resume_client(1);
+    (void)fixture.silent_stream->render_heard_at(96, start);
+    fixture.pump();
+    (void)fixture.device->render_heard_at(480, start);
+    EXPECT(fixture.device->is_playing());
+    EXPECT(!fixture.silent_stream->is_playing());
+
+    // The silent stream takes the mix at once. The device stays started, or it could not go on.
+    fixture.device->stall_output();
+    EXPECT(fixture.silent_stream->is_playing());
+    EXPECT(fixture.device->is_playing());
+    EXPECT_EQ(fixture.device->discard_count + fixture.device->drain_count, 0u);
+
+    // It begins 96 frames after what the device was given last: those are passed over, and the clock knows no gap.
+    EXPECT_EQ(fixture.silent_stream->render_heard_at(96, start + frames(480 + 96)).size(), 96u * CHANNEL_COUNT);
+    auto anchor = client.consumption_anchor().value();
+    EXPECT_EQ(anchor.frames_consumed, 480u + 96u + 96u);
+    EXPECT(anchor.playing);
+    EXPECT_EQ(anchor.played_at_ns, (start + frames(480 + 96 + 96)).nanoseconds());
+    // An audible mix does not start a device that has not gone on.
+    fixture.pump();
+    EXPECT(fixture.silent_stream->is_playing());
+
+    // The device goes on with a buffer that begins 48 frames before the silent stream's end.
+    auto output = fixture.device->render_heard_at(96, start + frames(480 + 96 + 96 - 48));
+    for (size_t i = 0; i < output.size(); ++i) {
+        auto frame = i / CHANNEL_COUNT;
+        EXPECT_EQ(output[i], frame < 48 ? 0.0f : static_cast<float>(672 + frame - 48 + 1) / 1024);
+    }
+    anchor = client.consumption_anchor().value();
+    EXPECT_EQ(anchor.frames_consumed, 720u);
+    EXPECT(anchor.playing);
+    EXPECT_EQ(anchor.played_at_ns, (start + frames(720)).nanoseconds());
+    fixture.pump();
+    EXPECT(fixture.device->is_playing());
+    EXPECT(!fixture.silent_stream->is_playing());
+    EXPECT_EQ(fixture.device->resume_count, 1u);
+}
+
+// Frames that are not heard, and then numbered ones: each frame's sound says which it is.
+static Vector<float> frames_with_sound_from(size_t first_heard_frame, size_t frame_count)
+{
+    auto samples = numbered_frames(0, frame_count);
+    samples.span().trim(first_heard_frame * CHANNEL_COUNT).fill(0.0f);
+    return samples;
+}
+
+struct SwitchFixture : MixerFixture {
+    SwitchFixture(size_t first_heard_frame, AK::Duration silence_before_releasing_device = NEVER_RELEASED)
+        : MixerFixture(Audio::AUDIBILITY_SMOOTHING, silence_before_releasing_device)
+        , client(add_client(1))
+    {
+        EXPECT_EQ(client.try_push(frames_with_sound_from(first_heard_frame, 960)), 960u);
+        mixer->resume_client(1);
+    }
+
+    static AK::Duration frames(i64 count) { return AK::Duration::from_time_units(count, 1, SAMPLE_RATE); }
+
+    size_t play_silently(size_t from, size_t count)
+    {
+        auto written = silent_stream->render_heard_at(count, start + frames(from)).size() / CHANNEL_COUNT;
+        pump();
+        return written;
+    }
+
+    // Each frame is heard at its time, but for so many as the clock has held.
+    void expect_on_the_device(size_t from, size_t count, size_t first_heard_frame, size_t held = 0)
+    {
+        auto output = device->render_heard_at(count, start + frames(from));
+        for (size_t i = 0; i < count; ++i) {
+            auto frame = from + i - held;
+            EXPECT_EQ(output[i * CHANNEL_COUNT], from + i < first_heard_frame + held ? 0.0f : static_cast<float>(frame + 1) / 1024);
+        }
+        expect_clock(from + count - held, from + count);
+        pump();
+    }
+
+    // The client's frame `frame` is played at the time of frame `at`.
+    void expect_clock(size_t frame, size_t at, bool playing = true)
+    {
+        auto anchor = client.consumption_anchor().value();
+        EXPECT_EQ(anchor.frames_consumed, frame);
+        EXPECT_EQ(anchor.played_at_ns, (start + frames(at)).nanoseconds());
+        EXPECT_EQ(anchor.playing != 0, playing);
+    }
+
+    MonotonicTime start { MonotonicTime::now() + AK::Duration::from_seconds(10) };
+    Audio::SharedAudioFrameRing client;
+};
+
+TEST_CASE(the_device_is_started_ahead_of_the_sound_and_the_clock_runs_on_evenly)
+{
+    // The device begins before, with, and after what the silent stream took last.
+    for (size_t device_starts_at : { 96, 192, 240 }) {
+        SwitchFixture fixture { 480 };
+        EXPECT_EQ(fixture.play_silently(0, 96), 96u);
+        EXPECT(fixture.device->is_playing());
+        EXPECT(fixture.silent_stream->is_playing());
+        EXPECT_EQ(fixture.play_silently(96, 96), 96u);
+        fixture.expect_clock(192, 192);
+
+        for (auto from = device_starts_at; from < 768; from += 96) {
+            if (from + 96 > 192)
+                fixture.expect_on_the_device(from, 96, 480);
+            else
+                (void)fixture.device->render_heard_at(96, fixture.start + SwitchFixture::frames(from));
+        }
+        EXPECT(!fixture.silent_stream->is_playing());
+        EXPECT(fixture.device->is_playing());
+        EXPECT_EQ(fixture.device->resume_count, 1u);
+    }
+}
+
+TEST_CASE(the_clock_holds_for_a_device_that_is_later_than_the_sound)
+{
+    SwitchFixture fixture { 200 };
+    EXPECT_EQ(fixture.play_silently(0, 96), 96u);
+    EXPECT_EQ(fixture.play_silently(96, 96), 96u);
+    // The next buffer is heard, so that nobody takes it, and the clock stands at its beginning.
+    EXPECT_EQ(fixture.play_silently(192, 96), 0u);
+    fixture.expect_clock(192, 192, false);
+    EXPECT(!fixture.silent_stream->is_playing());
+
+    // Eight frames before the sound are passed over, and no other.
+    fixture.expect_on_the_device(288, 96, 200, 88);
+    fixture.expect_on_the_device(384, 96, 200, 88);
+}
+
+TEST_CASE(the_device_may_still_be_in_time_for_a_sound_that_the_silent_stream_left)
+{
+    SwitchFixture fixture { 200 };
+    EXPECT_EQ(fixture.play_silently(0, 96), 96u);
+    EXPECT_EQ(fixture.play_silently(96, 96), 96u);
+    EXPECT_EQ(fixture.play_silently(192, 96), 0u);
+    fixture.expect_on_the_device(144, 96, 200);
+    fixture.expect_on_the_device(240, 96, 200);
+}
+
+TEST_CASE(the_clock_runs_on_evenly_when_the_device_is_released)
+{
+    SwitchFixture fixture { 0, SwitchFixture::frames(96) };
+    fixture.client.discard_all();
+    EXPECT_EQ(fixture.client.try_push(constant_frames(96, 0.5f)), 96u);
+    EXPECT_EQ(fixture.client.try_push(constant_frames(480, 0.0f)), 480u);
+    EXPECT_EQ(fixture.play_silently(0, 96), 0u);
+    (void)fixture.device->render_heard_at(96, fixture.start);
+    (void)fixture.device->render_heard_at(192, fixture.start + SwitchFixture::frames(96));
+    fixture.pump();
+    EXPECT(fixture.silent_stream->is_playing());
+    auto consumed = fixture.client.consumption_anchor().value().frames_consumed;
+    // The silent stream begins with what the device plays still.
+    EXPECT_EQ(fixture.play_silently(192, 192), 192u);
+    fixture.expect_clock(consumed + 96, 384);
+}
+
+TEST_CASE(a_device_that_never_starts_does_not_hold_the_clock_for_good)
+{
+    SwitchFixture fixture { 48 };
+    EXPECT_EQ(fixture.play_silently(0, 96), 0u);
+    EXPECT(fixture.device->is_playing());
+    fixture.device->stall_output();
+    EXPECT(fixture.silent_stream->is_playing());
+    EXPECT(fixture.device->is_playing());
+    // It goes on where the clock stood.
+    EXPECT_EQ(fixture.play_silently(480, 96), 96u);
+    fixture.expect_clock(144, 576);
+    EXPECT_EQ(fixture.play_silently(576, 96), 96u);
+    fixture.expect_clock(240, 672);
+    fixture.expect_on_the_device(720, 96, 48, 432);
+}
+
+// The clock of a client against the wall clock, from silence through the start of the device into the sound. The silent
+// stream is the true one, and the device keeps the wall clock's time too, once it has taken this long to start.
+static void expect_the_wall_clock_across_the_start(AK::Duration device_starts_after, AK::Duration most_held)
+{
+    static constexpr size_t FIRST_HEARD_FRAME = 48000;
+    static constexpr size_t FRAMES_AHEAD = 19200;
+    static constexpr size_t PERIOD = 480;
+    Core::EventLoop loop;
+    RefPtr<FakeDeviceStream> device;
+    auto mixer = Audio::PlaybackStreamMixer::create(
+        loop, 40, [&](Audio::OutputState state, u32, Audio::PlaybackStream::AudioDataRequestCallback callback) {
+            device = make_ref_counted<FakeDeviceStream>(state, move(callback));
+            auto promise = Audio::PlaybackStream::CreatePromise::construct();
+            promise->resolve(*device);
+            return promise; },
+        Audio::AUDIBILITY_SMOOTHING, [](Audio::SampleSpecification const& specification, Audio::PlaybackStream::AudioDataRequestCallback callback) -> NonnullRefPtr<Audio::PlaybackStream> { return Audio::NullPlaybackStream::create(specification, Audio::OutputState::Suspended, 40, move(callback)); },
+        AK::Duration::from_seconds(10));
+    mixer->set_group_authorization(AUTHORIZED_GROUP, Audio::PlaybackGroupAuthorization::Authorized);
+    auto client = MUST(Audio::SharedAudioFrameRing::create(SAMPLE_RATE, CHANNEL_COUNT, 32768));
+    mixer->add_client(1, MUST(Audio::SharedAudioFrameRing::create(client.buffer())), 1.0f, AUTHORIZED_GROUP, 120);
+    mixer->resume_client(1);
+
+    size_t pushed = 0;
+    size_t heard = 0;
+    i64 plays_at_ns = 0;
+    double before = 0;
+    double least = 0;
+    double most = 0;
+    bool has_before = false;
+    auto const start = MonotonicTime::now();
+    while (MonotonicTime::now() - start < AK::Duration::from_milliseconds(2000)) {
+        loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+        while (client.frames_free() >= 32768 - FRAMES_AHEAD + PERIOD) {
+            Vector<float> samples;
+            for (size_t i = 0; i < PERIOD * CHANNEL_COUNT; ++i) {
+                auto frame = pushed + i / CHANNEL_COUNT;
+                samples.append(frame < FIRST_HEARD_FRAME ? 0.0f : static_cast<float>(frame - FIRST_HEARD_FRAME + 4096) / 262144);
+            }
+            pushed += client.try_push(samples);
+        }
+        auto now_ns = MonotonicTime::now().nanoseconds();
+        if (!device->is_playing())
+            plays_at_ns = 0;
+        else if (plays_at_ns == 0)
+            plays_at_ns = now_ns + device_starts_after.to_nanoseconds();
+        else if (now_ns >= plays_at_ns - 20'000'000) {
+            auto output = device->render_heard_at(PERIOD, start + AK::Duration::from_nanoseconds(plays_at_ns - start.nanoseconds()));
+            for (size_t i = 0; i < output.size(); i += CHANNEL_COUNT) {
+                if (output[i] != 0 || heard != 0)
+                    EXPECT_EQ(output[i], static_cast<float>(heard++ + 4096) / 262144);
+            }
+            plays_at_ns += 10'000'000;
+        }
+
+        if (auto anchor = client.consumption_anchor(); anchor.has_value()) {
+            now_ns = MonotonicTime::now().nanoseconds();
+            auto played_ms = static_cast<double>(anchor->frames_consumed) / 48;
+            auto since_ms = static_cast<double>(now_ns - anchor->played_at_ns) / 1e6;
+            if (since_ms < 0 || anchor->playing)
+                played_ms += since_ms;
+            auto off = played_ms - static_cast<double>(now_ns - start.nanoseconds()) / 1e6;
+            if (!has_before && now_ns - start.nanoseconds() > 300'000'000) {
+                before = off;
+                has_before = true;
+            }
+            if (has_before) {
+                least = min(least, off - before);
+                most = max(most, off - before);
+            }
+        }
+        MUST(Core::System::sleep_ms(1));
+    }
+    outln("The device starts after {} ms: the clock is {:.3} to {:.3} ms off, {} frames heard", device_starts_after.to_milliseconds(), least, most, heard);
+    EXPECT(heard > 24000);
+    EXPECT(most < 1);
+    EXPECT(least > -1 - static_cast<double>(most_held.to_milliseconds()));
+}
+
+TEST_CASE(the_clock_keeps_to_the_wall_clock_across_the_start_of_the_device)
+{
+    for (i64 device_starts_after : { 5, 150, 330 })
+        expect_the_wall_clock_across_the_start(AK::Duration::from_milliseconds(device_starts_after), {});
+    // Later than the sound, which is known 400 ms ahead at most.
+    expect_the_wall_clock_across_the_start(AK::Duration::from_milliseconds(500), AK::Duration::from_milliseconds(150));
+}
+
+TEST_CASE(a_pause_while_the_device_is_awaited_is_not_missed_time)
+{
+    for (bool clock_holds : { false, true }) {
+        SwitchFixture fixture { 300 };
+        EXPECT_EQ(fixture.play_silently(0, 192), 192u);
+        if (clock_holds)
+            EXPECT_EQ(fixture.play_silently(192, 192), 0u);
+        EXPECT(fixture.device->is_playing());
+        fixture.mixer->discard_client(1);
+        fixture.pump();
+        EXPECT(!fixture.device->is_playing());
+
+        EXPECT_EQ(fixture.client.try_push(frames_with_sound_from(300, 960)), 960u);
+        fixture.mixer->resume_client(1);
+        fixture.pump();
+        EXPECT_EQ(fixture.play_silently(4992, 96), 96u);
+        fixture.expect_clock(960 + 96, 4992 + 96);
+        EXPECT(fixture.device->is_playing());
+    }
+}
+
+TEST_CASE(a_buffer_that_was_played_whole_leaves_the_clients_alone)
+{
+    auto frames = [](i64 count) { return AK::Duration::from_time_units(count, 1, SAMPLE_RATE); };
+    auto start = MonotonicTime::now() + AK::Duration::from_seconds(10);
+    MixerFixture fixture { Audio::AUDIBILITY_SMOOTHING, NEVER_RELEASED };
+    auto client = fixture.add_client(1);
+    EXPECT_EQ(client.try_push(numbered_frames(0, 960)), 960u);
+    fixture.mixer->resume_client(1);
+    (void)fixture.silent_stream->render_heard_at(96, start);
+    fixture.pump();
+    (void)fixture.device->render_heard_at(96, start);
+    fixture.device->stall_output();
+    (void)fixture.silent_stream->render_heard_at(480, start + frames(96));
+
+    for (auto sample : fixture.device->render_heard_at(96, start + frames(192)))
+        EXPECT_EQ(sample, 0.0f);
+    auto anchor = client.consumption_anchor().value();
+    EXPECT_EQ(anchor.frames_consumed, 576u);
+    EXPECT(anchor.playing);
+    auto output = fixture.device->render_heard_at(480, start + frames(288));
+    EXPECT_EQ(output[(288 - 1) * CHANNEL_COUNT], 0.0f);
+    EXPECT_EQ(output[288 * CHANNEL_COUNT], 577.0f / 1024);
+}
+
 TEST_CASE(the_device_is_released_once_the_mix_has_been_silent_for_long_enough)
 {
     MixerFixture fixture { Audio::AUDIBILITY_SMOOTHING, AK::Duration::zero() };
     auto client = fixture.add_client(1);
     EXPECT_EQ(client.try_push(constant_frames(32, 0.5f)), 32u);
     fixture.mixer->resume_client(1);
-    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
+    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 0u);
     fixture.pump();
     EXPECT(fixture.device->is_playing());
 
@@ -847,13 +1275,15 @@ TEST_CASE(the_device_is_released_once_the_mix_has_been_silent_for_long_enough)
     EXPECT(fixture.silent_stream->is_playing());
     EXPECT_EQ(fixture.mixer->active_client_count(), 1u);
 
-    // Sound brings the device back.
+    // Sound brings the device back, once what it had has been played.
+    auto later = MonotonicTime::now() + AK::Duration::from_seconds(1);
     EXPECT_EQ(client.try_push(constant_frames(32, 0.5f)), 32u);
-    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
+    EXPECT_EQ(fixture.silent_stream->render_heard_at(32, later).size(), 0u);
     fixture.pump();
     EXPECT(fixture.device->is_playing());
     EXPECT(!fixture.silent_stream->is_playing());
-    fixture.expect_render_of(32, 0.5f);
+    for (auto sample : fixture.device->render_heard_at(32, later))
+        EXPECT_EQ(sample, 0.5f);
 }
 
 TEST_CASE(a_device_that_fails_to_resume_leaves_the_mix_to_the_silent_stream)
@@ -863,7 +1293,7 @@ TEST_CASE(a_device_that_fails_to_resume_leaves_the_mix_to_the_silent_stream)
     auto client = fixture.add_client(1);
     EXPECT_EQ(client.try_push(constant_frames(32, 0.5f)), 32u);
     fixture.mixer->resume_client(1);
-    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
+    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 0u);
     EXPECT(fixture.pump_until([&] { return fixture.silent_stream->is_playing() && fixture.device->resume_count == 1; }));
     EXPECT(fixture.pump_until([&] { return fixture.silent_stream->resume_count == 2; }));
     EXPECT(!fixture.device->is_playing());
@@ -872,7 +1302,7 @@ TEST_CASE(a_device_that_fails_to_resume_leaves_the_mix_to_the_silent_stream)
     EXPECT_EQ(client.try_push(constant_frames(32, 0.5f)), 32u);
     EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
     fixture.pump();
-    EXPECT_EQ(client.frames_free(), 1024u);
+    EXPECT_EQ(client.frames_free(), 1024u - 32u);
     EXPECT_EQ(fixture.device->resume_count, 1u);
 
     // It is tried again the next time playback starts.
@@ -880,13 +1310,13 @@ TEST_CASE(a_device_that_fails_to_resume_leaves_the_mix_to_the_silent_stream)
     fixture.device->fails_to_resume = false;
     fixture.mixer->resume_client(1);
     EXPECT_EQ(client.try_push(constant_frames(32, 0.5f)), 32u);
-    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
+    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 0u);
     fixture.pump();
     EXPECT(fixture.device->is_playing());
     fixture.expect_render_of(32, 0.5f);
 }
 
-TEST_CASE(a_sound_the_silent_stream_took_whole_is_drained_once_the_device_has_played_it)
+TEST_CASE(a_sound_that_waits_for_the_device_is_drained_once_the_device_has_played_it)
 {
     MixerFixture fixture { Audio::AUDIBILITY_SMOOTHING, NEVER_RELEASED };
     auto client = fixture.add_client(1);
@@ -895,7 +1325,7 @@ TEST_CASE(a_sound_the_silent_stream_took_whole_is_drained_once_the_device_has_pl
     bool drained = false;
     fixture.mixer->drain_client(1, [&] { drained = true; });
 
-    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
+    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 0u);
     fixture.pump();
     EXPECT(fixture.device->is_playing());
     EXPECT(!drained);
@@ -918,7 +1348,7 @@ TEST_CASE(playback_that_was_heard_before_does_not_resume_on_the_device)
     auto client = fixture.add_client(1);
     EXPECT_EQ(client.try_push(constant_frames(32, 0.5f)), 32u);
     fixture.mixer->resume_client(1);
-    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 32u);
+    EXPECT_EQ(fixture.silent_stream->render_what_is_written(32), 0u);
     fixture.pump();
     fixture.expect_render_of(32, 0.5f);
 

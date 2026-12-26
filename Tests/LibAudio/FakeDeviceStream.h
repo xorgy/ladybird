@@ -60,6 +60,7 @@ public:
 
     void notify_data_available() override { }
 
+    void set_on_output_stalled(Function<void()> on_output_stalled) override { m_on_output_stalled = move(on_output_stalled); }
     void set_on_output_lost(Function<void()> on_output_lost) override { m_on_output_lost = move(on_output_lost); }
 
     NonnullRefPtr<Core::ThreadedPromise<void>> set_volume(double) override
@@ -69,6 +70,11 @@ public:
         return promise;
     }
 
+    void set_target_latency(u32 milliseconds) override { target_latency_ms = milliseconds; }
+
+    void set_buffer_gain(Optional<SourceGain> gain) override { buffer_gain = gain; }
+    void set_queued_gain(SourceGain gain) override { queued_gains.append(gain); }
+
     bool is_playing() const { return m_playing; }
 
     // The device goes away, the way a PulseAudio stream does when its daemon restarts.
@@ -76,6 +82,13 @@ public:
     {
         if (auto lost = move(m_on_output_lost))
             lost();
+    }
+
+    // The device takes nothing for a while, until the next render.
+    void stall_output()
+    {
+        if (m_on_output_stalled)
+            m_on_output_stalled();
     }
 
     // One device callback worth of output.
@@ -111,6 +124,10 @@ public:
     size_t resume_count { 0 };
     size_t drain_count { 0 };
     size_t discard_count { 0 };
+    u32 target_latency_ms { 0 };
+    // Of the buffer rendered last, and what was said of those before it since.
+    Optional<SourceGain> buffer_gain;
+    Vector<SourceGain> queued_gains;
     // What the device claims to hold ahead of the next render.
     AK::Duration latency;
 
@@ -118,4 +135,5 @@ private:
     bool m_playing { false };
     AudioDataRequestCallback m_callback;
     Function<void()> m_on_output_lost;
+    Function<void()> m_on_output_stalled;
 };

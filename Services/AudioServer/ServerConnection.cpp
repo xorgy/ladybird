@@ -143,7 +143,7 @@ void ServerConnection::move_streams_of_session_to(u64 session_id, Optional<Playb
     }
 }
 
-void ServerConnection::create_stream(u64 stream_id, u64 session_id, IPC::Reply<Optional<SampleSpecification>, u32> reply)
+void ServerConnection::create_stream(u64 stream_id, u64 session_id, u32 target_latency_ms, IPC::Reply<Optional<SampleSpecification>, u32> reply)
 {
     if (m_streams.contains(stream_id)) {
         did_misbehave("create_stream: stream ID already exists");
@@ -154,7 +154,7 @@ void ServerConnection::create_stream(u64 stream_id, u64 session_id, IPC::Reply<O
         return;
     }
     auto mixer_client_id = s_next_mixer_client_id++;
-    m_streams.set(stream_id, StreamState { .mixer_client_id = mixer_client_id, .session_id = session_id, .creation_reply = move(reply) });
+    m_streams.set(stream_id, StreamState { .mixer_client_id = mixer_client_id, .session_id = session_id, .target_latency_ms = target_latency_ms, .creation_reply = move(reply) });
 
     m_mixer->when_device_ready([weak_self = make_weak_ptr<ServerConnection>(), stream_id, mixer_client_id](ErrorOr<SampleSpecification> const& specification) {
         // The client may have given up on the stream while the device was opening.
@@ -198,7 +198,7 @@ void ServerConnection::attach_stream_ring(u64 stream_id, SharedAudioFrameRing ri
         return;
     }
     stream->has_ring = true;
-    m_mixer->add_client(stream->mixer_client_id, move(ring), stream->volume, m_session_groups.get(stream->session_id));
+    m_mixer->add_client(stream->mixer_client_id, move(ring), stream->volume, m_session_groups.get(stream->session_id), stream->target_latency_ms);
 }
 
 void ServerConnection::resume_stream(u64 stream_id, IPC::Reply<> reply)

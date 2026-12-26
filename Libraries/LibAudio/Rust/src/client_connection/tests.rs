@@ -5,6 +5,7 @@
  */
 
 use super::*;
+use crate::playback_stream::PlaybackStream;
 use libcore_rust::test_support::{ManuallyPumpedEventLoop, TEST_TIME_LIMIT};
 use libipc_rust::{DispatchStatus, Encoder, MessageHeader, RequestError};
 
@@ -211,4 +212,118 @@ fn a_reply_for_another_stream_operation_ends_the_connection_and_completes_the_re
     );
     assert!(*completed.lock().unwrap());
     assert!(!scripted.client.connection.is_open());
+}
+
+// Nothing but a request can give a suspended stream something to do, so the pump must not look after it.
+#[test]
+fn the_pump_rests_while_no_stream_plays() {
+    let scripted = ScriptedServer::create();
+    let created_stream = Arc::new(Mutex::new(None));
+    let stream_id = scripted.client.control.lock().unwrap().next_stream_id;
+    scripted.client.create_stream(
+        OutputState::Suspended,
+        100,
+        scripted.session.clone(),
+        Box::new(|_, _| 0),
+        Box::new({
+            let created_stream = created_stream.clone();
+            move |stream| *created_stream.lock().unwrap() = Some(stream.ok().unwrap())
+        }),
+    );
+    send(
+        &scripted.server,
+        stream_id,
+        messages::CreateStreamResponse {
+            sample_specification: Some(crate::sample_specification::SampleSpecification::new(
+                48_000,
+                crate::channel_map::ChannelMap::stereo(),
+            )),
+            device_latency_ms: 0,
+        },
+    );
+    assert!(
+        scripted
+            .event_loop
+            .pump_until(|| created_stream.lock().unwrap().is_some(), TEST_TIME_LIMIT)
+    );
+
+    let rounds = || scripted.client.pump.mutex.lock().unwrap().pump_rounds;
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let rounds_before = rounds();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(rounds(), rounds_before);
+}
+
+// A ring that lasts for long is topped up seldom, whatever its data is announced in, and at once when it runs low.
+#[test]
+fn the_pump_leaves_a_full_ring_alone() {
+    let scripted = ScriptedServer::create();
+    let created_stream = Arc::new(Mutex::new(None));
+    let stream_id = scripted.client.control.lock().unwrap().next_stream_id;
+    let available = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    scripted.client.create_stream(
+        OutputState::Suspended,
+        400,
+        scripted.session.clone(),
+        Box::new({
+            let available = available.clone();
+            move |buffer, _| {
+                let written = available.swap(0, std::sync::atomic::Ordering::SeqCst).min(buffer.len());
+                buffer[..written].fill(0.5);
+                written
+            }
+        }),
+        Box::new({
+            let created_stream = created_stream.clone();
+            move |stream| *created_stream.lock().unwrap() = Some(stream.ok().unwrap())
+        }),
+    );
+    send(
+        &scripted.server,
+        stream_id,
+        messages::CreateStreamResponse {
+            sample_specification: Some(crate::sample_specification::SampleSpecification::new(
+                48_000,
+                crate::channel_map::ChannelMap::stereo(),
+            )),
+            device_latency_ms: 40,
+        },
+    );
+    assert!(
+        scripted
+            .event_loop
+            .pump_until(|| created_stream.lock().unwrap().is_some(), TEST_TIME_LIMIT)
+    );
+    let stream: Arc<RemotePlaybackStream> = created_stream.lock().unwrap().take().unwrap();
+    assert_eq!(stream.pump_period(), Duration::from_milliseconds(90));
+    stream.resume(Box::new(|_| {}));
+    // Nothing plays here, and the pump looks often for as long as a device starts.
+    while !stream.as_started_for_test() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let rounds = || scripted.client.pump.mutex.lock().unwrap().pump_rounds;
+    let taken = || available.load(std::sync::atomic::Ordering::SeqCst) == 0;
+    let announce = |frames: usize| {
+        available.store(frames * 2, std::sync::atomic::Ordering::SeqCst);
+        stream.notify_data_available();
+    };
+    // A block of 1024 frames at a time is taken as it comes, until half of the ring is full.
+    for _ in 0..9 {
+        announce(1024);
+        let started = std::time::Instant::now();
+        while !taken() {
+            assert!(started.elapsed() < std::time::Duration::from_millis(60), "a low ring waits");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+    announce(17_280);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(taken());
+    let rounds_before = rounds();
+    for _ in 0..100 {
+        announce(1024);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(rounds() - rounds_before <= 7, "{} rounds", rounds() - rounds_before);
 }

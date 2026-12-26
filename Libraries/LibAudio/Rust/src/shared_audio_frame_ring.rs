@@ -450,6 +450,11 @@ impl SharedAudioFrameRingWriter {
             .max(estimate)
     }
 
+    // Whether the consumer was playing when it last said how far it is, rather than waiting for its device. Any thread.
+    pub fn is_playing(&self) -> bool {
+        self.header().consumption.0.read().is_some_and(|anchor| anchor.playing != 0)
+    }
+
     // `played_at_ns` is when the device will have played everything consumed so far.
     pub fn publish_consumption(&self, played_at_ns: i64, playing: bool) {
         let header = self.header();

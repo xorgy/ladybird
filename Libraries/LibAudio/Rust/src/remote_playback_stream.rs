@@ -15,6 +15,11 @@ use ak::time::{Duration, MonotonicTime};
 use libcore_rust::event_loop_handle::{EventLoopHandle, ThreadBound};
 use std::sync::{Arc, Mutex, Weak};
 
+// The longest that the pump may sleep, however much a ring holds.
+const LONGEST_PUMP_PERIOD_MS: u32 = 100;
+// While the device starts, whoever gives the sound waits to hear when that is heard.
+const STARTING_PUMP_PERIOD: Duration = Duration::from_milliseconds(10);
+
 fn frames_for_latency(latency_ms: u32, sample_rate: u32) -> usize {
     (latency_ms as usize)
         .wrapping_mul(sample_rate as usize)
@@ -34,6 +39,10 @@ struct LockedState {
     ring: Option<SharedAudioFrameRingWriter>,
     state: State,
     waiting_for_data: bool,
+    // The server has played from the ring since the last resume.
+    has_started: bool,
+    // What it had consumed when that began to be waited for.
+    frames_consumed_before_start: Option<u64>,
     // Counts notify_data_available() calls, so a notification that lands while the callback is running is not lost
     // when the callback then comes back empty.
     data_notification_count: u64,
@@ -42,6 +51,18 @@ struct LockedState {
     callback_is_running: bool,
     // The drains and discards that have yet to complete. No data is asked for until they have, even after a resume.
     incomplete_suspension_count: usize,
+}
+
+impl LockedState {
+    fn look_for_start(&mut self) -> bool {
+        let Some(ring) = &self.ring else { return false };
+        let buffered_frames = ring.frame_capacity().wrapping_sub(ring.frames_free()) as u64;
+        let frames_consumed = ring.frames_written().wrapping_sub(buffered_frames);
+        let consumed_before = *self.frames_consumed_before_start.get_or_insert(frames_consumed);
+        // A short sound may be over before anybody looks.
+        self.has_started = ring.is_playing() || (buffered_frames == 0 && frames_consumed > consumed_before);
+        self.has_started
+    }
 }
 
 #[expect(dead_code, reason = "the callbacks are only dropped")]
@@ -59,6 +80,7 @@ pub struct RemotePlaybackStream {
     stream_id: u64,
     sample_specification: SampleSpecification,
     fill_target_frames: usize,
+    pump_period: Duration,
     // None once the output is lost and the callback has returned for the last time.
     callback: Mutex<Option<AudioDataRequestCallback>>,
     on_output_lost: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -84,12 +106,17 @@ impl RemotePlaybackStream {
             stream_id,
             sample_specification: specification,
             fill_target_frames: frames_for_latency(ring_latency_ms, specification.sample_rate()),
+            pump_period: Duration::from_milliseconds(i64::from(
+                (ring_latency_ms / 4).clamp(1, LONGEST_PUMP_PERIOD_MS),
+            )),
             callback: Mutex::new(Some(callback)),
             on_output_lost: Mutex::new(None),
             mutex: Mutex::new(LockedState {
                 ring: None,
                 state: State::Suspended,
                 waiting_for_data: false,
+                has_started: true,
+                frames_consumed_before_start: None,
                 data_notification_count: 0,
                 callback_is_running: false,
                 incomplete_suspension_count: 0,
@@ -112,6 +139,23 @@ impl RemotePlaybackStream {
 
     pub fn stream_id(&self) -> u64 {
         self.stream_id
+    }
+
+    // How often the ring is topped up while the stream plays.
+    pub(crate) fn pump_period(&self) -> Duration {
+        if self.mutex.lock().unwrap().has_started {
+            self.pump_period
+        } else {
+            self.pump_period.min(STARTING_PUMP_PERIOD)
+        }
+    }
+
+    // Whether the stream plays, which from now on counts as having started.
+    #[cfg(test)]
+    pub(crate) fn as_started_for_test(&self) -> bool {
+        let mut locker = self.mutex.lock().unwrap();
+        locker.has_started |= locker.state == State::Playing;
+        locker.state == State::Playing
     }
 
     fn strong_self(&self) -> Arc<RemotePlaybackStream> {
@@ -156,6 +200,10 @@ impl RemotePlaybackStream {
                 match request {
                     StreamRequest::Resume => {
                         attach_ring = self.ensure_ring_locked(&mut locker);
+                        if locker.state != State::Playing {
+                            locker.has_started = false;
+                            locker.frames_consumed_before_start = None;
+                        }
                         locker.state = State::Playing;
                         locker.waiting_for_data = false;
                     }
@@ -193,7 +241,8 @@ impl RemotePlaybackStream {
     }
 
     // Pump thread. Tops the ring up to the target latency; stops asking after an empty return until notified.
-    pub(crate) fn fill(&self, scratch: &mut Vec<f32>) {
+    // Returns whether the ring will want more as time passes, without anything that wakes the pump.
+    pub(crate) fn fill(&self, scratch: &mut Vec<f32>) -> bool {
         let room_frames;
         let channel_count;
         let notifications_before_request;
@@ -201,13 +250,20 @@ impl RemotePlaybackStream {
         let buffer_starts_playing_at;
         {
             let mut locker = self.mutex.lock().unwrap();
-            if locker.state != State::Playing || locker.waiting_for_data || locker.incomplete_suspension_count > 0 {
-                return;
+            if locker.state != State::Playing || locker.incomplete_suspension_count > 0 {
+                return false;
+            }
+            if !locker.has_started && locker.look_for_start() {
+                // Whoever gave all it had before the start, and is asked no more, still has to hear when that is heard.
+                locker.waiting_for_data = false;
+            }
+            if locker.waiting_for_data {
+                return !locker.has_started;
             }
             let ring = locker.ring.as_ref().expect("a playing stream has a ring");
             let buffered_frames = ring.frame_capacity().wrapping_sub(ring.frames_free());
             if buffered_frames >= self.fill_target_frames {
-                return;
+                return true;
             }
             room_frames = self.fill_target_frames.wrapping_sub(buffered_frames);
             channel_count = ring.channel_count() as usize;
@@ -236,7 +292,7 @@ impl RemotePlaybackStream {
             // The loss waited for the callback to return. The control thread finishes it.
             let this = self.strong_self();
             self.control_loop().deferred_invoke(move || this.finish_loss());
-            return;
+            return false;
         }
         if written == 0 {
             // Data that was announced while the callback ran gets asked for on the next round instead of waiting on a
@@ -244,10 +300,12 @@ impl RemotePlaybackStream {
             if locker.data_notification_count == notifications_before_request {
                 locker.waiting_for_data = true;
             }
-            return;
+            // Nothing else wakes the pump when the device starts.
+            return !locker.waiting_for_data || !locker.has_started;
         }
         let ring = locker.ring.as_ref().expect("a playing stream has a ring");
         ring.try_push(&scratch[..written]);
+        true
     }
 
     // Control thread.
@@ -325,6 +383,10 @@ impl PlaybackStream for RemotePlaybackStream {
         "Remote".into()
     }
 
+    fn has_started(&self) -> bool {
+        self.mutex.lock().unwrap().has_started
+    }
+
     fn resume(&self, completion: PlaybackStreamRequestCompletion) {
         if self.mutex.lock().unwrap().state == State::Lost {
             run_on_control_loop(self.control_loop(), move || completion(Ok(())));
@@ -345,12 +407,20 @@ impl PlaybackStream for RemotePlaybackStream {
     }
 
     fn notify_data_available(&self) {
+        let pump_is_needed;
         {
             let mut locker = self.mutex.lock().unwrap();
+            // While the ring holds enough until the pump's next round, the data can wait for that.
+            let ring_is_low = locker.ring.as_ref().is_none_or(|ring| {
+                ring.frame_capacity().wrapping_sub(ring.frames_free()) < self.fill_target_frames / 2
+            });
+            pump_is_needed = locker.waiting_for_data || locker.callback_is_running || ring_is_low;
             locker.waiting_for_data = false;
             locker.data_notification_count = locker.data_notification_count.wrapping_add(1);
         }
-        self.connection().wake_pump();
+        if pump_is_needed {
+            self.connection().wake_pump();
+        }
     }
 
     fn set_volume(&self, volume: f64, completion: PlaybackStreamRequestCompletion) {

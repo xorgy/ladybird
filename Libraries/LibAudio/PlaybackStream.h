@@ -52,6 +52,28 @@ public:
 
     virtual NonnullRefPtr<Core::ThreadedPromise<void>> set_volume(double volume) = 0;
 
+    // The latency that suits whoever plays through this stream now. A stream may ask for longer buffers at a time
+    // while it is long, and follows a change without a gap.
+    virtual void set_target_latency([[maybe_unused]] u32 milliseconds) { }
+
+    // One sound among those that a stream plays, and the linear gain that it is given.
+    struct SourceGain {
+        u32 source { 0 };
+        float gain { 0 };
+        bool operator==(SourceGain const&) const = default;
+    };
+    // Called by the data request callback: the buffer that it returns holds this one sound, whose samples have this
+    // gain already, or if empty, silence or several sounds.
+    virtual void set_buffer_gain(Optional<SourceGain>) { }
+    // That sound is to be heard at this gain from now on. The buffers that are requested next have it already; a stream
+    // that has asked for much sound ahead may correct what it holds. Never waits.
+    virtual void set_queued_gain(SourceGain) { }
+
+    // Set on the creating thread, where the callback runs each time that the device stops taking sound without being lost.
+    // The stream drops what it holds and asks for nothing until the device takes sound again; its next request is the
+    // word that it does. Streams that cannot tell never call it.
+    virtual void set_on_output_stalled(Function<void()>) { }
+
     // Unlike the control functions, this must be called on the creating thread, where the callback runs once when the
     // output device can no longer play this stream. Streams whose device is never lost may drop it.
     virtual void set_on_output_lost(Function<void()>) = 0;

@@ -9,7 +9,8 @@ endpoint AudioServer {
     rebind_session(u64 session_id, Audio::PlaybackGroupId group) =|
     destroy_session(u64 session_id) =|
 
-    create_stream(u64 stream_id, u64 session_id) => async (Optional<Audio::SampleSpecification> sample_specification, u32 device_latency_ms)
+    // The latency that the client asks for lets the device wake less often while only patient streams play.
+    create_stream(u64 stream_id, u64 session_id, u32 target_latency_ms) => async (Optional<Audio::SampleSpecification> sample_specification, u32 device_latency_ms)
     destroy_stream(u64 stream_id) =|
 
     attach_stream_ring(u64 stream_id, Audio::SharedAudioFrameRing ring) =|
