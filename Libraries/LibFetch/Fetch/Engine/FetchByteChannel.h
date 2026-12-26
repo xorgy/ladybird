@@ -109,6 +109,14 @@ public:
     // Either side may cancel; the producer hears of it unless it has already ended the body.
     TerminateResult cancel();
 
+    // Lets go of the bytes of a body that nothing will read. A transport that is still under way delivers what it was
+    // granted, so that a body it can finish reaches the HTTP caches, and those bytes are dropped as they arrive. One that
+    // needs more than that hears of a cancellation.
+    void abandon();
+
+    // The bytes the channel holds until the consumer takes them.
+    [[nodiscard]] u64 buffered_byte_count() const;
+
     // Ends an open or closed channel for a body that moves to another process, returning its undrained bytes. The
     // transport hears nothing, and later writes and endings do nothing.
     [[nodiscard]] Vector<Core::ImmutableBytes> transfer_out();
@@ -156,6 +164,7 @@ private:
 
     [[nodiscard]] WriteResult write_bytes(Variant<Core::ImmutableBytes, ReadonlyBytes>);
     void seal_copied_tail_locked();
+    void drop_buffered_bytes_locked();
     [[nodiscard]] TakeResult take_locked(u64 limit, PendingNotifications&);
     [[nodiscard]] TerminateResult terminate_locked(State, PendingNotifications&);
     [[nodiscard]] bool is_due_locked(WakeOn const&) const;
@@ -186,6 +195,7 @@ private:
     u64 m_outstanding_transport_credit { 0 };
     State m_state { Open {} };
     bool m_transport_ended { false };
+    bool m_is_abandoned { false };
     Optional<Core::ImmutableBytes> m_whole_body;
     Optional<DeliveryId> m_delivery_id;
     Vector<ArmedWaiter, 2> m_armed_waiters;

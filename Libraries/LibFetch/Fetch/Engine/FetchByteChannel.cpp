@@ -116,7 +116,13 @@ FetchByteChannel::WriteResult FetchByteChannel::write_bytes(Variant<Core::Immuta
             notifications.append(Misbehaved { "The transport delivered more than it was granted"sv });
         } else {
             result = WriteResult::Accepted;
-            if (size > 0) {
+            if (m_is_abandoned) {
+                m_outstanding_transport_credit -= size;
+                if (m_outstanding_transport_credit == 0) {
+                    m_state = ConsumerCancelled {};
+                    notifications.append(ConsumerCancelledNotice {});
+                }
+            } else if (size > 0) {
                 // 12. Append bytes to buffer.
                 m_buffered_byte_count += size;
                 bytes.visit(
@@ -142,6 +148,14 @@ FetchByteChannel::WriteResult FetchByteChannel::write_bytes(Variant<Core::Immuta
     }
     dispatch(notifications);
     return result;
+}
+
+void FetchByteChannel::drop_buffered_bytes_locked()
+{
+    m_chunks.clear();
+    m_copied_tail.clear();
+    m_buffered_byte_count = 0;
+    m_whole_body.clear();
 }
 
 void FetchByteChannel::seal_copied_tail_locked()
@@ -239,10 +253,7 @@ FetchByteChannel::TerminateResult FetchByteChannel::cancel()
         // A Closed channel keeps its undrained buffer, which a Streams cancellation may still discard.
         if (m_state.has<Open>() || (m_state.has<Closed>() && m_buffered_byte_count > 0)) {
             m_state = ConsumerCancelled {};
-            m_chunks.clear();
-            m_copied_tail.clear();
-            m_buffered_byte_count = 0;
-            m_whole_body.clear();
+            drop_buffered_bytes_locked();
             wake_due_waiters_locked(notifications);
             if (!m_transport_ended)
                 notifications.append(ConsumerCancelledNotice {});
@@ -251,6 +262,35 @@ FetchByteChannel::TerminateResult FetchByteChannel::cancel()
     }
     dispatch(notifications);
     return result;
+}
+
+void FetchByteChannel::abandon()
+{
+    PendingNotifications notifications;
+    {
+        MutexLocker locker { m_mutex };
+        m_kept_prefixes.clear();
+        m_armed_waiters.clear();
+        if (!m_state.has<Open>() && !m_state.has<Closed>())
+            return;
+
+        drop_buffered_bytes_locked();
+        if (m_state.has<Closed>() || m_is_abandoned)
+            return;
+
+        // NB: Whether a body that is as long as the credit is complete shows only once the transport ends it, so one more
+        //     byte is granted, and the body that needs that byte is the one to cancel.
+        m_is_abandoned = true;
+        ++m_outstanding_transport_credit;
+        notifications.append(GrantCredit { 1 });
+    }
+    dispatch(notifications);
+}
+
+u64 FetchByteChannel::buffered_byte_count() const
+{
+    MutexLocker locker { m_mutex };
+    return m_buffered_byte_count;
 }
 
 Vector<Core::ImmutableBytes> FetchByteChannel::transfer_out()

@@ -1252,3 +1252,52 @@ TEST_CASE(whole_body_handed_over_after_the_body_ends_is_ignored)
     harness.channel->keep_whole_body(bytes_of("whole body"sv));
     EXPECT(!harness.channel->whole_body().has_value());
 }
+
+TEST_CASE(an_abandoned_body_that_fits_its_credit_is_delivered_and_dropped)
+{
+    ChannelHarness harness;
+    EXPECT(harness.channel->write(bytes_of("0123456789"sv)) == WriteResult::Accepted);
+    EXPECT_EQ(harness.channel->buffered_byte_count(), 10u);
+
+    harness.channel->abandon();
+    EXPECT_EQ(harness.channel->buffered_byte_count(), 0u);
+    auto events = harness.take_events();
+    EXPECT_EQ(events.size(), 1u);
+    EXPECT(events[0].kind == SinkEvent::Kind::CreditGrant);
+    EXPECT_EQ(events[0].value, 1u);
+
+    // The rest of the credit of 64 bytes.
+    for (size_t i = 0; i < 54; ++i)
+        EXPECT(harness.channel->write_copy("x"sv.bytes()) == WriteResult::Accepted);
+    EXPECT_EQ(harness.channel->buffered_byte_count(), 0u);
+    EXPECT(harness.channel->close() == TerminateResult::Terminated);
+    EXPECT(harness.take_events().is_empty());
+}
+
+TEST_CASE(an_abandoned_body_that_needs_more_than_its_credit_is_cancelled)
+{
+    ChannelHarness harness;
+    auto full = MUST(ByteBuffer::create_zeroed(64));
+    EXPECT(harness.channel->write_copy(full) == WriteResult::Accepted);
+    harness.channel->abandon();
+    harness.channel->abandon();
+    EXPECT_EQ(harness.take_events().size(), 1u);
+
+    EXPECT(harness.channel->write_copy("x"sv.bytes()) == WriteResult::Accepted);
+    auto events = harness.take_events();
+    EXPECT_EQ(events.size(), 1u);
+    EXPECT(events[0].kind == SinkEvent::Kind::ConsumerCancelled);
+    EXPECT(harness.channel->write_copy("x"sv.bytes()) == WriteResult::Rejected);
+}
+
+TEST_CASE(abandoning_a_body_that_ended_only_drops_its_bytes)
+{
+    ChannelHarness harness;
+    EXPECT(harness.channel->write(bytes_of("0123456789"sv)) == WriteResult::Accepted);
+    harness.channel->keep_whole_body(bytes_of("0123456789"sv));
+    EXPECT(harness.channel->close() == TerminateResult::Terminated);
+    harness.channel->abandon();
+    EXPECT_EQ(harness.channel->buffered_byte_count(), 0u);
+    EXPECT(!harness.channel->whole_body().has_value());
+    EXPECT(harness.take_events().is_empty());
+}
