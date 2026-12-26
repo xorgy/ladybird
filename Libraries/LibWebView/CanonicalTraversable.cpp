@@ -321,7 +321,7 @@ Vector<Web::HTML::RemoteNavigableDescriptor> CanonicalTraversable::remote_naviga
 
 void CanonicalTraversable::for_each_hosting_page(Function<void(WebContentPage&)> const& callback) const
 {
-    Vector<NonnullRefPtr<WebContentPage>> pages;
+    Vector<NonnullRefPtr<WebContentPage>, 4> pages;
     auto visit = [&](WebContentPage& page) {
         if (!page.is_open() || any_of(pages, [&](auto const& visited) { return visited.ptr() == &page; }))
             return;
@@ -1030,7 +1030,9 @@ void CanonicalTraversable::set_navigable_target_name(CanonicalNavigable& navigab
     // A currententrychange handler can set window.name before the new entry has reached the Hub.
     navigable.active_session_history_entry()->document_state->navigable_target_name = move(name);
     navigable.send_replicated_state();
-    session_history_changed();
+    // NB: The history keeps its size, which is all that session_history_changed() sends the pages.
+    if (on_session_history_changed)
+        on_session_history_changed();
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload

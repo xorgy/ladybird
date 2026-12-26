@@ -1805,10 +1805,14 @@ void CanonicalNavigable::give_sticky_activation_to_window_of(CanonicalDocument c
 
 void CanonicalNavigable::send_replicated_state() const
 {
-    auto state = replicated_state();
-    if (!state.has_value())
+    if (!m_hosted_state.has_value())
         return;
+    // A host does not need a replica of its own state. Build one snapshot
+    // at the first remote recipient and share it for this traversal.
+    Optional<Web::HTML::ReplicatedNavigableState> state;
     top_level_traversable().for_each_page_representing(*this, [&](WebContentPage& page) {
+        if (!state.has_value())
+            state = replicated_state();
         page.async_update_remote_navigable(id(), *state);
     });
 }
