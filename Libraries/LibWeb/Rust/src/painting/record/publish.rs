@@ -7,7 +7,7 @@
 use crate::layout::LayoutNodeArena;
 use crate::painting::display_list::chunks::Chunk;
 use crate::painting::display_list::commands::{DisplayListCommandType, DisplayListResourceId, PaintVectorImage};
-use crate::painting::display_list_resources::{DisplayListResources, summary_of};
+use crate::painting::display_list_resources::DisplayListResources;
 use crate::painting::drawn_image::DrawnImage;
 use crate::painting::host::FfiRecordingPublishCallbacks;
 use crate::painting::paint_state::PendingRecording;
@@ -22,6 +22,7 @@ use crate::painting::svg_paint_resources::published_filter_image_frames_in;
 use crate::painting::vector_image_cache::VectorImageKey;
 use crate::painting::vector_image_records::VectorImageRecords;
 use crate::stage::MainThread;
+use libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -198,22 +199,13 @@ fn drawn_vector_image_ids(
     if carried.is_empty() {
         return drawn;
     }
-    let mut drawn_ids = std::collections::HashSet::new();
-    for chunk in output.chunks.iter() {
-        crate::painting::display_list::nested_records::for_each_command_including_nested(
-            &chunk.latest().records,
-            &mut |command_type, _, payload| {
-                if command_type == DisplayListCommandType::PaintVectorImage {
-                    drawn_ids.insert(
-                        crate::painting::display_list::builder::read_command::<PaintVectorImage>(payload)
-                            .vector_image_id,
-                    );
-                }
-            },
-        );
-    }
+    let drawn_ids: std::collections::HashSet<u64> = output
+        .chunks
+        .iter()
+        .flat_map(|chunk| chunk.summary().vector_image_ids.iter().copied())
+        .collect();
     for &(request, id) in carried {
-        if drawn_ids.contains(&DisplayListResourceId(id))
+        if drawn_ids.contains(&id)
             && !drawn.iter().any(|(drawn_request, _)| *drawn_request == request)
         {
             drawn.push((request, id));
@@ -262,7 +254,7 @@ fn publish_resources(
     // What the recording copied from the one it read paint commands from draws what that one drew.
     if let Some(source) = recorder.published_recording.as_deref() {
         for chunk in output.chunks.iter() {
-            display_list_resources.complete_from(&summary_of(chunk.latest()), &source.resources);
+            display_list_resources.complete_from(chunk.summary(), &source.resources);
         }
     }
     output.resources = display_list_resources;
@@ -271,19 +263,63 @@ fn publish_resources(
     let published = recorder.published_recording.as_deref().filter(|_| publishes_recording);
     output.vector_image_ids_by_request =
         drawn_vector_image_ids(&output, &vector_image_render_requests, &resolved_ids, published);
-    output.is_identical_to_published_recording = recorder.published_recording.as_ref().is_some_and(|source| {
-        Arc::ptr_eq(&output.chunks, &source.chunks)
-            && output.hit_test_items_stamp == source.hit_test_items_stamp
-            && output.recorded_structural_epoch == source.recorded_structural_epoch
-            && output.wheel_event_listener_state_generation == source.wheel_event_listener_state_generation
-            && output.has_blocking_wheel_event_listeners == source.has_blocking_wheel_event_listeners
-    });
+    output.is_identical_to_published_recording = recorder
+        .published_recording
+        .as_deref()
+        .is_some_and(|source| repeats_display_list(&output, source, !vector_image_render_requests.is_empty()));
     // A recording that repeats the one published last publishes its display list again, under its id.
     output.display_list_id = match recorder.published_recording.as_deref() {
         Some(source) if output.is_identical_to_published_recording => source.display_list_id,
         _ => crate::painting::display_list::ids::allocate_display_list_id(),
     };
     output
+}
+
+/// Whether the display list of `output` is the one `source` published: the same chunks, drawn the same way. Chunks are
+/// named by what they hold, so a row that changed and changed back, as a page that takes a class off an element and
+/// puts it on again changes it, records its chunk again and still repeats the display list.
+///
+/// Where the viewport is does not matter, though it is stamped on the list: a frame says that with its scroll state. Nor
+/// do the hit-test items, which only the document reads.
+fn repeats_display_list(output: &RecordingOutput, source: &RecordingOutput, renders_vector_images: bool) -> bool {
+    if output.recorded_structural_epoch != source.recorded_structural_epoch
+        || output.wheel_event_listener_state_generation != source.wheel_event_listener_state_generation
+        || output.has_blocking_wheel_event_listeners != source.has_blocking_wheel_event_listeners
+    {
+        return false;
+    }
+    if Arc::ptr_eq(&output.chunks, &source.chunks) {
+        return true;
+    }
+    // A recording that patched placeholders of SVG images draws a display list of its own.
+    !renders_vector_images
+        && output.chunks.len() == source.chunks.len()
+        && output.window == source.window
+        && output.root_group_color == source.root_group_color
+        && output.surface_clear_color == source.surface_clear_color
+        && stamped_alike_but_for_the_viewport(output, source)
+        && output
+            .chunks
+            .iter()
+            .zip(source.chunks.iter())
+            .all(|(chunk, published)| chunk.latest().id == published.latest().id)
+}
+
+/// Whether two display lists are stamped with the same for async scrolling, but for where the viewport is.
+fn stamped_alike_but_for_the_viewport(output: &RecordingOutput, source: &RecordingOutput) -> bool {
+    match (&output.async_scrolling_metadata, &source.async_scrolling_metadata) {
+        (Some(metadata), Some(published)) => {
+            let mut viewport_rect = metadata.viewport_rect;
+            viewport_rect.x = published.viewport_rect.x;
+            viewport_rect.y = published.viewport_rect.y;
+            *published
+                == Compositing_AsyncScrollingMetadata {
+                    viewport_rect,
+                    ..metadata.clone()
+                }
+        }
+        (metadata, published) => metadata.is_none() && published.is_none(),
+    }
 }
 
 /// What the hit-test items of the frame a document presented last are as of. Hit testing walks the rows, which place
@@ -352,6 +388,8 @@ pub(crate) fn take_in_recording(arena: &mut LayoutNodeArena, output: Arc<Recordi
 mod tests {
     use super::*;
     use crate::painting::record::change_ticks::RowPaintChange;
+    use crate::painting::record::order_tree::RecordedChunk;
+    use libgfx_rust::IntRect;
     use std::sync::Arc;
 
     #[test]
@@ -412,6 +450,40 @@ mod tests {
         take_in(&mut arena, false);
         assert!(!arena.paint_state().visual_context.quarantined_slots_are_releasable);
         assert!(arena.paint_state().last_recording.is_some());
+    }
+
+    #[test]
+    fn a_recording_whose_chunks_hold_what_the_published_ones_do_repeats_the_display_list() {
+        let chunk = |byte| RecordedChunk::new(Chunk::named(vec![byte; 8], Vec::new()), false);
+        let metadata = |x, width| Compositing_AsyncScrollingMetadata {
+            document_id: None,
+            viewport_rect: IntRect { x, y: 0, width, height: 10 },
+            wheel_event_listener_state_generation: 0,
+            has_blocking_wheel_event_listeners: false,
+            has_blocking_wheel_event_region_covering_viewport: false,
+            viewport_keeps_horizontal_scrolls: false,
+            viewport_keeps_vertical_scrolls: false,
+            device_pixels_per_css_pixel: 1.0,
+        };
+        let recording = |chunks: &[u8], x, width| RecordingOutput {
+            chunks: chunks.iter().map(|&byte| chunk(byte)).collect(),
+            async_scrolling_metadata: Some(metadata(x, width)),
+            ..Default::default()
+        };
+        let source = recording(&[1, 2], 0, 10);
+        let repeats = |output: &RecordingOutput| repeats_display_list(output, &source, false);
+        assert!(repeats(&recording(&[1, 2], 0, 10)));
+        assert!(repeats(&recording(&[1, 2], 5, 10)), "the page scrolled");
+        assert!(!repeats(&recording(&[1, 2], 0, 11)), "the viewport is wider");
+        assert!(!repeats(&recording(&[1, 3], 0, 10)));
+        assert!(!repeats(&recording(&[2, 1], 0, 10)));
+        assert!(!repeats(&recording(&[1, 2, 2], 0, 10)));
+        assert!(!repeats_display_list(&recording(&[1, 2], 0, 10), &source, true));
+        let of_another_tree = RecordingOutput {
+            recorded_structural_epoch: 1,
+            ..recording(&[1, 2], 0, 10)
+        };
+        assert!(!repeats(&of_another_tree));
     }
 
     #[test]

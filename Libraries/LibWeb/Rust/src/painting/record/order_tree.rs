@@ -15,6 +15,8 @@
 
 use crate::css::css_pixels::CssPixelPoint;
 use crate::painting::display_list::chunks::Chunk;
+use crate::painting::display_list::summary::DisplayListSummary;
+use crate::painting::display_list_resources::summary_of;
 use crate::painting::paint_order_plan::{PaintOrderItem, PaintScope};
 use crate::painting::record::window::InkBound;
 use std::ops::Range;
@@ -111,6 +113,7 @@ pub(crate) struct RecordedChunk {
     recorded: Arc<Chunk>,
     draws_vector_image_placeholders: bool,
     finished: OnceLock<Arc<Chunk>>,
+    summary: OnceLock<DisplayListSummary>,
 }
 
 impl RecordedChunk {
@@ -119,6 +122,7 @@ impl RecordedChunk {
             recorded: Arc::new(recorded),
             draws_vector_image_placeholders,
             finished: OnceLock::new(),
+            summary: OnceLock::new(),
         })
     }
 
@@ -142,6 +146,12 @@ impl RecordedChunk {
     /// The chunk as the recording that made it, or the publication of that recording, left it.
     pub(crate) fn latest(&self) -> &Arc<Chunk> {
         self.finished().unwrap_or(&self.recorded)
+    }
+
+    /// What the records of the finished chunk name. Every recording that draws the chunk asks, and it is worked out once.
+    pub(crate) fn summary(&self) -> &DisplayListSummary {
+        self.summary
+            .get_or_init(|| summary_of(self.finished().expect("only a finished chunk is summarized")))
     }
 
     /// Finishes a chunk that draws placeholders with the chunk the publication of its recording patched them in.

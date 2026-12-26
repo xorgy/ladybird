@@ -56,6 +56,52 @@ impl PlanLeavesOut for LeavesOutAllButSubtree<'_, '_> {
     }
 }
 
+/// The canvas of a document filled in the space of its scroller: the context it is recorded in and the rect it fills
+/// there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DocumentCanvas {
+    context: ContextRef,
+    rect: libgfx_rust::IntRect,
+}
+
+/// The context of the canvas of a document whose viewport scrolls it at `scroll_node`: that scroll node, outside every
+/// clip and effect, as the canvas in the viewport's space was. None where the document has no scroll node of its own.
+fn document_canvas_context(
+    tree: &libcompositing_rust::visual_context::VisualContextTree,
+    scroll_node: libcompositing_rust::visual_context::SpatialNodeIndex,
+) -> Option<ContextRef> {
+    use libcompositing_rust::visual_context::{
+        ClipNodeIndex, EffectNodeIndex, SpatialData, VISUAL_VIEWPORT_NODE_INDEX,
+    };
+    if scroll_node == VISUAL_VIEWPORT_NODE_INDEX {
+        return None;
+    }
+    let node = tree.spatial_nodes.get(scroll_node.0 as usize)?;
+    matches!(node.data, SpatialData::Scroll(_)).then_some(ContextRef {
+        spatial: scroll_node,
+        clip: ClipNodeIndex::NONE,
+        effect: EffectNodeIndex::NONE,
+    })
+}
+
+/// The rect, in the coordinates of a document's scroller, that a viewport of `viewport_size` shows of the document at
+/// every scroll offset from `minimum` to `maximum` (in device pixels), and as far again as a viewport past each edge,
+/// where an overscroll effect carries the document (the compositor's spaces allow as much). It does not depend on the
+/// offset the document is scrolled to, so scrolling records no new canvas.
+fn canvas_rect_over_scroll_range(
+    minimum: libgfx_rust::FloatPoint,
+    maximum: libgfx_rust::FloatPoint,
+    viewport_size: libgfx_rust::IntSize,
+) -> libgfx_rust::IntRect {
+    let (width, height) = (viewport_size.width.max(0) as f32, viewport_size.height.max(0) as f32);
+    let left = minimum.x.min(maximum.x).floor() - width;
+    let top = minimum.y.min(maximum.y).floor() - height;
+    let right = maximum.x.max(minimum.x).ceil() + 2.0 * width;
+    let bottom = maximum.y.max(minimum.y).ceil() + 2.0 * height;
+    let rect = libgfx_rust::FloatRect::new(left, top, right - left, bottom - top);
+    libgfx_rust::enclosing_int_rect(rect.intersected(libcompositing_rust::display_list::placement::extent_limit_rect()))
+}
+
 fn draw_phase(kind: ProducerKind) -> Option<PaintPhase> {
     match kind {
         ProducerKind::DrawBackground => Some(PaintPhase::Background),
@@ -87,9 +133,9 @@ impl<O: Observer> PaintRecorder<'_, O> {
             let canvas_color = this
                 .recorder
                 .resolve_color(inputs.uncaptured.canvas_color, ForceDarkRole::Background);
+            let document_canvas = this.document_canvas();
             if let Some(rect) = inputs.canvas_fill_rect {
-                this.recorder
-                    .fill_rect(rect, inputs.uncaptured.canvas_color, ForceDarkRole::Background);
+                this.fill_canvas(document_canvas, rect, inputs.uncaptured.canvas_color);
                 root_group_color = canvas_color;
             }
             // .. in the case of embedded documents typically rendered over a transparent canvas
@@ -98,11 +144,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // then the UA must use an opaque canvas of the Canvas color appropriate to the
             // embedded document’s used color scheme instead of a transparent canvas.
             if inputs.opaque_canvas {
-                this.recorder.fill_rect(
-                    inputs.bitmap_rect,
-                    inputs.uncaptured.canvas_color,
-                    ForceDarkRole::Background,
-                );
+                this.fill_canvas(document_canvas, inputs.bitmap_rect, inputs.uncaptured.canvas_color);
                 root_group_color = canvas_color;
             }
             let root = inputs.uncaptured.root_background_source.root_layout_node;
@@ -113,11 +155,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // So there, fill with it only when it's opaque, since painting it twice changes nothing: A translucent one
             // would otherwise be applied twice.
             if inputs.uncaptured.background_color.alpha() == 255 || !root_paint_covers_canvas(this.source, root) {
-                this.recorder.fill_rect(
-                    inputs.bitmap_rect,
-                    inputs.uncaptured.background_color,
-                    ForceDarkRole::Background,
-                );
+                this.fill_canvas(document_canvas, inputs.bitmap_rect, inputs.uncaptured.background_color);
             }
             root_group_color = root_group_color.blend(
                 this.recorder
@@ -125,6 +163,52 @@ impl<O: Observer> PaintRecorder<'_, O> {
             );
         });
         root_group_color
+    }
+
+    /// Where a canvas that fills the whole viewport is filled: in the space of the document's scroller, which the
+    /// compositor scrolls the page in, over every offset it scrolls to. A fill in the viewport's space would be the
+    /// first run of the list, and so put the page's base layer, with the color the page is cleared to, in the
+    /// viewport's space and the document in a layer of its own. Tiles of the viewport's space have no rows of the page,
+    /// so a compositor that keeps the page in a store taller than the viewport found every row it checked damaged
+    /// (run 5779: `ANYWHERE_BY=tile.viewport` for all 76672 rows checked on Wikipedia, Stack Overflow and GitHub).
+    /// Filled in the document's space, the canvas shares the base layer with the document, as the planner expects.
+    /// None for a canvas only part of the viewport shows (an element's screenshot), for an iframe's canvas, and for a
+    /// document without a scroller of its own, whose canvas stays in the viewport's space.
+    fn document_canvas(&self) -> Option<DocumentCanvas> {
+        let bitmap_rect = self.inputs.bitmap_rect;
+        let fill_rect = self.inputs.canvas_fill_rect?;
+        if !fill_rect.contains_rect(bitmap_rect) {
+            return None;
+        }
+        let tree = self.paint_state.visual_context_tree.as_deref()?;
+        let context = document_canvas_context(tree, self.data(self.viewport).own_scroll_node_index)?;
+        let (minimum, maximum) =
+            crate::painting::chrome_geometry::scroll_offset_bounds(self.source, self.viewport).unwrap_or_default();
+        let swept = canvas_rect_over_scroll_range(
+            self.converter.float_device_point(minimum),
+            self.converter.float_device_point(maximum),
+            libgfx_rust::IntSize {
+                width: bitmap_rect.width,
+                height: bitmap_rect.height,
+            },
+        );
+        Some(DocumentCanvas {
+            context,
+            // A fill wider than the viewport, as a screenshot of the whole page asks for, is of the document's rect.
+            rect: swept.united(fill_rect),
+        })
+    }
+
+    /// Fills `rect` of the viewport with `color`, as the canvas of the document where it covers the viewport.
+    fn fill_canvas(&mut self, document_canvas: Option<DocumentCanvas>, rect: libgfx_rust::IntRect, color: Color) {
+        match document_canvas {
+            Some(canvas) if rect.contains_rect(self.inputs.bitmap_rect) => {
+                self.recorder.set_accumulated_visual_context(canvas.context);
+                self.recorder.fill_rect(canvas.rect, color, ForceDarkRole::Background);
+                self.recorder.set_accumulated_visual_context(ContextRef::default());
+            }
+            _ => self.recorder.fill_rect(rect, color, ForceDarkRole::Background),
+        }
     }
 
     // The transparent fill that triggers a content-generating SVG filter, and the mask
@@ -565,5 +649,91 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
                 log.leaf(Operation::Producer(owner, kind), Action::LeaveOut, false);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::painting::visual_context::scroll_state::NO_SCROLL_STATE_SLOT;
+    use crate::painting::visual_context::{
+        ClipNodeIndex, EffectNodeIndex, ScrollData, SpatialData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
+    };
+    use libgfx_rust::{FloatPoint, IntRect, IntSize};
+
+    const VIEWPORT: IntSize = IntSize {
+        width: 800,
+        height: 600,
+    };
+
+    #[test]
+    fn the_canvas_of_a_scrolling_document_covers_every_offset_and_a_viewport_past_each_edge() {
+        let canvas = canvas_rect_over_scroll_range(
+            FloatPoint { x: 0.0, y: 0.0 },
+            FloatPoint { x: 0.0, y: 2400.0 },
+            VIEWPORT,
+        );
+        assert_eq!(canvas, IntRect::new(-800, -600, 2400, 600 + 2400 + 1200));
+        // Wherever the viewport is scrolled to, and as far as an overscroll effect carries it past either end.
+        for offset in [-600, 0, 1200, 2400, 3000] {
+            assert!(
+                canvas.contains_rect(IntRect::new(0, offset, 800, 600)),
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_canvas_rounds_fractional_offsets_outward_and_covers_a_right_to_left_range() {
+        let canvas = canvas_rect_over_scroll_range(
+            FloatPoint { x: -120.5, y: 0.0 },
+            FloatPoint { x: 0.0, y: 10.25 },
+            VIEWPORT,
+        );
+        assert_eq!(canvas, IntRect::new(-121 - 800, -600, 121 + 3 * 800, 11 + 3 * 600));
+        assert!(canvas.contains_rect(IntRect::new(-121, 0, 800, 600)));
+        assert!(canvas.contains_rect(IntRect::new(0, 11, 800, 600)));
+    }
+
+    #[test]
+    fn the_canvas_of_a_document_that_does_not_scroll_still_covers_its_viewport() {
+        let canvas = canvas_rect_over_scroll_range(FloatPoint::default(), FloatPoint::default(), VIEWPORT);
+        assert!(canvas.contains_rect(IntRect::new(0, 0, 800, 600)));
+    }
+
+    // WebContent's tree, as `create_fresh_tree_with_viewport_nodes` builds it: the viewport's scroll node, which scrolls
+    // the document whether the root element or the body gave the viewport its overflow, is a child of the visual
+    // viewport's node.
+    fn tree_with_viewport_scroll_node() -> (VisualContextTree, libcompositing_rust::visual_context::SpatialNodeIndex) {
+        let mut tree = VisualContextTree::create_identity();
+        let scroll_node = tree.append_spatial(
+            SpatialData::Scroll(ScrollData {
+                state_slot: NO_SCROLL_STATE_SLOT,
+                owner_paintable: NodeSlotId::INVALID,
+            }),
+            VISUAL_VIEWPORT_NODE_INDEX,
+        );
+        (tree, scroll_node)
+    }
+
+    #[test]
+    fn the_canvas_is_filled_in_the_viewport_scroll_node_outside_every_clip_and_effect() {
+        let (tree, scroll_node) = tree_with_viewport_scroll_node();
+        assert_eq!(
+            document_canvas_context(&tree, scroll_node),
+            Some(ContextRef {
+                spatial: scroll_node,
+                clip: ClipNodeIndex::NONE,
+                effect: EffectNodeIndex::NONE,
+            })
+        );
+    }
+
+    #[test]
+    fn a_document_without_a_scroll_node_keeps_its_canvas_in_the_viewport() {
+        let (tree, scroll_node) = tree_with_viewport_scroll_node();
+        assert_eq!(document_canvas_context(&tree, VISUAL_VIEWPORT_NODE_INDEX), None);
+        let past_the_tree = libcompositing_rust::visual_context::SpatialNodeIndex(scroll_node.0 + 1);
+        assert_eq!(document_canvas_context(&tree, past_the_tree), None);
     }
 }
